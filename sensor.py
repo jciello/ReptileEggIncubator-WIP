@@ -21,3 +21,4 @@ class Sensor:
     def getHeartbeat(self):
         return self.co2Levels
         
+    def 
