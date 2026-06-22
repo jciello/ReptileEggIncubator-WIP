@@ -1,2 +1,2 @@
-import RPi.GPIO
-import 
+from threading import *
+import RPi.GPIO as GPIO 
