@@ -242,8 +242,8 @@
 <span class="">24:00</span>
 </div>
 </div>
-<button class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
-<span class="material-symbols-outlined text-2xl">play_arrow</span>
+<button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
+<span id="icon-play" class="material-symbols-outlined text-2xl">play_arrow</span>
 </button>
 </section>
 </div>
@@ -284,15 +284,15 @@
 <span class="material-symbols-outlined text-primary text-xl">thermostat</span>
 </div>
 <div class="flex flex-col items-center justify-around flex-1 gap-md pb-md">
-<button class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
+<button id="btn-setpoint-up" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
 <div class="flex flex-col items-center">
 <div class="relative flex items-center justify-center">
-<span class="font-display-value text-6xl md:text-7xl text-on-surface leading-none md:text-8xl">20</span>
+<span id="val-setpoint" class="font-display-value text-6xl md:text-7xl text-on-surface leading-none md:text-8xl">20</span>
 <span class="absolute -right-8 top-0 font-label-caps text-2xl text-primary-container">°</span>
 </div>
 <span class="font-label-caps text-xs text-on-surface-variant mt-4 tracking-[0.3em] font-bold text-sm">SETPOINT °C</span>
 </div>
-<button class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
+<button id="btn-setpoint-down" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
 </div>
 </section>
 </div>
@@ -442,6 +442,72 @@
   // Run immediately on load, then every 5 s
   poll();
   setInterval(poll, 5000);
+
+  // --- Setpoint +/- buttons -----------------------------------------------
+  var setpoint = 20;
+  var elSetpoint = document.getElementById("val-setpoint");
+  var SETPOINT_MIN = 10;
+  var SETPOINT_MAX = 40;
+
+  document.getElementById("btn-setpoint-up").addEventListener("click", function () {
+    if (setpoint < SETPOINT_MAX) {
+      setpoint++;
+      elSetpoint.textContent = setpoint;
+    }
+  });
+
+  document.getElementById("btn-setpoint-down").addEventListener("click", function () {
+    if (setpoint > SETPOINT_MIN) {
+      setpoint--;
+      elSetpoint.textContent = setpoint;
+    }
+  });
+
+  // --- Save settings -------------------------------------------------------
+  // Updates the optimal band overlay on the graph to reflect the saved temp range.
+  var optimalBand = document.querySelector(".absolute.inset-x-0");
+
+  document.getElementById("save-settings").addEventListener("click", function () {
+    var tempMin = parseFloat(document.getElementById("temp-min").value) || 24;
+    var tempMax = parseFloat(document.getElementById("temp-max").value) || 32;
+    var SCALE_MAX = 50; // degrees C full scale for graph
+
+    tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
+    tempMax = Math.min(Math.max(tempMax, 0), SCALE_MAX);
+
+    var topPct    = (tempMax / SCALE_MAX) * 100;
+    var heightPct = ((tempMax - tempMin) / SCALE_MAX) * 100;
+
+    if (optimalBand) {
+      optimalBand.style.top    = (100 - topPct) + "%";
+      optimalBand.style.height = heightPct + "%";
+      optimalBand.style.bottom = "auto";
+    }
+
+    document.getElementById("settings-modal").classList.add("hidden");
+  });
+
+  // --- Expand graph --------------------------------------------------------
+  var elIconPlay = document.getElementById("icon-play");
+
+  // --- Expand / collapse graph card --------------------------------------
+  var graphCard = document.getElementById("btn-play").closest("section");
+  var graphExpanded = false;
+
+  document.getElementById("btn-play").addEventListener("click", function () {
+    graphExpanded = !graphExpanded;
+    elIconPlay.textContent = graphExpanded ? "close_fullscreen" : "play_arrow";
+
+    if (graphExpanded) {
+      // Save original classes and expand to fixed fullscreen overlay
+      graphCard.dataset.origClass = graphCard.className;
+      graphCard.className = "fixed inset-4 z-40 bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col shadow-2xl";
+    } else {
+      // Restore original card classes
+      graphCard.className = graphCard.dataset.origClass;
+    }
+  });
+
 })();
 </script>
 </body></html>
