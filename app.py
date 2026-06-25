@@ -12,10 +12,20 @@ from datetime import datetime, timedelta
 from contextlib import contextmanager
 
 from flask import Flask, jsonify, request, send_from_directory
-import board
-import adafruit_dht
-import RPi.GPIO as GPIO
-import mh_z19
+
+# ---------------------------------------------------------------------------
+# Hardware imports — gracefully stubbed when sensors are not connected.
+# SENSOR_MODE is set automatically; False = return simulated values.
+# ---------------------------------------------------------------------------
+try:
+    import board
+    import adafruit_dht
+    import RPi.GPIO as GPIO
+    import mh_z19
+    SENSOR_MODE = True
+except ImportError:
+    SENSOR_MODE = False
+    board = adafruit_dht = GPIO = mh_z19 = None
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -117,13 +127,17 @@ def purge_old_readings():
 # ---------------------------------------------------------------------------
 # Hardware configuration
 # ---------------------------------------------------------------------------
-DHT_PIN   = board.D4   # GPIO 4  — DHT22 data line
-FLOAT_PIN = 17         # GPIO 17 — float switch (HIGH = OK, LOW = LOW)
+DHT_PIN   = None if not SENSOR_MODE else board.D4
+FLOAT_PIN = 17
 
-GPIO.setmode(GPIO.BCM)
-GPIO.setup(FLOAT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-
-dht_sensor = adafruit_dht.DHT22(DHT_PIN, use_pulseio=False)
+if SENSOR_MODE:
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(FLOAT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    dht_sensor = adafruit_dht.DHT22(DHT_PIN, use_pulseio=False)
+    log.info("Sensor mode: HARDWARE")
+else:
+    dht_sensor = None
+    log.warning("Sensor mode: STUB — hardware libraries not found; returning simulated values")
 
 # ---------------------------------------------------------------------------
 # Shared state — last known good values
@@ -147,35 +161,44 @@ def _read_sensors():
     """Read all sensors; update _state with successfully-read values."""
     new = {}
 
-    # DHT22 — temperature + humidity
-    try:
-        temp = dht_sensor.temperature
-        hum  = dht_sensor.humidity
-        if temp is not None and hum is not None:
-            new["temp"]     = round(float(temp), 1)
-            new["humidity"] = round(float(hum),  1)
-        else:
-            log.warning("DHT22 returned None — keeping last known value")
-    except RuntimeError as exc:
-        log.error("DHT22 read error: %s", exc)
-    except Exception as exc:
-        log.error("DHT22 unexpected error: %s", exc)
+    if not SENSOR_MODE:
+        # Stub mode — simulate gentle fluctuation around defaults
+        import random
+        with _state_lock:
+            new["temp"]     = round(_state["temp"]     + random.uniform(-0.2, 0.2), 1)
+            new["humidity"] = round(_state["humidity"] + random.uniform(-0.5, 0.5), 1)
+            new["co2"]      = max(400, _state["co2"]   + random.randint(-10, 10))
+            new["water"]    = "OK"
+    else:
+        # DHT22 — temperature + humidity
+        try:
+            temp = dht_sensor.temperature
+            hum  = dht_sensor.humidity
+            if temp is not None and hum is not None:
+                new["temp"]     = round(float(temp), 1)
+                new["humidity"] = round(float(hum),  1)
+            else:
+                log.warning("DHT22 returned None — keeping last known value")
+        except RuntimeError as exc:
+            log.error("DHT22 read error: %s", exc)
+        except Exception as exc:
+            log.error("DHT22 unexpected error: %s", exc)
 
-    # MH-Z19B — CO2 PPM
-    try:
-        result = mh_z19.read_all()
-        if result and "co2" in result:
-            new["co2"] = int(result["co2"])
-        else:
-            log.warning("MH-Z19B returned no data — keeping last known value")
-    except Exception as exc:
-        log.error("MH-Z19B read error: %s", exc)
+        # MH-Z19B — CO2 PPM
+        try:
+            result = mh_z19.read_all()
+            if result and "co2" in result:
+                new["co2"] = int(result["co2"])
+            else:
+                log.warning("MH-Z19B returned no data — keeping last known value")
+        except Exception as exc:
+            log.error("MH-Z19B read error: %s", exc)
 
-    # Float switch — water level
-    try:
-        new["water"] = "OK" if GPIO.input(FLOAT_PIN) else "LOW"
-    except Exception as exc:
-        log.error("Float switch read error: %s", exc)
+        # Float switch — water level
+        try:
+            new["water"] = "OK" if GPIO.input(FLOAT_PIN) else "LOW"
+        except Exception as exc:
+            log.error("Float switch read error: %s", exc)
 
     with _state_lock:
         _state.update(new)
@@ -315,4 +338,3 @@ def save_settings():
 if __name__ == "__main__":
     log.info("Starting Incubator Monitor on http://0.0.0.0:5000")
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
-
