@@ -349,9 +349,7 @@
 </div>
 
 <!-- =====================================================================
-     LIVE DATA FETCH LOOP
-     Calls /api/data every 5 seconds and updates the four gauges + water
-     tank without touching any other part of the DOM.
+     LIVE DATA FETCH LOOP + HISTORY + SETTINGS PERSISTENCE
      ===================================================================== -->
 <script>
 (function () {
@@ -443,12 +441,47 @@
   poll();
   setInterval(poll, 5000);
 
-  // --- Setpoint +/- buttons -----------------------------------------------
-  var setpoint = 20;
-  var elSetpoint = document.getElementById("val-setpoint");
+  // =========================================================================
+  // SETTINGS — load from DB on open, save to DB on Save button
+  // =========================================================================
+  var setpoint    = 20;
+  var elSetpoint  = document.getElementById("val-setpoint");
   var SETPOINT_MIN = 10;
   var SETPOINT_MAX = 40;
+  var optimalBand  = document.querySelector(".absolute.inset-x-0");
 
+  function applyOptimalBand(tempMin, tempMax) {
+    var SCALE_MAX = 50;
+    tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
+    tempMax = Math.min(Math.max(tempMax, 0), SCALE_MAX);
+    var topPct    = (tempMax / SCALE_MAX) * 100;
+    var heightPct = ((tempMax - tempMin) / SCALE_MAX) * 100;
+    if (optimalBand) {
+      optimalBand.style.top    = (100 - topPct) + "%";
+      optimalBand.style.height = heightPct + "%";
+      optimalBand.style.bottom = "auto";
+    }
+  }
+
+  // Load settings from DB and apply them to the UI
+  fetch("/api/settings")
+    .then(function (r) { return r.json(); })
+    .then(function (s) {
+      if (s.setpoint) {
+        setpoint = parseInt(s.setpoint, 10);
+        elSetpoint.textContent = setpoint;
+      }
+      if (s.temp_min)    document.getElementById("temp-min").value = s.temp_min;
+      if (s.temp_max)    document.getElementById("temp-max").value = s.temp_max;
+      if (s.temp_min && s.temp_max) {
+        applyOptimalBand(parseFloat(s.temp_min), parseFloat(s.temp_max));
+      }
+    })
+    .catch(function (err) {
+      console.warn("[incubator] Failed to load settings:", err);
+    });
+
+  // Setpoint +/- buttons
   document.getElementById("btn-setpoint-up").addEventListener("click", function () {
     if (setpoint < SETPOINT_MAX) {
       setpoint++;
@@ -463,47 +496,72 @@
     }
   });
 
-  // --- Save settings -------------------------------------------------------
-  // Updates the optimal band overlay on the graph to reflect the saved temp range.
-  var optimalBand = document.querySelector(".absolute.inset-x-0");
-
+  // Save settings — persist to DB then update graph band
   document.getElementById("save-settings").addEventListener("click", function () {
     var tempMin = parseFloat(document.getElementById("temp-min").value) || 24;
     var tempMax = parseFloat(document.getElementById("temp-max").value) || 32;
-    var SCALE_MAX = 50; // degrees C full scale for graph
 
-    tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
-    tempMax = Math.min(Math.max(tempMax, 0), SCALE_MAX);
-
-    var topPct    = (tempMax / SCALE_MAX) * 100;
-    var heightPct = ((tempMax - tempMin) / SCALE_MAX) * 100;
-
-    if (optimalBand) {
-      optimalBand.style.top    = (100 - topPct) + "%";
-      optimalBand.style.height = heightPct + "%";
-      optimalBand.style.bottom = "auto";
-    }
-
+    applyOptimalBand(tempMin, tempMax);
     document.getElementById("settings-modal").classList.add("hidden");
+
+    fetch("/api/settings", {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({
+        setpoint: String(setpoint),
+        temp_min: String(tempMin),
+        temp_max: String(tempMax)
+      })
+    }).catch(function (err) {
+      console.warn("[incubator] Failed to save settings:", err);
+    });
   });
 
-  // --- Expand graph --------------------------------------------------------
-  var elIconPlay = document.getElementById("icon-play");
+  // =========================================================================
+  // HISTORY — load last 24 h of readings and plot them on the graph
+  // =========================================================================
+  var elGraphPoints = document.getElementById("graph-points");
 
-  // --- Expand / collapse graph card --------------------------------------
-  var graphCard = document.getElementById("btn-play").closest("section");
+  function plotHistory(points) {
+    // Clear existing static dots
+    elGraphPoints.innerHTML = "";
+    if (!points || points.length === 0) return;
+
+    var total = points.length;
+    points.forEach(function (p, i) {
+      if (p.temp === null || p.temp === undefined) return;
+      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
+      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
+      var dot = document.createElement("div");
+      dot.className = "absolute w-2 h-2 bg-secondary rounded-full -translate-x-1/2 -translate-y-1/2";
+      dot.style.left   = leftPct + "%";
+      dot.style.bottom = bottomPct + "%";
+      dot.title = p.ts + "  " + p.temp + "°C";
+      elGraphPoints.appendChild(dot);
+    });
+  }
+
+  fetch("/api/history?hours=24")
+    .then(function (r) { return r.json(); })
+    .then(function (data) { plotHistory(data.points); })
+    .catch(function (err) {
+      console.warn("[incubator] Failed to load history:", err);
+    });
+
+  // =========================================================================
+  // EXPAND / COLLAPSE graph card
+  // =========================================================================
+  var elIconPlay  = document.getElementById("icon-play");
+  var graphCard   = document.getElementById("btn-play").closest("section");
   var graphExpanded = false;
 
   document.getElementById("btn-play").addEventListener("click", function () {
     graphExpanded = !graphExpanded;
     elIconPlay.textContent = graphExpanded ? "close_fullscreen" : "play_arrow";
-
     if (graphExpanded) {
-      // Save original classes and expand to fixed fullscreen overlay
       graphCard.dataset.origClass = graphCard.className;
       graphCard.className = "fixed inset-4 z-40 bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col shadow-2xl";
     } else {
-      // Restore original card classes
       graphCard.className = graphCard.dataset.origClass;
     }
   });
