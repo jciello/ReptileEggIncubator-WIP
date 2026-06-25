@@ -217,7 +217,7 @@
 <div class="h-px bg-outline-variant w-full"></div>
 </div>
 <div class="absolute inset-x-0 top-1/4 h-1/2 bg-primary/5 border-y border-primary/20"></div>
-<div class="absolute inset-0 pointer-events-none" id="graph-points">
+<div class="absolute inset-0" id="graph-points">
 <!-- Points will be scaled relatively -->
 <script>
                                 (function() {
@@ -522,8 +522,62 @@
   // =========================================================================
   var elGraphPoints = document.getElementById("graph-points");
 
+  // --- Tooltip -----------------------------------------------------------
+  var tooltip = document.createElement("div");
+  tooltip.id = "graph-tooltip";
+  tooltip.style.cssText = [
+    "position:absolute",
+    "pointer-events:none",
+    "display:none",
+    "background:var(--color-surface-container-highest,#e1e3e4)",
+    "color:var(--color-on-surface,#191c1d)",
+    "border:1px solid var(--color-outline-variant,#c0cab9)",
+    "border-radius:8px",
+    "padding:6px 10px",
+    "font-size:11px",
+    "font-family:'JetBrains Mono',monospace",
+    "white-space:nowrap",
+    "z-index:50",
+    "box-shadow:0 4px 12px rgba(0,0,0,0.08)",
+    "transform:translate(-50%,-110%)",
+    "transition:opacity 0.1s"
+  ].join(";");
+  // Tooltip is appended to the graph wrapper, not graph-points, so it
+  // doesn't get clipped by the points container.
+  elGraphPoints.parentElement.style.position = "relative";
+  elGraphPoints.parentElement.appendChild(tooltip);
+
+  function showTooltip(dot, label) {
+    tooltip.textContent = label;
+    tooltip.style.display = "block";
+    // Position relative to parent container
+    var parentRect = elGraphPoints.parentElement.getBoundingClientRect();
+    var dotRect    = dot.getBoundingClientRect();
+    var leftPx = dotRect.left - parentRect.left + dotRect.width / 2;
+    var topPx  = dotRect.top  - parentRect.top;
+    tooltip.style.left = leftPx + "px";
+    tooltip.style.top  = topPx  + "px";
+    // Clamp so tooltip doesn't overflow left/right edge
+    var tW = tooltip.offsetWidth;
+    var pW = elGraphPoints.parentElement.offsetWidth;
+    if (leftPx - tW / 2 < 4)      tooltip.style.left = (tW / 2 + 4) + "px";
+    if (leftPx + tW / 2 > pW - 4) tooltip.style.left = (pW - tW / 2 - 4) + "px";
+  }
+
+  function hideTooltip() {
+    tooltip.style.display = "none";
+  }
+
+  function formatTooltip(p) {
+    // Format UTC timestamp to local HH:MM and show temp
+    var d = new Date(p.ts + "Z");
+    var time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    var date = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return date + "  " + time + "  —  " + p.temp + " °C";
+  }
+
+  // --- Plot ---------------------------------------------------------------
   function plotHistory(points) {
-    // Clear existing static dots
     elGraphPoints.innerHTML = "";
     if (!points || points.length === 0) return;
 
@@ -532,11 +586,31 @@
       if (p.temp === null || p.temp === undefined) return;
       var leftPct   = (i / Math.max(total - 1, 1)) * 100;
       var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
+
       var dot = document.createElement("div");
-      dot.className = "absolute w-2 h-2 bg-secondary rounded-full -translate-x-1/2 -translate-y-1/2";
+      // Larger invisible hit area wrapping the visible dot
+      dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
       dot.style.left   = leftPct + "%";
       dot.style.bottom = bottomPct + "%";
-      dot.title = p.ts + "  " + p.temp + "°C";
+      dot.style.width  = "16px";
+      dot.style.height = "16px";
+
+      var inner = document.createElement("div");
+      inner.className = "w-2 h-2 bg-secondary rounded-full transition-transform duration-100";
+      dot.appendChild(inner);
+
+      // Hover handlers
+      dot.addEventListener("mouseenter", function () {
+        inner.style.transform = "scale(2)";
+        inner.style.background = "var(--color-primary,#0d6016)";
+        showTooltip(dot, formatTooltip(p));
+      });
+      dot.addEventListener("mouseleave", function () {
+        inner.style.transform = "";
+        inner.style.background = "";
+        hideTooltip();
+      });
+
       elGraphPoints.appendChild(dot);
     });
   }
