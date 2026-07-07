@@ -2,7 +2,7 @@
 MAX30105 Egg Heartbeat / Pulse Test Script
 ------------------------------------------
 Uses IR LED only to detect embryo movement / heartbeat through the egg shell.
-Prints raw IR values, a simple rolling baseline, and flags when a pulse peak
+Prints raw IR values, a slow-tracking baseline, and flags when a pulse peak
 is detected above the threshold.
 
 Wiring (Pi 3B):
@@ -25,60 +25,73 @@ from smbus2 import SMBus
 # ---------------------------------------------------------------------------
 I2C_ADDRESS = 0x57
 
-REG_INTR_STATUS_1 = 0x00
-REG_INTR_ENABLE_1 = 0x02
-REG_FIFO_WR_PTR   = 0x04
-REG_FIFO_OVF_CTR  = 0x05
-REG_FIFO_RD_PTR   = 0x06
-REG_FIFO_DATA      = 0x07
-REG_FIFO_CONFIG    = 0x08
-REG_MODE_CONFIG    = 0x09
-REG_SPO2_CONFIG    = 0x0A
-REG_LED1_PA        = 0x0C   # Red LED  — not used for egg detection
-REG_LED2_PA        = 0x0D   # IR LED
+REG_INTR_STATUS_1   = 0x00
+REG_INTR_ENABLE_1    = 0x02
+REG_FIFO_WR_PTR      = 0x04
+REG_FIFO_OVF_CTR     = 0x05
+REG_FIFO_RD_PTR      = 0x06
+REG_FIFO_DATA        = 0x07
+REG_FIFO_CONFIG      = 0x08
+REG_MODE_CONFIG      = 0x09
+REG_SPO2_CONFIG      = 0x0A
+REG_LED1_PA          = 0x0C   # Red LED  — kept off for this test
+REG_LED2_PA          = 0x0D   # IR LED
+REG_MULTI_LED_CTRL1  = 0x11   # Chooses which LED populates FIFO slot 1 & 2
+REG_PART_ID          = 0xFF
 
 # ---------------------------------------------------------------------------
 # Tuning parameters
 # ---------------------------------------------------------------------------
-IR_LED_AMPLITUDE  = 0x1F    # 0x00=off … 0xFF=max; start low, increase if weak signal
-SAMPLE_RATE       = 0x04    # 0x04 = 200 samples/sec  (bits [4:2] of SPO2_CONFIG)
+IR_LED_AMPLITUDE  = 0xFF    # 0x00=off … 0xFF=max; raise further if signal is weak
+SAMPLE_RATE       = 0x00    # 0x00 = 50 samples/sec (slowest setting)
 PULSE_WIDTH       = 0x03    # 0x03 = 411 µs / 18-bit resolution (bits [1:0])
 ADC_RANGE         = 0x20    # 0x20 = 4096 nA full scale (bits [6:5])
-FIFO_AVG_SAMPLES  = 0x00    # no averaging — we want every raw sample
-BASELINE_WINDOW   = 200     # number of samples for rolling baseline
-PULSE_THRESHOLD   = 500     # IR must exceed baseline by this much to count as peak
+FIFO_AVG_SAMPLES  = 0x00    # no hardware averaging — we want every raw sample
+BASELINE_ALPHA    = 0.02    # slow EMA smoothing factor (lower = slower baseline)
+PULSE_THRESHOLD   = 50      # delta above baseline that counts as a pulse; retune empirically
 
 
 def setup_sensor(bus: SMBus) -> None:
-    """Reset and configure MAX30105 in Heart Rate mode (IR LED only)."""
+    """Reset and configure MAX30105 in Multi-LED mode with IR only active."""
     # Soft reset — clears all registers
     bus.write_byte_data(I2C_ADDRESS, REG_MODE_CONFIG, 0x40)
     time.sleep(0.1)
 
-    # FIFO config: no sample averaging, FIFO rollover enabled
-    bus.write_byte_data(I2C_ADDRESS, REG_FIFO_CONFIG, (FIFO_AVG_SAMPLES << 5) | 0x10)
+    # Sanity check: confirm we're actually talking to a MAX30105/30102
+    part_id = bus.read_byte_data(I2C_ADDRESS, REG_PART_ID)
+    if part_id != 0x15:
+        raise OSError(f"Unexpected part ID 0x{part_id:02X} (expected 0x15) — check wiring/address")
 
-    # Heart Rate mode: IR LED only (0x02)
-    bus.write_byte_data(I2C_ADDRESS, REG_MODE_CONFIG, 0x02)
+    # FIFO config: no averaging, FIFO rollover enabled, almost-full at 17
+    bus.write_byte_data(I2C_ADDRESS, REG_FIFO_CONFIG, (FIFO_AVG_SAMPLES << 5) | 0x10 | 0x0F)
+
+    # Multi-LED mode (0x07) lets us choose which LED populates each FIFO slot.
+    # NOTE: "Heart Rate mode" (0x02) drives the RED LED only, not IR — using it
+    # here while only setting LED2_PA (IR) means NO LED is ever lit.
+    bus.write_byte_data(I2C_ADDRESS, REG_MODE_CONFIG, 0x07)
 
     # SpO2 config: ADC range | sample rate | pulse width
     bus.write_byte_data(I2C_ADDRESS, REG_SPO2_CONFIG, ADC_RANGE | SAMPLE_RATE | PULSE_WIDTH)
 
-    # IR LED amplitude only (Red LED left off)
+    # Slot 1 = IR LED, slot 2 = disabled → each FIFO sample is 3 bytes, IR-only
+    bus.write_byte_data(I2C_ADDRESS, REG_MULTI_LED_CTRL1, 0x02)
+
+    # Only power the IR LED; keep Red off
     bus.write_byte_data(I2C_ADDRESS, REG_LED2_PA, IR_LED_AMPLITUDE)
+    bus.write_byte_data(I2C_ADDRESS, REG_LED1_PA, 0x00)
 
     # Reset FIFO pointers so we start clean
     bus.write_byte_data(I2C_ADDRESS, REG_FIFO_WR_PTR, 0x00)
     bus.write_byte_data(I2C_ADDRESS, REG_FIFO_OVF_CTR, 0x00)
     bus.write_byte_data(I2C_ADDRESS, REG_FIFO_RD_PTR, 0x00)
+    time.sleep(0.1)  # let FIFO stabilise after reset
 
 
 def get_num_samples_available(bus: SMBus) -> int:
     """Return how many unread samples are in the FIFO."""
     wr_ptr = bus.read_byte_data(I2C_ADDRESS, REG_FIFO_WR_PTR)
     rd_ptr = bus.read_byte_data(I2C_ADDRESS, REG_FIFO_RD_PTR)
-    num = (wr_ptr - rd_ptr) % 32   # FIFO depth is 32 samples
-    return num
+    return (wr_ptr - rd_ptr) % 32   # FIFO depth is 32 samples
 
 
 def read_all_samples(bus: SMBus) -> list[int]:
@@ -87,7 +100,7 @@ def read_all_samples(bus: SMBus) -> list[int]:
     if num == 0:
         return []
 
-    # In Heart Rate mode each sample is 3 bytes (IR only)
+    # With only slot 1 (IR) active, each sample is still 3 bytes
     raw = bus.read_i2c_block_data(I2C_ADDRESS, REG_FIFO_DATA, num * 3)
     samples = []
     for i in range(num):
@@ -100,8 +113,10 @@ def read_all_samples(bus: SMBus) -> list[int]:
 def check_fifo_overflow(bus: SMBus) -> bool:
     ovf = bus.read_byte_data(I2C_ADDRESS, REG_FIFO_OVF_CTR)
     if ovf > 0:
-        print(f"  ⚠ FIFO overflow ({ovf} samples lost) — consider lowering sample rate")
+        # Hard reset FIFO pointers to recover cleanly
+        bus.write_byte_data(I2C_ADDRESS, REG_FIFO_WR_PTR,  0x00)
         bus.write_byte_data(I2C_ADDRESS, REG_FIFO_OVF_CTR, 0x00)
+        bus.write_byte_data(I2C_ADDRESS, REG_FIFO_RD_PTR,  0x00)
         return True
     return False
 
@@ -112,11 +127,11 @@ def main() -> None:
     print("=" * 60)
     print(f"  IR LED amplitude : 0x{IR_LED_AMPLITUDE:02X}")
     print(f"  Pulse threshold  : baseline + {PULSE_THRESHOLD}")
-    print(f"  Baseline window  : {BASELINE_WINDOW} samples")
+    print(f"  Baseline EMA a   : {BASELINE_ALPHA}")
     print()
 
-    baseline_buf: collections.deque[int] = collections.deque(maxlen=BASELINE_WINDOW)
-    last_peak = False   # True while IR is above threshold (for edge detection)
+    baseline = None    # slow exponential moving average, computed BEFORE each new sample is folded in
+    last_peak = False  # True while IR is above threshold (for edge detection)
     pulse_count = 0
     start_time = time.time()
 
@@ -133,6 +148,7 @@ def main() -> None:
         print("Press Ctrl+C to stop.\n")
         print(f"{'IR Raw':<12} {'Baseline':<12} {'Delta':<10} {'Pulse'}")
         print("-" * 50)
+        _last_print = [time.time()]  # mutable so inner scope can update it
 
         try:
             while True:
@@ -140,10 +156,13 @@ def main() -> None:
                 samples = read_all_samples(bus)
 
                 for ir in samples:
-                    # Update rolling baseline with a slow-moving average
-                    baseline_buf.append(ir)
-                    baseline = int(sum(baseline_buf) / len(baseline_buf))
-                    delta    = ir - baseline
+                    if baseline is None:
+                        baseline = float(ir)  # seed on first sample
+
+                    # Delta uses the baseline BEFORE updating it with this sample,
+                    # so a real pulse doesn't get partially absorbed into its own baseline.
+                    delta = ir - baseline
+                    baseline += BASELINE_ALPHA * (ir - baseline)
 
                     # Detect rising edge above threshold (one pulse event per crossing)
                     is_peak = delta > PULSE_THRESHOLD
@@ -152,15 +171,17 @@ def main() -> None:
                         elapsed = time.time() - start_time
                         bpm_estimate = (pulse_count / elapsed) * 60 if elapsed > 5 else "—"
                         bpm_str = f"{bpm_estimate:.0f} BPM" if isinstance(bpm_estimate, float) else bpm_estimate
-                        print(f"{ir:<12} {baseline:<12} {delta:<10} *** PULSE #{pulse_count}  ({bpm_str})")
+                        print(f"{ir:<12} {baseline:<12.1f} {delta:<10.1f} *** PULSE #{pulse_count}  ({bpm_str})")
                     else:
-                        # Print every 20th sample to avoid flooding the terminal
-                        if len(baseline_buf) % 20 == 0:
-                            print(f"{ir:<12} {baseline:<12} {delta:<10}")
+                        # Print once per second to keep output readable
+                        now_t = time.time()
+                        if now_t - _last_print[0] >= 1.0:
+                            _last_print[0] = now_t
+                            print(f"{ir:<12} {baseline:<12.1f} {delta:<10.1f}")
 
                     last_peak = is_peak
 
-                time.sleep(0.02)   # 20 ms loop — fast enough to keep up with 200 sps
+                time.sleep(0.01)   # 10 ms loop — drain FIFO before it fills
 
         except KeyboardInterrupt:
             elapsed = time.time() - start_time
