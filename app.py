@@ -83,7 +83,7 @@ def init_db():
             INSERT OR IGNORE INTO settings (key, value) VALUES
                 ('setpoint',    '28'),
                 ('temp_min',    '24'),
-                ('temp_max',    '32'),
+                ('temp_max',    '32'),incub
                 ('humidity_min','60'),
                 ('humidity_max','80'),
                 ('co2_max',     '2000');
