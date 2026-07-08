@@ -5,7 +5,7 @@ Measures heart rate from a finger using BOTH LEDs:
   - IR drives beat detection (better tissue penetration, the standard
     channel used for pulse detection)
   - Red is read alongside as a second view through the finger tissue,
-    for comparison / reference (and for SpO2-style ratio work later)
+    for comparison / reference
 
 Detection approach:
   - DC (baseline) removal so we isolate the pulsatile AC component
@@ -13,14 +13,9 @@ Detection approach:
   - An ADAPTIVE threshold based on the signal's own recent amplitude,
     instead of a fixed magic number, since pulse amplitude varies a lot
     by finger, pressure, and LED power
-  - HYSTERESIS: the signal must rise above a high threshold to arm a
-    beat, then fall back below a separate, lower threshold before it can
-    arm again. A single threshold lets a real pulse's dicrotic notch
-    (a small secondary bump after the main beat) re-trigger detection,
-    which silently doubles the BPM count — hysteresis is what stops that.
-  - A refractory period between beats: both a hard floor (no faster than
-    MAX_BPM) and an adaptive floor tied to the person's own recent beat
-    spacing, so detection can't fire twice for one real heartbeat
+  - A refractory period between beats, so a noisy/jittery signal near a
+    real beat can't get counted as two beats (hearts can't beat faster
+    than ~220 BPM, so anything closer than that is ignored)
   - BPM computed from the average of the last several inter-beat
     intervals (IBI), not "beats so far / total time elapsed"
 
@@ -69,32 +64,16 @@ FIFO_AVG_SAMPLES  = 0x00    # no hardware averaging
 # ---------------------------------------------------------------------------
 # Pulse-detection tuning
 # ---------------------------------------------------------------------------
-DC_ALPHA           = 0.02   # slow EMA: tracks the baseline (DC) level to subtract out
-AC_SMOOTH_ALPHA     = 0.2    # fast EMA: smooths the AC signal — lowered from a more aggressive
-                              # value to further flatten the dicrotic notch relative to the
-                              # main systolic peak, so it's less likely to reach threshold at all
-ENVELOPE_DECAY      = 0.995  # per-sample decay of the running min/max envelope
-
-THRESHOLD_RATIO_HIGH = 0.55  # fraction of envelope amplitude needed to ARM a beat (rising edge)
-THRESHOLD_RATIO_LOW  = 0.30  # signal must fall back below this before it can arm again —
-                              # this hysteresis gap is what stops the dicrotic notch (which
-                              # usually doesn't dip this low) from being counted as a 2nd beat
-
-MIN_AMPLITUDE       = 15     # ignore envelopes this small — treat as noise/no real pulse
-
-MIN_BPM             = 40
-MAX_BPM             = 180    # hard ceiling; a fixed 220 BPM was too permissive and let the
-                              # notch through — 180 still comfortably covers real fingertip HR
-MIN_IBI_SEC         = 60.0 / MAX_BPM   # hard floor, ~333 ms
-MAX_IBI_SEC         = 60.0 / MIN_BPM
-
-ADAPTIVE_REFRACTORY_FRACTION = 0.6  # ALSO reject any beat sooner than 60% of the recent average
-                                     # IBI — this adapts the refractory window to the person's
-                                     # actual heart rate rather than relying on one fixed floor,
-                                     # since a fixed 333ms floor is too loose for someone at
-                                     # 150+ BPM and unnecessarily tight for someone at 50 BPM
-
-IBI_HISTORY_LEN     = 6      # average BPM over the last N beats
+DC_ALPHA          = 0.02   # slow EMA: tracks the baseline (DC) level to subtract out
+AC_SMOOTH_ALPHA    = 0.3    # fast EMA: light smoothing of the AC signal to cut sample noise
+ENVELOPE_DECAY     = 0.995  # per-sample decay of the running min/max envelope
+THRESHOLD_RATIO    = 0.5    # fraction of envelope amplitude that counts as "risen enough"
+MIN_AMPLITUDE      = 15     # ignore envelopes this small — treat as noise/no real pulse
+MIN_BPM            = 40
+MAX_BPM            = 220
+MIN_IBI_SEC        = 60.0 / MAX_BPM
+MAX_IBI_SEC        = 60.0 / MIN_BPM
+IBI_HISTORY_LEN    = 6      # average BPM over the last N beats
 FINGER_DC_THRESHOLD = 20000  # raw IR level below this = "no finger on sensor"; retune to your hardware
 
 
@@ -156,9 +135,8 @@ def check_fifo_overflow(bus: SMBus) -> bool:
 class PulseDetector:
     """
     Tracks DC baseline, AC (pulsatile) component, an adaptive envelope,
-    and beat timing using a hysteresis threshold plus a refractory period.
-    Call update(ir, t) once per sample; it returns True exactly on samples
-    where a new beat is confirmed.
+    and beat timing with a refractory period. Call update(ir, t) once per
+    sample; it returns True exactly on samples where a new beat is confirmed.
     """
 
     def __init__(self):
@@ -169,19 +147,12 @@ class PulseDetector:
         self.ac_smooth = 0.0
         self.env_max = 0.0
         self.env_min = 0.0
-        self.armed = True          # True = ready to detect the next rising edge
+        self.above_threshold = False
         self.last_beat_time = None
         self.ibi_history = collections.deque(maxlen=IBI_HISTORY_LEN)
 
     def finger_present(self, ir_raw: float) -> bool:
         return ir_raw > FINGER_DC_THRESHOLD
-
-    def _min_interval(self) -> float:
-        """Hard floor, tightened further by an adaptive floor once we know the person's rate."""
-        if not self.ibi_history:
-            return MIN_IBI_SEC
-        avg_ibi = sum(self.ibi_history) / len(self.ibi_history)
-        return max(MIN_IBI_SEC, avg_ibi * ADAPTIVE_REFRACTORY_FRACTION)
 
     def update(self, ir_raw: int, t: float) -> bool:
         if not self.finger_present(ir_raw):
@@ -191,56 +162,39 @@ class PulseDetector:
         if self.dc is None:
             self.dc = float(ir_raw)
 
-        # Slow baseline isolates the AC (pulsatile) component
         self.dc += DC_ALPHA * (ir_raw - self.dc)
         raw_ac = ir_raw - self.dc
-
-        # Light smoothing rejects single-sample noise and blunts the notch
         self.ac_smooth += AC_SMOOTH_ALPHA * (raw_ac - self.ac_smooth)
 
-        # Adaptive envelope so the threshold tracks the signal's real amplitude
         self.env_max = max(self.ac_smooth, self.env_max * ENVELOPE_DECAY)
         self.env_min = min(self.ac_smooth, self.env_min * ENVELOPE_DECAY)
         amplitude = self.env_max - self.env_min
 
         if amplitude < MIN_AMPLITUDE:
+            self.above_threshold = False
             return False
 
-        high_thresh = self.env_min + amplitude * THRESHOLD_RATIO_HIGH
-        low_thresh  = self.env_min + amplitude * THRESHOLD_RATIO_LOW
+        threshold = self.env_min + amplitude * THRESHOLD_RATIO
+        is_above = self.ac_smooth > threshold
 
-        # Hysteresis re-arm: once we've fired, we don't accept a new beat until
-        # the signal actually falls back below the low threshold. This is what
-        # blocks the dicrotic notch — a real notch wobble typically doesn't dip
-        # that far back down, so it can't re-arm detection on its own.
-        if not self.armed:
-            if self.ac_smooth < low_thresh:
-                self.armed = True
-            return False
+        beat = False
+        if is_above and not self.above_threshold:
+            if self.last_beat_time is None:
+                self.last_beat_time = t
+                beat = True
+            else:
+                ibi = t - self.last_beat_time
+                if MIN_IBI_SEC <= ibi <= MAX_IBI_SEC:
+                    self.ibi_history.append(ibi)
+                    self.last_beat_time = t
+                    beat = True
+                elif ibi > MAX_IBI_SEC:
+                    self.last_beat_time = t
+                # ibi < MIN_IBI_SEC: too soon after the last beat — refractory
+                # period rejects this as noise, not a second real beat
 
-        if self.ac_smooth <= high_thresh:
-            return False
-
-        # Signal just crossed the high threshold while armed -> candidate beat
-        self.armed = False
-
-        if self.last_beat_time is None:
-            self.last_beat_time = t
-            return True
-
-        ibi = t - self.last_beat_time
-        if ibi < self._min_interval():
-            # Too soon to be a real second beat — refractory rejection.
-            # Don't update last_beat_time; treat as noise on top of the real beat.
-            return False
-
-        if ibi <= MAX_IBI_SEC:
-            self.ibi_history.append(ibi)
-        # else: unusually long gap (e.g. brief contact loss) — accept the beat
-        # timing but don't let the stale interval distort the IBI average
-
-        self.last_beat_time = t
-        return True
+        self.above_threshold = is_above
+        return beat
 
     def bpm(self):
         if len(self.ibi_history) == 0:
