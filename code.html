@@ -217,7 +217,7 @@
 <div class="h-px bg-outline-variant w-full"></div>
 </div>
 <div class="absolute inset-x-0 top-1/4 h-1/2 bg-primary/5 border-y border-primary/20"></div>
-<div class="absolute inset-0" id="graph-points">
+<div class="absolute inset-0 pointer-events-none" id="graph-points">
 <!-- Points will be scaled relatively -->
 <script>
                                 (function() {
@@ -242,8 +242,8 @@
 <span class="">24:00</span>
 </div>
 </div>
-<button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
-<span id="icon-play" class="material-symbols-outlined text-2xl">play_arrow</span>
+<button class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
+<span class="material-symbols-outlined text-2xl">play_arrow</span>
 </button>
 </section>
 </div>
@@ -255,26 +255,8 @@
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
 <span class="font-data-mono text-xs text-primary font-bold">UNIT_SCAN_ACTIVE</span>
 </div>
-<div class="flex-1 grid grid-cols-7 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
-<script>
-                    (function() {
-                        let html = '';
-                        const states = [1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1];
-                        states.forEach(isActive => {
-                            const colorClass = isActive ? 'text-primary border-primary' : 'text-error border-error';
-                            const colorBase = isActive ? 'primary' : 'error';
-                            html += `
-                            <div class="flex flex-col items-center relative group/sensor cursor-pointer">
-                                <div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">
-                                    <div class="absolute inset-0 border-2 border-${colorBase} rounded-full pulse-layer opacity-20"></div>
-                                    <div class="absolute inset-0 border-2 border-${colorBase} rounded-full pulse-layer pulse-delay-1 opacity-20"></div>
-                                    <span class="material-symbols-outlined text-3xl text-${colorBase}" style="font-variation-settings: 'FILL' 1;">egg</span>
-                                </div>
-                            </div>`;
-                        });
-                        document.write(html);
-                    })();
-                </script>
+<div id="egg-grid" class="flex-1 grid grid-cols-7 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
+<!-- Egg indicators populated live by /api/pulse -->
 </div>
 </section>
 <!-- Card 2: Temperature Control -->
@@ -284,15 +266,15 @@
 <span class="material-symbols-outlined text-primary text-xl">thermostat</span>
 </div>
 <div class="flex flex-col items-center justify-around flex-1 gap-md pb-md">
-<button id="btn-setpoint-up" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
+<button class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
 <div class="flex flex-col items-center">
 <div class="relative flex items-center justify-center">
-<span id="val-setpoint" class="font-display-value text-6xl md:text-7xl text-on-surface leading-none md:text-8xl">20</span>
+<span class="font-display-value text-6xl md:text-7xl text-on-surface leading-none md:text-8xl">20</span>
 <span class="absolute -right-8 top-0 font-label-caps text-2xl text-primary-container">°</span>
 </div>
 <span class="font-label-caps text-xs text-on-surface-variant mt-4 tracking-[0.3em] font-bold text-sm">SETPOINT °C</span>
 </div>
-<button id="btn-setpoint-down" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
+<button class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
 </div>
 </section>
 </div>
@@ -349,7 +331,9 @@
 </div>
 
 <!-- =====================================================================
-     LIVE DATA FETCH LOOP + HISTORY + SETTINGS PERSISTENCE
+     LIVE DATA FETCH LOOP
+     Calls /api/data every 5 seconds and updates the four gauges + water
+     tank without touching any other part of the DOM.
      ===================================================================== -->
 <script>
 (function () {
@@ -442,203 +426,59 @@
   setInterval(poll, 5000);
 
   // =========================================================================
-  // SETTINGS — load from DB on open, save to DB on Save button
+  // PULSE SENSORS — poll /api/pulse every 2 s and update egg grid
   // =========================================================================
-  var setpoint    = 20;
-  var elSetpoint  = document.getElementById("val-setpoint");
-  var SETPOINT_MIN = 10;
-  var SETPOINT_MAX = 40;
-  var optimalBand  = document.querySelector(".absolute.inset-x-0");
+  var eggGrid = document.getElementById("egg-grid");
 
-  function applyOptimalBand(tempMin, tempMax) {
-    var SCALE_MAX = 50;
-    tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
-    tempMax = Math.min(Math.max(tempMax, 0), SCALE_MAX);
-    var topPct    = (tempMax / SCALE_MAX) * 100;
-    var heightPct = ((tempMax - tempMin) / SCALE_MAX) * 100;
-    if (optimalBand) {
-      optimalBand.style.top    = (100 - topPct) + "%";
-      optimalBand.style.height = heightPct + "%";
-      optimalBand.style.bottom = "auto";
-    }
+  function renderEggGrid(sensors) {
+    if (!sensors || sensors.length === 0) return;
+    var html = "";
+    sensors.forEach(function (s) {
+      // color logic:
+      // no finger     → error (red)
+      // finger, collecting → tertiary (amber)
+      // finger + bpm  → primary (green)
+      var color, label, fillStyle;
+      if (!s.finger_on) {
+        color     = "error";
+        label     = "—";
+        fillStyle = "0";
+      } else if (!s.quality_ok || s.bpm === null) {
+        color     = "tertiary";
+        label     = "…";
+        fillStyle = "0";
+      } else {
+        color     = "primary";
+        label     = Math.round(s.bpm) + "";
+        fillStyle = "1";
+      }
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer">'
+            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">'
+            + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer opacity-20"></div>'
+            + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
+            + '<span class="material-symbols-outlined text-3xl text-' + color + '" '
+            + 'style="font-variation-settings: \'FILL\' ' + fillStyle + ';">egg</span>'
+            + '</div>'
+            + '<span class="font-data-mono text-[10px] text-' + color + ' mt-1">' + label + '</span>'
+            + '</div>';
+    });
+    eggGrid.innerHTML = html;
   }
 
-  // Load settings from DB and apply them to the UI
-  fetch("/api/settings")
-    .then(function (r) { return r.json(); })
-    .then(function (s) {
-      if (s.setpoint) {
-        setpoint = parseInt(s.setpoint, 10);
-        elSetpoint.textContent = setpoint;
-      }
-      if (s.temp_min)    document.getElementById("temp-min").value = s.temp_min;
-      if (s.temp_max)    document.getElementById("temp-max").value = s.temp_max;
-      if (s.temp_min && s.temp_max) {
-        applyOptimalBand(parseFloat(s.temp_min), parseFloat(s.temp_max));
-      }
-    })
-    .catch(function (err) {
-      console.warn("[incubator] Failed to load settings:", err);
-    });
-
-  // Setpoint +/- buttons
-  document.getElementById("btn-setpoint-up").addEventListener("click", function () {
-    if (setpoint < SETPOINT_MAX) {
-      setpoint++;
-      elSetpoint.textContent = setpoint;
-    }
-  });
-
-  document.getElementById("btn-setpoint-down").addEventListener("click", function () {
-    if (setpoint > SETPOINT_MIN) {
-      setpoint--;
-      elSetpoint.textContent = setpoint;
-    }
-  });
-
-  // Save settings — persist to DB then update graph band
-  document.getElementById("save-settings").addEventListener("click", function () {
-    var tempMin = parseFloat(document.getElementById("temp-min").value) || 24;
-    var tempMax = parseFloat(document.getElementById("temp-max").value) || 32;
-
-    applyOptimalBand(tempMin, tempMax);
-    document.getElementById("settings-modal").classList.add("hidden");
-
-    fetch("/api/settings", {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({
-        setpoint: String(setpoint),
-        temp_min: String(tempMin),
-        temp_max: String(tempMax)
+  function pollPulse() {
+    fetch("/api/pulse")
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
       })
-    }).catch(function (err) {
-      console.warn("[incubator] Failed to save settings:", err);
-    });
-  });
-
-  // =========================================================================
-  // HISTORY — load last 24 h of readings and plot them on the graph
-  // =========================================================================
-  var elGraphPoints = document.getElementById("graph-points");
-
-  // --- Tooltip -----------------------------------------------------------
-  var tooltip = document.createElement("div");
-  tooltip.id = "graph-tooltip";
-  tooltip.style.cssText = [
-    "position:absolute",
-    "pointer-events:none",
-    "display:none",
-    "background:var(--color-surface-container-highest,#e1e3e4)",
-    "color:var(--color-on-surface,#191c1d)",
-    "border:1px solid var(--color-outline-variant,#c0cab9)",
-    "border-radius:8px",
-    "padding:6px 10px",
-    "font-size:11px",
-    "font-family:'JetBrains Mono',monospace",
-    "white-space:nowrap",
-    "z-index:50",
-    "box-shadow:0 4px 12px rgba(0,0,0,0.08)",
-    "transform:translate(-50%,-110%)",
-    "transition:opacity 0.1s"
-  ].join(";");
-  // Tooltip is appended to the graph wrapper, not graph-points, so it
-  // doesn't get clipped by the points container.
-  elGraphPoints.parentElement.style.position = "relative";
-  elGraphPoints.parentElement.appendChild(tooltip);
-
-  function showTooltip(dot, label) {
-    tooltip.textContent = label;
-    tooltip.style.display = "block";
-    // Position relative to parent container
-    var parentRect = elGraphPoints.parentElement.getBoundingClientRect();
-    var dotRect    = dot.getBoundingClientRect();
-    var leftPx = dotRect.left - parentRect.left + dotRect.width / 2;
-    var topPx  = dotRect.top  - parentRect.top;
-    tooltip.style.left = leftPx + "px";
-    tooltip.style.top  = topPx  + "px";
-    // Clamp so tooltip doesn't overflow left/right edge
-    var tW = tooltip.offsetWidth;
-    var pW = elGraphPoints.parentElement.offsetWidth;
-    if (leftPx - tW / 2 < 4)      tooltip.style.left = (tW / 2 + 4) + "px";
-    if (leftPx + tW / 2 > pW - 4) tooltip.style.left = (pW - tW / 2 - 4) + "px";
-  }
-
-  function hideTooltip() {
-    tooltip.style.display = "none";
-  }
-
-  function formatTooltip(p) {
-    // Format UTC timestamp to local HH:MM and show temp
-    var d = new Date(p.ts + "Z");
-    var time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    var date = d.toLocaleDateString([], { month: "short", day: "numeric" });
-    return date + "  " + time + "  —  " + p.temp + " °C";
-  }
-
-  // --- Plot ---------------------------------------------------------------
-  function plotHistory(points) {
-    elGraphPoints.innerHTML = "";
-    if (!points || points.length === 0) return;
-
-    var total = points.length;
-    points.forEach(function (p, i) {
-      if (p.temp === null || p.temp === undefined) return;
-      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
-      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
-
-      var dot = document.createElement("div");
-      // Larger invisible hit area wrapping the visible dot
-      dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
-      dot.style.left   = leftPct + "%";
-      dot.style.bottom = bottomPct + "%";
-      dot.style.width  = "16px";
-      dot.style.height = "16px";
-
-      var inner = document.createElement("div");
-      inner.className = "w-2 h-2 bg-secondary rounded-full transition-transform duration-100";
-      dot.appendChild(inner);
-
-      // Hover handlers
-      dot.addEventListener("mouseenter", function () {
-        inner.style.transform = "scale(2)";
-        inner.style.background = "var(--color-primary,#0d6016)";
-        showTooltip(dot, formatTooltip(p));
+      .then(function (data) { renderEggGrid(data.sensors); })
+      .catch(function (err) {
+        console.warn("[incubator] /api/pulse fetch failed:", err);
       });
-      dot.addEventListener("mouseleave", function () {
-        inner.style.transform = "";
-        inner.style.background = "";
-        hideTooltip();
-      });
-
-      elGraphPoints.appendChild(dot);
-    });
   }
 
-  fetch("/api/history?hours=24")
-    .then(function (r) { return r.json(); })
-    .then(function (data) { plotHistory(data.points); })
-    .catch(function (err) {
-      console.warn("[incubator] Failed to load history:", err);
-    });
-
-  // =========================================================================
-  // EXPAND / COLLAPSE graph card
-  // =========================================================================
-  var elIconPlay  = document.getElementById("icon-play");
-  var graphCard   = document.getElementById("btn-play").closest("section");
-  var graphExpanded = false;
-
-  document.getElementById("btn-play").addEventListener("click", function () {
-    graphExpanded = !graphExpanded;
-    elIconPlay.textContent = graphExpanded ? "close_fullscreen" : "play_arrow";
-    if (graphExpanded) {
-      graphCard.dataset.origClass = graphCard.className;
-      graphCard.className = "fixed inset-4 z-40 bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col shadow-2xl";
-    } else {
-      graphCard.className = graphCard.dataset.origClass;
-    }
-  });
+  pollPulse();
+  setInterval(pollPulse, 2000);
 
 })();
 </script>
