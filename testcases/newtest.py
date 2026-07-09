@@ -1,54 +1,6 @@
-"""
-MAX30105 x3 Finger BPM Monitor (via PCA9548A I2C multiplexer)
-----------------------------------------------------------------
-Reads three MAX30105 sensors on one I2C bus using a PCA9548A multiplexer,
-since all three sensors share the same fixed I2C address (0x57) and can't
-otherwise coexist on the bus.
-
-Each sensor:
-  - Uses Red + IR (Multi-LED mode); IR drives beat detection, Red is read
-    alongside for reference
-  - Has its own independent PulseDetector — baseline, envelope, and beat
-    history are per-sensor and never shared
-
-Wiring:
-  Pi 3.3V (pin 1)  -> PCA9548A VIN  -> also direct to all 3 MAX30105 VIN
-  Pi GND   (pin 6) -> PCA9548A GND  -> also direct to all 3 MAX30105 GND
-  Pi SDA   (pin 3) -> PCA9548A SDA
-  Pi SCL   (pin 5) -> PCA9548A SCL
-  PCA9548A A0/A1/A2 -> GND (sets mux address to 0x70)
-  PCA9548A SD0/SC0  -> MAX30105 #1 SDA/SCL  (mux channel 0)
-  PCA9548A SD1/SC1  -> MAX30105 #2 SDA/SCL  (mux channel 1)
-  PCA9548A SD2/SC2  -> MAX30105 #3 SDA/SCL  (mux channel 2)
-
-IMPORTANT: only SDA/SCL run through the mux. VIN/GND go straight from the
-Pi (or a 3.3V rail) to all three sensor boards in parallel.
-
-Enable I2C first:  sudo raspi-config -> Interface Options -> I2C -> Yes
-Install deps:      pip install smbus2
-
-----------------------------------------------------------------
-CHANGES vs. original version (why beats weren't detecting reliably):
-
-1. TIMESTAMP BUG (fixed): the old code stamped every sample pulled out of
-   a single FIFO read with the same time.time() value. Since the loop
-   polls every ~10ms but the sensor only produces a new sample every 20ms
-   (50 sps), a poll often returns 2+ samples at once — and those were all
-   getting the same timestamp, corrupting inter-beat-interval math and
-   silently killing/garbling beat detection. Fixed by reconstructing each
-   sample's timestamp from the known fixed sample period instead of the
-   wall clock.
-
-2. CALIBRATION MODE (added): MIN_AMPLITUDE and FINGER_DC_THRESHOLD were
-   guesses in the original code. Real values depend on your exact LED
-   current, finger, and skin tone. Run with `--calibrate` to print the
-   live DC level, AC amplitude, and threshold for each sensor so you can
-   set these constants correctly for your hardware instead of guessing.
-"""
-
-import sys
 import time
 import collections
+import statistics
 from smbus2 import SMBus
 
 # ---------------------------------------------------------------------------
@@ -71,38 +23,54 @@ REG_MODE_CONFIG     = 0x09
 REG_SPO2_CONFIG     = 0x0A
 REG_LED1_PA         = 0x0C   # Red LED
 REG_LED2_PA         = 0x0D   # IR LED
-REG_MULTI_LED_CTRL1 = 0x11
+REG_MULTI_LED_CTRL1 = 0x11   # Slot2 (bits 6:4) | Slot1 (bits 2:0)
 REG_PART_ID         = 0xFF
+
+# Multi-LED slot codes (SPO2_CONFIG multi-LED mode)
+SLOT_RED = 0x01
+SLOT_IR  = 0x02
 
 # ---------------------------------------------------------------------------
 # Sensor tuning
 # ---------------------------------------------------------------------------
-RED_LED_AMPLITUDE = 0x40
-IR_LED_AMPLITUDE  = 0x40
-SAMPLE_RATE       = 0x00    # 50 samples/sec
-PULSE_WIDTH       = 0x03    # 411 us / 18-bit resolution
-ADC_RANGE         = 0x20    # 4096 nA full scale
-FIFO_AVG_SAMPLES  = 0x00    # no hardware averaging
+SAMPLE_RATE_REG    = 0x00    # 50 samples/sec (see SPO2_CONFIG SR bits)
+SAMPLE_RATE_SPS    = 50
+SAMPLE_PERIOD_SEC  = 1.0 / SAMPLE_RATE_SPS
+PULSE_WIDTH        = 0x03    # 411 us / 18-bit resolution
+ADC_RANGE          = 0x20    # 4096 nA full scale
+FIFO_AVG_SAMPLES   = 0x00    # no hardware averaging
 
-# Must match SAMPLE_RATE above. 0x00 = 50 sps -> 0.02s/sample.
-# If you change SAMPLE_RATE, update this too — it's used to reconstruct
-# accurate per-sample timestamps (see CHANGES note above).
-SAMPLE_PERIOD_SEC = 1.0 / 50.0
+RED_LED_AMPLITUDE_DEFAULT = 0x1F
+IR_LED_AMPLITUDE_DEFAULT  = 0x1F
+LED_AMPLITUDE_MIN         = 0x04
+LED_AMPLITUDE_MAX         = 0xFF
+
+# ---- LED auto-gain control (AGC) ----
+AGC_TARGET_DC     = 100000   # target IR DC operating point (18-bit ADC, full scale 262143)
+AGC_DC_DEADBAND   = 15000
+AGC_STEP          = 4
+AGC_INTERVAL_SEC  = 1.0
 
 # ---------------------------------------------------------------------------
 # Pulse-detection tuning
 # ---------------------------------------------------------------------------
-DC_ALPHA          = 0.02
-AC_SMOOTH_ALPHA    = 0.3
-ENVELOPE_DECAY     = 0.995
-THRESHOLD_RATIO    = 0.5
-MIN_AMPLITUDE      = 15      # <-- likely needs retuning; run --calibrate
-MIN_BPM            = 40
-MAX_BPM            = 220
-MIN_IBI_SEC        = 60.0 / MAX_BPM
-MAX_IBI_SEC        = 60.0 / MIN_BPM
-IBI_HISTORY_LEN    = 6
-FINGER_DC_THRESHOLD = 20000  # <-- likely needs retuning; run --calibrate
+DC_ALPHA            = 0.02   # baseline (DC) tracker — slow, removes wander
+LP1_ALPHA           = 0.35   # 1st-stage low-pass on the AC component
+LP2_ALPHA           = 0.35   # 2nd-stage low-pass (cascade -> steeper rolloff)
+ENVELOPE_DECAY      = 0.995
+THRESHOLD_RATIO     = 0.5
+MIN_AMPLITUDE       = 12
+MIN_BPM             = 40
+MAX_BPM             = 220
+MIN_IBI_SEC         = 60.0 / MAX_BPM
+MAX_IBI_SEC         = 60.0 / MIN_BPM
+IBI_HISTORY_LEN     = 8
+IBI_OUTLIER_FRAC    = 0.30   # reject a beat if its IBI differs from the
+                              # running median by more than this fraction
+MIN_BEATS_FOR_BPM   = 3
+FINGER_DC_THRESHOLD = 20000  # retune to your hardware
+MIN_PERFUSION_INDEX = 0.05   # AC-amplitude / DC (%) — below this, signal
+                              # is too weak to trust a BPM number from
 
 
 def select_mux_channel(bus: SMBus, channel: int) -> None:
@@ -110,13 +78,12 @@ def select_mux_channel(bus: SMBus, channel: int) -> None:
     if not 0 <= channel <= 7:
         raise ValueError("channel must be 0-7")
     bus.write_byte(PCA9548A_ADDRESS, 1 << channel)
-    time.sleep(0.001)  # brief settle time; some mux boards need this before the
-                        # next transaction is reliable, especially right after boot
+    time.sleep(0.001)
 
 
-def setup_sensor(bus: SMBus) -> None:
-    """Reset and configure a MAX30105 in Multi-LED mode with Red + IR both active.
-    Caller must have already selected the correct mux channel."""
+def setup_sensor(bus: SMBus, red_amp: int = RED_LED_AMPLITUDE_DEFAULT,
+                 ir_amp: int = IR_LED_AMPLITUDE_DEFAULT) -> None:
+    """Reset and configure a MAX30105 in Multi-LED mode with Red + IR both active."""
     bus.write_byte_data(MAX30105_ADDRESS, REG_MODE_CONFIG, 0x40)
     time.sleep(0.1)
 
@@ -126,12 +93,11 @@ def setup_sensor(bus: SMBus) -> None:
 
     bus.write_byte_data(MAX30105_ADDRESS, REG_FIFO_CONFIG, (FIFO_AVG_SAMPLES << 5) | 0x10 | 0x0F)
     bus.write_byte_data(MAX30105_ADDRESS, REG_MODE_CONFIG, 0x07)  # Multi-LED mode
-    bus.write_byte_data(MAX30105_ADDRESS, REG_SPO2_CONFIG, ADC_RANGE | SAMPLE_RATE | PULSE_WIDTH)
+    bus.write_byte_data(MAX30105_ADDRESS, REG_SPO2_CONFIG, ADC_RANGE | SAMPLE_RATE_REG | PULSE_WIDTH)
 
-    # Slot 1 = Red, Slot 2 = IR -> each FIFO sample is 6 bytes (3 Red + 3 IR)
-    bus.write_byte_data(MAX30105_ADDRESS, REG_MULTI_LED_CTRL1, (0x02 << 4) | 0x01)
-    bus.write_byte_data(MAX30105_ADDRESS, REG_LED1_PA, RED_LED_AMPLITUDE)
-    bus.write_byte_data(MAX30105_ADDRESS, REG_LED2_PA, IR_LED_AMPLITUDE)
+    bus.write_byte_data(MAX30105_ADDRESS, REG_MULTI_LED_CTRL1, (SLOT_IR << 4) | SLOT_RED)
+    bus.write_byte_data(MAX30105_ADDRESS, REG_LED1_PA, red_amp)
+    bus.write_byte_data(MAX30105_ADDRESS, REG_LED2_PA, ir_amp)
 
     bus.write_byte_data(MAX30105_ADDRESS, REG_FIFO_WR_PTR, 0x00)
     bus.write_byte_data(MAX30105_ADDRESS, REG_FIFO_OVF_CTR, 0x00)
@@ -146,17 +112,30 @@ def get_num_samples_available(bus: SMBus) -> int:
 
 
 def read_all_samples(bus: SMBus) -> list[tuple[int, int]]:
-    """Red + IR: 6 bytes per sample. Caller must have already selected the mux channel."""
+    """Red + IR: 6 bytes per sample.
+    Optimized to read in max 30-byte chunks to prevent timing lag."""
     num = get_num_samples_available(bus)
     if num == 0:
         return []
-    raw = bus.read_i2c_block_data(MAX30105_ADDRESS, REG_FIFO_DATA, num * 6)
+    
     samples = []
-    for i in range(num):
-        offset = i * 6
-        red = (raw[offset] << 16 | raw[offset + 1] << 8 | raw[offset + 2]) & 0x3FFFF
-        ir  = (raw[offset + 3] << 16 | raw[offset + 4] << 8 | raw[offset + 5]) & 0x3FFFF
-        samples.append((red, ir))
+    bytes_per_sample = 6
+    max_samples_per_chunk = 5  # 5 * 6 = 30 bytes (Safely under 32-byte limit)
+    
+    samples_read = 0
+    while samples_read < num:
+        to_read = min(max_samples_per_chunk, num - samples_read)
+        try:
+            raw = bus.read_i2c_block_data(MAX30105_ADDRESS, REG_FIFO_DATA, to_read * bytes_per_sample)
+            for i in range(to_read):
+                offset = i * bytes_per_sample
+                red = (raw[offset] << 16 | raw[offset + 1] << 8 | raw[offset + 2]) & 0x3FFFF
+                ir  = (raw[offset + 3] << 16 | raw[offset + 4] << 8 | raw[offset + 5]) & 0x3FFFF
+                samples.append((red, ir))
+            samples_read += to_read
+        except OSError:
+            break
+            
     return samples
 
 
@@ -171,29 +150,22 @@ def check_fifo_overflow(bus: SMBus) -> bool:
 
 
 class PulseDetector:
-    """
-    Per-sensor pulse detector. Tracks DC baseline, AC (pulsatile) component,
-    an adaptive envelope, and beat timing with a refractory period.
-    Call update(ir, t) once per sample; returns True on a confirmed beat.
-    `t` must be a monotonically increasing, accurately-spaced timestamp in
-    seconds — do NOT pass the same wall-clock value for multiple samples
-    pulled from one FIFO read (see reconstruct_sample_times below).
-    """
-
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.dc = None
-        self.ac_smooth = 0.0
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+        self.prev_filtered = 0.0
+        self.rising = False
+        self.peak_value = float("-inf")
+        self.peak_time = None
         self.env_max = 0.0
         self.env_min = 0.0
-        self.above_threshold = False
         self.last_beat_time = None
         self.ibi_history = collections.deque(maxlen=IBI_HISTORY_LEN)
-        # last computed amplitude/threshold, exposed for --calibrate mode
-        self.last_amplitude = 0.0
-        self.last_threshold = 0.0
+        self.last_perfusion_index = 0.0
 
     def finger_present(self, ir_raw: float) -> bool:
         return ir_raw > FINGER_DC_THRESHOLD
@@ -205,110 +177,141 @@ class PulseDetector:
 
         if self.dc is None:
             self.dc = float(ir_raw)
+            self.lp1 = 0.0
+            self.lp2 = 0.0
 
         self.dc += DC_ALPHA * (ir_raw - self.dc)
         raw_ac = ir_raw - self.dc
-        self.ac_smooth += AC_SMOOTH_ALPHA * (raw_ac - self.ac_smooth)
 
-        self.env_max = max(self.ac_smooth, self.env_max * ENVELOPE_DECAY)
-        self.env_min = min(self.ac_smooth, self.env_min * ENVELOPE_DECAY)
+        self.lp1 += LP1_ALPHA * (raw_ac - self.lp1)
+        self.lp2 += LP2_ALPHA * (self.lp1 - self.lp2)
+        filtered = self.lp2
+
+        self.env_max = max(filtered, self.env_max * ENVELOPE_DECAY)
+        self.env_min = min(filtered, self.env_min * ENVELOPE_DECAY)
         amplitude = self.env_max - self.env_min
-        self.last_amplitude = amplitude
 
-        if amplitude < MIN_AMPLITUDE:
-            self.above_threshold = False
-            self.last_threshold = self.env_min
-            return False
-
-        threshold = self.env_min + amplitude * THRESHOLD_RATIO
-        self.last_threshold = threshold
-        is_above = self.ac_smooth > threshold
+        if self.dc:
+            self.last_perfusion_index = (amplitude / self.dc) * 100.0
 
         beat = False
-        if is_above and not self.above_threshold:
-            if self.last_beat_time is None:
-                self.last_beat_time = t
-                beat = True
-            else:
-                ibi = t - self.last_beat_time
-                if MIN_IBI_SEC <= ibi <= MAX_IBI_SEC:
-                    self.ibi_history.append(ibi)
-                    self.last_beat_time = t
-                    beat = True
-                elif ibi > MAX_IBI_SEC:
-                    self.last_beat_time = t
-                # ibi < MIN_IBI_SEC: refractory period, reject as noise
 
-        self.above_threshold = is_above
+        if amplitude >= MIN_AMPLITUDE:
+            threshold = self.env_min + amplitude * THRESHOLD_RATIO
+            slope = filtered - self.prev_filtered
+
+            if slope > 0:
+                self.rising = True
+                if filtered > self.peak_value:
+                    self.peak_value = filtered
+                    self.peak_time = t
+            elif self.rising:
+                self.rising = False
+                if self.peak_value > threshold:
+                    beat = self._confirm_beat(self.peak_time)
+                self.peak_value = float("-inf")
+
+        self.prev_filtered = filtered
         return beat
 
+    def _confirm_beat(self, t: float) -> bool:
+        if self.last_beat_time is None:
+            self.last_beat_time = t
+            return True
+
+        ibi = t - self.last_beat_time
+        if ibi < MIN_IBI_SEC:
+            return False
+        if ibi > MAX_IBI_SEC:
+            self.last_beat_time = t
+            return True
+
+        if self.ibi_history:
+            median_ibi = statistics.median(self.ibi_history)
+            if abs(ibi - median_ibi) > IBI_OUTLIER_FRAC * median_ibi:
+                self.last_beat_time = t
+                return True
+
+        self.ibi_history.append(ibi)
+        self.last_beat_time = t
+        return True
+
     def bpm(self):
-        if len(self.ibi_history) == 0:
+        if len(self.ibi_history) < MIN_BEATS_FOR_BPM:
             return None
-        avg_ibi = sum(self.ibi_history) / len(self.ibi_history)
-        return 60.0 / avg_ibi
+        med_ibi = statistics.median(self.ibi_history)
+        return 60.0 / med_ibi
+
+    def signal_quality_ok(self) -> bool:
+        return self.last_perfusion_index >= MIN_PERFUSION_INDEX
 
 
 class Max30105Channel:
-    """Wraps one physical MAX30105 sitting behind a given PCA9548A channel.
-    Every bus transaction to this sensor is preceded by a mux select, since
-    all three sensors share the same I2C address and would otherwise collide."""
-
     def __init__(self, bus: SMBus, mux_channel: int, label: str):
         self.bus = bus
         self.mux_channel = mux_channel
         self.label = label
         self.detector = PulseDetector()
+        self.red_amp = RED_LED_AMPLITUDE_DEFAULT
+        self.ir_amp = IR_LED_AMPLITUDE_DEFAULT
+        self._last_agc_time = 0.0
+        self.beat_detected_this_cycle = False
 
     def _select(self) -> None:
         select_mux_channel(self.bus, self.mux_channel)
 
     def setup(self) -> None:
         self._select()
-        setup_sensor(self.bus)
+        setup_sensor(self.bus, self.red_amp, self.ir_amp)
 
-    def poll(self) -> list[tuple[int, int]]:
+    def poll(self, now: float) -> list[tuple[tuple[int, int], float]]:
         self._select()
-        check_fifo_overflow(self.bus)
-        return read_all_samples(self.bus)
+        if check_fifo_overflow(self.bus):
+            self.detector.reset()
 
+        samples = read_all_samples(self.bus)
+        if not samples:
+            return []
 
-def reconstruct_sample_times(now: float, num_samples: int) -> list[float]:
-    """
-    A single poll() can return several buffered samples at once (the poll
-    loop runs faster than the 20ms sample period, or I2C/mux overhead adds
-    jitter). Stamping all of them with `now` collapses the time between
-    them to zero and corrupts inter-beat-interval math. Instead, treat the
-    most recent sample as occurring at `now` and step earlier samples back
-    by the known fixed sample period.
-    """
-    return [now - (num_samples - 1 - i) * SAMPLE_PERIOD_SEC for i in range(num_samples)]
+        n = len(samples)
+        timestamps = [now - (n - 1 - i) * SAMPLE_PERIOD_SEC for i in range(n)]
+        return list(zip(samples, timestamps))
+
+    def maybe_run_agc(self, now: float) -> None:
+        if now - self._last_agc_time < AGC_INTERVAL_SEC:
+            return
+        self._last_agc_time = now
+
+        dc = self.detector.dc
+        if dc is None:
+            return
+
+        changed = False
+        if dc > AGC_TARGET_DC + AGC_DC_DEADBAND and self.ir_amp > LED_AMPLITUDE_MIN:
+            self.ir_amp = max(LED_AMPLITUDE_MIN, self.ir_amp - AGC_STEP)
+            self.red_amp = max(LED_AMPLITUDE_MIN, self.red_amp - AGC_STEP)
+            changed = True
+        elif dc < AGC_TARGET_DC - AGC_DC_DEADBAND and self.ir_amp < LED_AMPLITUDE_MAX:
+            self.ir_amp = min(LED_AMPLITUDE_MAX, self.ir_amp + AGC_STEP)
+            self.red_amp = min(LED_AMPLITUDE_MAX, self.red_amp + AGC_STEP)
+            changed = True
+
+        if changed:
+            self._select()
+            self.bus.write_byte_data(MAX30105_ADDRESS, REG_LED1_PA, self.red_amp)
+            self.bus.write_byte_data(MAX30105_ADDRESS, REG_LED2_PA, self.ir_amp)
 
 
 def main() -> None:
-    calibrate = "--calibrate" in sys.argv
-
-    print("=" * 70)
-    print("  MAX30105 x3 Finger BPM Monitor (PCA9548A multiplexed)")
-    print("=" * 70)
+    print("=" * 85)
+    print("  MAX30105 x3 Finger BPM Monitor (PCA9548A multiplexed) — v2")
+    print("=" * 85)
     print(f"  Mux address        : 0x{PCA9548A_ADDRESS:02X}")
     print(f"  Sensor channels     : {MUX_CHANNELS}")
-    print(f"  Red / IR amplitude  : 0x{RED_LED_AMPLITUDE:02X} / 0x{IR_LED_AMPLITUDE:02X}")
+    print(f"  Sample rate         : {SAMPLE_RATE_SPS} sps")
     print(f"  Finger DC threshold : {FINGER_DC_THRESHOLD}")
-    print(f"  Min beat amplitude  : {MIN_AMPLITUDE}")
     print(f"  Valid BPM range     : {MIN_BPM}-{MAX_BPM}")
-    if calibrate:
-        print("\n  ** CALIBRATION MODE **")
-        print("  Place a finger on each sensor and watch the numbers below.")
-        print("  - 'dc' should sit comfortably above FINGER_DC_THRESHOLD once a")
-        print("    finger is on (and not pinned at/near the ADC max ~262143,")
-        print("    which means the LED is saturating — lower LED amplitude).")
-        print("  - 'amp' (AC amplitude) should be comfortably above")
-        print("    MIN_AMPLITUDE while a finger is on. If it hovers below or")
-        print("    just around MIN_AMPLITUDE, either lower MIN_AMPLITUDE to")
-        print("    ~50-70% of the typical steady value you see here, or raise")
-        print("    RED_LED_AMPLITUDE/IR_LED_AMPLITUDE for more signal.")
-        print("  - 'beat' flags show when a beat was registered.")
+    print(f"  LED AGC target DC   : {AGC_TARGET_DC}")
     print()
 
     with SMBus(1) as bus:
@@ -329,63 +332,63 @@ def main() -> None:
         print("\nAll sensors ready. Place a finger on each sensor.")
         print("Press Ctrl+C to stop.\n")
 
-        _last_print = [time.time()]
-        print_interval = 0.2 if calibrate else 1.0
+        _last_print = time.time()
+
+        latest_ir = {s.label: None for s in sensors}
+        latest_red = {s.label: None for s in sensors}
+        error_msg = {s.label: None for s in sensors}
 
         try:
             while True:
                 now = time.time()
-                lines = []
 
                 for s in sensors:
                     try:
-                        samples = s.poll()
+                        timestamped_samples = s.poll(now)
+                        error_msg[s.label] = None
                     except OSError as e:
-                        lines.append(f"  {s.label:<16} I2C error: {e} (skipping this cycle)")
+                        error_msg[s.label] = str(e)
                         continue
 
-                    latest_ir = None
-                    latest_red = None
-                    beat_this_cycle = False
+                    for (red, ir), ts in timestamped_samples:
+                        beat = s.detector.update(ir, ts)
+                        latest_ir[s.label], latest_red[s.label] = ir, red
 
-                    sample_times = reconstruct_sample_times(now, len(samples))
-                    for (red, ir), t in zip(samples, sample_times):
-                        beat = s.detector.update(ir, t)
-                        latest_ir, latest_red = ir, red
-                        beat_this_cycle = beat_this_cycle or beat
+                        # Only register a visible beat if we have enough sample history to process BPM
+                        if beat and s.detector.bpm() is not None:
+                            s.beat_detected_this_cycle = True
 
-                    if latest_ir is None:
-                        lines.append(f"  {s.label:<16} no new samples")
-                        continue
+                    s.maybe_run_agc(now)
 
-                    if not s.detector.finger_present(latest_ir):
-                        lines.append(f"  {s.label:<16} no finger detected  (dc~{latest_ir})")
-                        continue
+                if now - _last_print >= 1.0:
+                    _last_print = now
+                    print("-" * 85)
+                    for s in sensors:
+                        beat_str = "*** BEAT" if s.beat_detected_this_cycle else ""
+                        s.beat_detected_this_cycle = False  # Reset flag
 
-                    if calibrate:
-                        d = s.detector
-                        marker = " *** BEAT" if beat_this_cycle else ""
-                        lines.append(
-                            f"  {s.label:<16} dc={d.dc:8.0f}  ac={d.ac_smooth:8.1f}  "
-                            f"amp={d.last_amplitude:7.1f}  thr={d.last_threshold:7.1f}"
-                            f"{marker}"
-                        )
-                        continue
+                        if error_msg[s.label] is not None:
+                            print(f"  {s.label:<16} I2C error: {error_msg[s.label]} (skipping this cycle)")
+                        elif latest_ir[s.label] is None:
+                            print(f"  {s.label:<16} no new samples")
+                        elif not s.detector.finger_present(latest_ir[s.label]):
+                            print(f"  {s.label:<16} no finger detected")
+                        else:
+                            bpm = s.detector.bpm()
+                            if bpm is None:
+                                bpm_str = "(collecting...)"
+                            elif not s.detector.signal_quality_ok():
+                                bpm_str = "(weak signal)"
+                            else:
+                                bpm_str = f"{bpm:.1f} BPM"
 
-                    bpm = s.detector.bpm()
-                    bpm_str = f"{bpm:.1f} BPM" if bpm else "(collecting...)"
-                    marker = " *** BEAT" if beat_this_cycle else ""
-                    lines.append(
-                        f"  {s.label:<16} Red={latest_red:<8} IR={latest_ir:<8} {bpm_str}{marker}"
-                    )
+                            print(
+                                f"  {s.label:<16} Red={latest_red[s.label]:<8} IR={latest_ir[s.label]:<8} "
+                                f"PI={s.detector.last_perfusion_index:5.2f}% "
+                                f"IRamp=0x{s.ir_amp:02X} {bpm_str:<16} {beat_str}"
+                            )
 
-                if now - _last_print[0] >= print_interval:
-                    _last_print[0] = now
-                    print("-" * 70)
-                    for line in lines:
-                        print(line)
-
-                time.sleep(0.01)
+                time.sleep(0.005)
 
         except KeyboardInterrupt:
             print("\nStopped.")
