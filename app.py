@@ -359,6 +359,9 @@ _pulse_state = {
     ch: {"finger_on": False, "bpm": None, "ir": 0, "quality_ok": False}
     for ch in MUX_CHANNELS
 }
+# Tracks whether each channel currently has a responding sensor.
+# Channels that fail to respond are dropped from /api/pulse entirely.
+_pulse_connected = {ch: False for ch in MUX_CHANNELS}
 _pulse_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -442,9 +445,12 @@ PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 
 def _pulse_sensor_loop():
     if not SENSOR_MODE:
-        # Stub mode — simulate pulse data
+        # Stub mode — simulate pulse data, all channels "connected"
         import random
         log.warning("Pulse sensors: STUB mode")
+        with _pulse_lock:
+            for ch in MUX_CHANNELS:
+                _pulse_connected[ch] = True
         while True:
             with _pulse_lock:
                 for ch in MUX_CHANNELS:
@@ -457,11 +463,13 @@ def _pulse_sensor_loop():
             time.sleep(5)
         return
 
-    detectors    = {ch: PulseDetector() for ch in MUX_CHANNELS}
-    ir_amps      = {ch: IR_LED_AMPLITUDE_DEFAULT  for ch in MUX_CHANNELS}
-    red_amps     = {ch: RED_LED_AMPLITUDE_DEFAULT for ch in MUX_CHANNELS}
-    last_agc     = {ch: 0.0 for ch in MUX_CHANNELS}
+    detectors     = {ch: PulseDetector() for ch in MUX_CHANNELS}
+    ir_amps       = {ch: IR_LED_AMPLITUDE_DEFAULT  for ch in MUX_CHANNELS}
+    red_amps      = {ch: RED_LED_AMPLITUDE_DEFAULT for ch in MUX_CHANNELS}
+    last_agc      = {ch: 0.0 for ch in MUX_CHANNELS}
     last_db_write = 0.0
+    RECONNECT_INTERVAL = 5.0   # seconds between reconnect attempts for a dropped channel
+    last_reconnect_try = {ch: 0.0 for ch in MUX_CHANNELS}
 
     try:
         bus = SMBus(1)
@@ -469,14 +477,24 @@ def _pulse_sensor_loop():
         log.error("Cannot open I2C bus: %s", exc)
         return
 
-    # Initialize each sensor
-    for ch in MUX_CHANNELS:
+    def _try_init_channel(ch):
+        """Attempt to initialize a sensor on this channel. Returns True on success."""
         try:
             _select_mux_channel(bus, ch)
             _setup_max30105(bus, red_amps[ch], ir_amps[ch])
+            return True
+        except Exception:
+            return False
+
+    # Initial detection pass
+    for ch in MUX_CHANNELS:
+        ok = _try_init_channel(ch)
+        with _pulse_lock:
+            _pulse_connected[ch] = ok
+        if ok:
             log.info("Pulse sensor ch%d initialized", ch)
-        except Exception as exc:
-            log.error("Pulse sensor ch%d init error: %s", ch, exc)
+        else:
+            log.warning("Pulse sensor ch%d not detected — will retry", ch)
 
     log.info("Pulse sensor thread running")
 
@@ -484,10 +502,25 @@ def _pulse_sensor_loop():
         now = time.time()
 
         for ch in MUX_CHANNELS:
+            with _pulse_lock:
+                connected = _pulse_connected[ch]
+
+            # --- Not currently connected: retry periodically ---
+            if not connected:
+                if now - last_reconnect_try[ch] >= RECONNECT_INTERVAL:
+                    last_reconnect_try[ch] = now
+                    ok = _try_init_channel(ch)
+                    if ok:
+                        detectors[ch].reset()
+                        with _pulse_lock:
+                            _pulse_connected[ch] = True
+                        log.info("Pulse sensor ch%d reconnected", ch)
+                continue
+
+            # --- Connected: try to poll it ---
             try:
                 _select_mux_channel(bus, ch)
 
-                # Check overflow
                 ovf = bus.read_byte_data(MAX30105_ADDRESS, REG_FIFO_OVF_CTR)
                 if ovf > 0:
                     _reset_fifo(bus)
@@ -501,7 +534,6 @@ def _pulse_sensor_loop():
                 n = len(samples)
                 latest_ir = samples[-1][1]
 
-                # Feed samples into detector
                 for i, (red, ir) in enumerate(samples):
                     ts = now - (n - 1 - i) * SAMPLE_PERIOD_SEC
                     detectors[ch].update(ir, ts)
@@ -536,16 +568,25 @@ def _pulse_sensor_loop():
                             bus.write_byte_data(MAX30105_ADDRESS, REG_LED1_PA, red_amps[ch])
                             bus.write_byte_data(MAX30105_ADDRESS, REG_LED2_PA, ir_amps[ch])
 
+            except OSError as exc:
+                # Sensor stopped responding — mark disconnected, will retry above
+                log.warning("Pulse sensor ch%d lost connection: %s", ch, exc)
+                with _pulse_lock:
+                    _pulse_connected[ch] = False
+                detectors[ch].reset()
             except Exception as exc:
                 log.error("Pulse sensor ch%d poll error: %s", ch, exc)
 
-        # Write pulse readings to DB every 5 s
+
+        # Write pulse readings to DB every 5 s — connected channels only
         if now - last_db_write >= PULSE_DB_WRITE_INTERVAL:
             last_db_write = now
             with _pulse_lock:
-                snap = dict(_pulse_state)
+                snap      = dict(_pulse_state)
+                connected = dict(_pulse_connected)
             for ch, ps in snap.items():
-                write_pulse_reading(ch, ps["bpm"], ps["ir"], ps["finger_on"])
+                if connected.get(ch):
+                    write_pulse_reading(ch, ps["bpm"], ps["ir"], ps["finger_on"])
 
         time.sleep(0.005)
 
@@ -584,12 +625,15 @@ def api_data():
 @app.route("/api/pulse")
 def api_pulse():
     """
-    Live pulse sensor state for all channels.
+    Live pulse sensor state — only for channels with a currently-responding
+    sensor. Disconnecting a sensor removes it from this list within one
+    reconnect-check cycle.
     Returns: { "sensors": [ { "channel": 0, "finger_on": bool, "bpm": float|null,
                                "ir": int, "quality_ok": bool }, ... ] }
     """
     with _pulse_lock:
-        snap = dict(_pulse_state)
+        snap      = dict(_pulse_state)
+        connected = dict(_pulse_connected)
     sensors = [
         {
             "channel":    ch,
@@ -599,8 +643,10 @@ def api_pulse():
             "quality_ok": snap[ch]["quality_ok"],
         }
         for ch in sorted(snap.keys())
+        if connected.get(ch)
     ]
     return jsonify({"sensors": sensors})
+
 
 
 @app.route("/api/history")
