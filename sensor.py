@@ -6,13 +6,15 @@ import subprocess
 import threading
 import time
 
-import Adafruit_DHT
+import adafruit_dht
 import RPi.GPIO as GPIO
 import board
 import busio
-import adafruit_scd4x
-import adafruit_tca9548a
-import adafruit_max30105
+#import adafruit_scd40
+from smbus2 import SMBus
+#import adafruit_max30105
+import mh_z19
+
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +168,7 @@ class Sensor:
         GPIO.setwarnings(False)
 
         self.dht_pin = 16
-        self.dht_sensor = Adafruit_DHT.DHT22
+        self.dht_sensor = adafruit_dht.DHT22
 
         self._load_onewire_kernel_modules()
 
@@ -327,7 +329,7 @@ class Sensor:
     def get_humidity(self):
         """Reads DHT22 humidity sensor. Returns 0.0 on failure."""
         try:
-            humidity, _ = Adafruit_DHT.read_retry(self.dht_sensor, self.dht_pin)
+            humidity, _ = adafruit_dht.read_retry(self.dht_sensor, self.dht_pin)
             return humidity if humidity is not None else 0.0
         except Exception:
             logger.exception("Failed to read humidity")
