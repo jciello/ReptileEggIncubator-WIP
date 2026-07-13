@@ -10,9 +10,10 @@ import adafruit_dht
 import RPi.GPIO as GPIO
 import board
 import busio
-#import adafruit_scd40
+import adafruit_scd4x
 from smbus2 import SMBus
-#import adafruit_max30105
+import max30105
+import adafruit_tca9548a
 import mh_z19
 
 
@@ -50,7 +51,7 @@ AGC_DC_DEADBAND  = 15000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
 
-HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 7 sensors
+HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
 
 class PulseDetector:
@@ -154,13 +155,14 @@ class Sensor:
       - DHT22 humidity/temperature
       - DS18B20 1-Wire temperature
       - SCD40 CO2 (I2C main line)
-      - 7x MAX30105 heartbeat sensors, spread across one TCA9548A mux,
+      - 8x MAX30105 heartbeat sensors, spread across one PCA9548A/TCA9548A
+        mux (register-compatible clones of the same 8-channel I2C switch),
         each backed by a PulseDetector that turns raw IR samples into a
         live BPM + signal-quality estimate
       - Water level (attach your own probe/ADC in _read_water_level)
     """
 
-    NUM_EGGS = 7
+    NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
     def __init__(self):
@@ -176,14 +178,14 @@ class Sensor:
         self.scd40 = None
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
-            # SCD40 CO2 sensor sits on the main I2C line alongside the multiplexers
+            # SCD40 CO2 sensor sits on the main I2C line alongside the multiplexer
             self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
             self.scd40.start_periodic_measurement()
         except Exception:
             logger.exception("Failed to initialize I2C bus / SCD40 sensor")
             self.scd40 = None
 
-        # 7 individual heartbeat sensors, one per egg
+        # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
         if self.i2c is not None:
             self._setup_multiplexed_heartbeats()
@@ -197,6 +199,12 @@ class Sensor:
             egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False}
             for egg_id in range(self.NUM_EGGS)
         }
+        # Transient per-egg "a beat happened since this was last read" flags.
+        # Consumed (read + cleared) via get_and_clear_beat_flags() so the API
+        # layer can report a one-shot beat event to the frontend without it
+        # getting stuck permanently True or missed between polls.
+        self._beat_flags = [False] * self.NUM_EGGS
+
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
         self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
@@ -222,12 +230,12 @@ class Sensor:
 
     def _setup_multiplexed_heartbeats(self):
         """
-        Configures a single TCA9548A multiplexer (8 channels) to spread the
-        7 MAX30105 sensors across separate channels, avoiding I2C address
-        conflicts.
+        Configures a single 8-channel I2C multiplexer (PCA9548A hardware —
+        register-compatible with the TCA9548A this library was written for,
+        same default address 0x70) to spread the 8 MAX30105 sensors across
+        separate channels, avoiding I2C address conflicts.
         """
         try:
-            # One mux (default address 0x70) covers all 7 eggs, channels 0-6.
             mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
         except Exception:
             logger.exception("Multiplexer initialization failed")
@@ -249,10 +257,11 @@ class Sensor:
         """
         Background poll loop: reads each connected MAX30105's current IR
         sample, feeds it through that egg's PulseDetector, and updates the
-        live state dict with BPM / presence / signal quality. Also runs a
-        light AGC pass that nudges LED current toward a target DC level so
-        differences in shell thickness/sensor distance don't clip or
-        starve the signal (moved from the Flask backend's pulse thread).
+        live state dict with BPM / presence / signal quality. Also records
+        a one-shot beat flag whenever the detector confirms a new beat, and
+        runs a light AGC pass that nudges LED current toward a target DC
+        level so differences in shell thickness/sensor distance don't clip
+        or starve the signal (moved from the Flask backend's pulse thread).
         """
         while not self._heartbeat_stop.is_set():
             now = time.time()
@@ -270,7 +279,7 @@ class Sensor:
                     continue
 
                 detector = self._pulse_detectors[egg_id]
-                detector.update(ir_raw, now)
+                beat = detector.update(ir_raw, now)
                 bpm = detector.bpm()
 
                 with self._heartbeat_lock:
@@ -280,6 +289,8 @@ class Sensor:
                         "ir":         ir_raw,
                         "quality_ok": detector.signal_quality_ok(),
                     }
+                    if beat:
+                        self._beat_flags[egg_id] = True
 
                 # AGC
                 if (
@@ -373,11 +384,11 @@ class Sensor:
     def get_heartbeat(self, egg_id):
         """
         Fetches the raw IR reflectivity value for a designated egg target.
-        egg_id: integer in range [0, 13].
+        egg_id: integer in range [0, 7].
         Returns 0 if the id is out of range or the sensor is unavailable.
         """
         if not (0 <= egg_id < self.NUM_EGGS):
-            logger.warning("getHeartbeat called with invalid egg_id=%s", egg_id)
+            logger.warning("get_heartbeat called with invalid egg_id=%s", egg_id)
             return 0
 
         sensor_instance = self.heartbeat_sensors[egg_id]
@@ -412,6 +423,19 @@ class Sensor:
             return None
         with self._heartbeat_lock:
             return dict(self._heartbeat_state[egg_id])
+
+    def get_and_clear_beat_flags(self):
+        """
+        Returns a list of length NUM_EGGS: True for any egg that registered
+        a new confirmed heartbeat since the last call, then clears all
+        flags. Intended to be called once per API poll so the frontend gets
+        a one-shot "a beat just happened" signal instead of a level that
+        could be missed or stay stuck on.
+        """
+        with self._heartbeat_lock:
+            flags = list(self._beat_flags)
+            self._beat_flags = [False] * self.NUM_EGGS
+        return flags
 
     def get_water(self):
         """Returns the last-known water level. See _read_water_level to wire up real hardware."""

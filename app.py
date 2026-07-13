@@ -1,6 +1,6 @@
 """
 Reptile Incubator Monitor — Flask backend
-Delegates all hardware access (DS18B20, DHT22, SCD40, 14x MAX30105 heartbeat
+Delegates all hardware access (DS18B20, DHT22, SCD40, 8x MAX30105 heartbeat
 sensors) to the Sensor class in sensor.py. Serves live data and history via
 REST API. Uses SQLite for persistence.
 """
@@ -64,7 +64,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS pulse_readings (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts         TEXT    NOT NULL,
-                channel    INTEGER NOT NULL,  -- egg_id (0-13)
+                channel    INTEGER NOT NULL,  -- egg_id (0-7)
                 bpm        REAL,
                 ir_raw     INTEGER,
                 finger_on  INTEGER            -- 1 if an egg is detected on the sensor
@@ -153,9 +153,9 @@ sensor = Sensor()
 # ---------------------------------------------------------------------------
 # Background thread — env + pulse polling
 # ---------------------------------------------------------------------------
-POLL_INTERVAL            = 5
-PURGE_INTERVAL           = 86400
-PULSE_DB_WRITE_INTERVAL  = 5   # write pulse readings to DB every 5 s
+POLL_INTERVAL           = 5
+PURGE_INTERVAL          = 86400
+PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 
 
 def _read_sensors():
@@ -238,9 +238,21 @@ def api_pulse():
     """
     Live heartbeat sensor state — only for eggs with a currently-mounted
     MAX30105 sensor (i.e. it initialized successfully at startup).
-    Returns: { "sensors": [ { "egg_id": 0, "present": bool, "bpm": float|null,
-                               "ir": int, "quality_ok": bool }, ... ] }
+
+    Field names match the dashboard's existing JS contract (code.html
+    expects "channel", "finger_on", "beat" — carried over from the earlier
+    fingertip-sensor version of this API):
+
+    Returns: { "sensors": [ { "channel": 0, "finger_on": bool, "bpm": float|null,
+                               "ir": int, "quality_ok": bool, "beat": bool }, ... ] }
+
+    "beat" is a one-shot flag — True only on the single poll right after a
+    heartbeat was confirmed, then it clears. This is what makes the egg
+    icon flash green on the dashboard instead of just changing color once
+    and staying static.
     """
+    beat_flags = sensor.get_and_clear_beat_flags()
+
     sensors = []
     for egg_id in range(Sensor.NUM_EGGS):
         if sensor.heartbeat_sensors[egg_id] is None:
@@ -249,11 +261,12 @@ def api_pulse():
         if status is None:
             continue
         sensors.append({
-            "egg_id":     egg_id,
-            "present":    status["present"],
+            "channel":    egg_id,
+            "finger_on":  status["present"],
             "bpm":        status["bpm"],
             "ir":         status["ir"],
             "quality_ok": status["quality_ok"],
+            "beat":       beat_flags[egg_id],
         })
     return jsonify({"sensors": sensors})
 
