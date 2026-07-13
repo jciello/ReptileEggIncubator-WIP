@@ -1,0 +1,161 @@
+"""
+adafruit_max30105.py — local MAX30105 driver
+---------------------------------------------
+There is no official or third-party CircuitPython package published under
+the name `adafruit_max30105` anywhere (Adafruit has never released a
+MAX30105 driver). The only real MAX30105 Python library on PyPI is
+Pimoroni's `max30105`, but it's a singleton module built for exactly one
+sensor on the main I2C bus — it can't be instantiated once per mux channel,
+which is what this project's 8-sensor PCA9548A/TCA9548A setup needs.
+
+This file fills that gap: a minimal driver exposing just the API surface
+sensor.py already calls — setup(), set_led_mode(), set_pulse_amplitude_red(),
+set_pulse_amplitude_ir(), and the .ir property — built on the standard
+adafruit_bus_device.I2CDevice wrapper, the same pattern every real Adafruit
+CircuitPython driver uses. Because it follows that convention, it works
+correctly when passed a TCA9548A/PCA9548A mux channel object (e.g.
+`mux[egg_id]`) exactly like any other Adafruit device driver would.
+
+Not a pip package — just drop this file in the same folder as sensor.py
+and `import adafruit_max30105` resolves to it automatically.
+"""
+
+import time
+
+from adafruit_bus_device.i2c_device import I2CDevice
+
+_ADDRESS = 0x57
+
+_REG_FIFO_WR_PTR  = 0x04
+_REG_FIFO_OVF_CTR = 0x05
+_REG_FIFO_RD_PTR  = 0x06
+_REG_FIFO_DATA    = 0x07
+_REG_FIFO_CONFIG  = 0x08
+_REG_MODE_CONFIG  = 0x09
+_REG_SPO2_CONFIG  = 0x0A
+_REG_LED1_PA      = 0x0C   # Red LED amplitude
+_REG_LED2_PA      = 0x0D   # IR LED amplitude
+_REG_PART_ID      = 0xFF
+
+_EXPECTED_PART_ID = 0x15
+
+
+class MAX30105:
+    """
+    Minimal MAX30105 driver. Construct with any CircuitPython-style I2C
+    bus object — including a TCA9548A/PCA9548A mux channel — exactly like
+    every other Adafruit device driver:
+
+        mux = adafruit_tca9548a.TCA9548A(i2c, address=0x70)
+        sensor = MAX30105(mux[egg_id])
+    """
+
+    def __init__(self, i2c_bus, address: int = _ADDRESS):
+        self.i2c_device = I2CDevice(i2c_bus, address)
+        self._led_mode = 2   # default Red + IR; set_led_mode() may change this
+
+    # ------------------------------------------------------------------
+    # Low-level register helpers (standard Adafruit I2CDevice pattern)
+    # ------------------------------------------------------------------
+    def _write_reg(self, reg: int, value: int) -> None:
+        with self.i2c_device as i2c:
+            i2c.write(bytes([reg, value & 0xFF]))
+
+    def _read_reg(self, reg: int) -> int:
+        result = bytearray(1)
+        with self.i2c_device as i2c:
+            i2c.write_then_readinto(bytes([reg]), result)
+        return result[0]
+
+    def _read_block(self, reg: int, length: int) -> bytearray:
+        result = bytearray(length)
+        with self.i2c_device as i2c:
+            i2c.write_then_readinto(bytes([reg]), result)
+        return result
+
+    # ------------------------------------------------------------------
+    # Public API — matches exactly what sensor.py calls
+    # ------------------------------------------------------------------
+    def setup(self) -> None:
+        """Reset and configure the sensor with sane defaults."""
+        part_id = self._read_reg(_REG_PART_ID)
+        if part_id != _EXPECTED_PART_ID:
+            raise OSError(
+                f"Unexpected MAX30105 part ID 0x{part_id:02X} "
+                f"(expected 0x{_EXPECTED_PART_ID:02X}) — check wiring/mux channel"
+            )
+
+        # Soft reset
+        self._write_reg(_REG_MODE_CONFIG, 0x40)
+        time.sleep(0.1)
+
+        # FIFO: no hardware averaging, rollover enabled
+        self._write_reg(_REG_FIFO_CONFIG, 0x10)
+
+        # Default to Heart Rate mode (Red LED only) until set_led_mode()
+        # is called with something else.
+        self._write_reg(_REG_MODE_CONFIG, 0x02)
+
+        # SpO2 config: 18-bit ADC resolution, 100 samples/sec, 411us pulse width
+        self._write_reg(_REG_SPO2_CONFIG, 0x27)
+
+        # Reset FIFO pointers
+        self._write_reg(_REG_FIFO_WR_PTR,  0x00)
+        self._write_reg(_REG_FIFO_OVF_CTR, 0x00)
+        self._write_reg(_REG_FIFO_RD_PTR,  0x00)
+        time.sleep(0.1)
+
+    def set_led_mode(self, mode: int) -> None:
+        """1 = Red only, 2 = Red + IR, 3 = Red + IR + Green (MAX30105 only)."""
+        self._led_mode = mode
+        reg_value = 0x02 if mode == 1 else 0x03 if mode == 2 else 0x07
+        self._write_reg(_REG_MODE_CONFIG, reg_value)
+        # Turn LEDs on at a safe starting amplitude; sensor.py's AGC loop
+        # adjusts these further at runtime via the setters below.
+        self._write_reg(_REG_LED1_PA, 0x1F)
+        if mode >= 2:
+            self._write_reg(_REG_LED2_PA, 0x1F)
+
+    def set_pulse_amplitude_red(self, value: int) -> None:
+        self._write_reg(_REG_LED1_PA, value & 0xFF)
+
+    def set_pulse_amplitude_ir(self, value: int) -> None:
+        self._write_reg(_REG_LED2_PA, value & 0xFF)
+
+    def _bytes_per_sample(self) -> int:
+        # Red only = 3 bytes/sample; Red+IR = 6; Red+IR+Green = 9
+        return {1: 3, 2: 6, 3: 9}.get(self._led_mode, 6)
+
+    @property
+    def ir(self) -> int:
+        """
+        Latest raw IR sample from the FIFO. Returns 0 if no new sample is
+        waiting (matches the "just poll .ir every loop" usage pattern in
+        sensor.py's _heartbeat_loop).
+        """
+        wr = self._read_reg(_REG_FIFO_WR_PTR)
+        rd = self._read_reg(_REG_FIFO_RD_PTR)
+        if wr == rd:
+            return 0
+
+        n = self._bytes_per_sample()
+        data = self._read_block(_REG_FIFO_DATA, n)
+
+        if self._led_mode == 1:
+            # Red only — no IR channel available, return the Red value instead
+            # of silently returning 0 (better than nothing for presence checks).
+            return (data[0] << 16 | data[1] << 8 | data[2]) & 0x3FFFF
+        # Red+IR (or Red+IR+Green): IR is the second 3-byte field
+        return (data[3] << 16 | data[4] << 8 | data[5]) & 0x3FFFF
+
+    @property
+    def red(self) -> int:
+        """Latest raw Red sample from the FIFO. Returns 0 if none waiting."""
+        wr = self._read_reg(_REG_FIFO_WR_PTR)
+        rd = self._read_reg(_REG_FIFO_RD_PTR)
+        if wr == rd:
+            return 0
+        n = self._bytes_per_sample()
+        data = self._read_block(_REG_FIFO_DATA, n)
+        return (data[0] << 16 | data[1] << 8 | data[2]) & 0x3FFFF
+    

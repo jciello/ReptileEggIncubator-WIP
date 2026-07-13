@@ -12,7 +12,7 @@ import board
 import busio
 import adafruit_scd4x
 from smbus2 import SMBus
-import max30105
+import adafruit_max30105
 import adafruit_tca9548a
 import mh_z19
 
@@ -245,7 +245,7 @@ class Sensor:
         for egg_id in range(self.NUM_EGGS):
             channel_bus = mux[egg_id]
             try:
-                sensor_instance = max30105.MAX30105(channel_bus)
+                sensor_instance = adafruit_max30105.MAX30105(channel_bus)
                 sensor_instance.setup()
                 sensor_instance.set_led_mode(2)  # Red + IR
                 self.heartbeat_sensors[egg_id] = sensor_instance
