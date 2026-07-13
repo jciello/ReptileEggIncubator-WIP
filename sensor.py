@@ -48,7 +48,7 @@ AGC_DC_DEADBAND  = 15000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
 
-HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 14 sensors
+HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 7 sensors
 
 
 class PulseDetector:
@@ -152,13 +152,13 @@ class Sensor:
       - DHT22 humidity/temperature
       - DS18B20 1-Wire temperature
       - SCD40 CO2 (I2C main line)
-      - 14x MAX30105 heartbeat sensors, spread across two TCA9548A muxes,
+      - 7x MAX30105 heartbeat sensors, spread across one TCA9548A mux,
         each backed by a PulseDetector that turns raw IR samples into a
         live BPM + signal-quality estimate
       - Water level (attach your own probe/ADC in _read_water_level)
     """
 
-    NUM_EGGS = 14
+    NUM_EGGS = 7
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
     def __init__(self):
@@ -181,7 +181,7 @@ class Sensor:
             logger.exception("Failed to initialize I2C bus / SCD40 sensor")
             self.scd40 = None
 
-        # 14 individual heartbeat sensors, one per egg
+        # 7 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
         if self.i2c is not None:
             self._setup_multiplexed_heartbeats()
@@ -220,20 +220,19 @@ class Sensor:
 
     def _setup_multiplexed_heartbeats(self):
         """
-        Configures two TCA9548A multiplexers to spread 14 MAX30105
-        sensors across separate channels, avoiding I2C address conflicts.
+        Configures a single TCA9548A multiplexer (8 channels) to spread the
+        7 MAX30105 sensors across separate channels, avoiding I2C address
+        conflicts.
         """
         try:
-            # Mux #1 handles eggs 0-7 (default address 0x70)
-            mux1 = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
-            # Mux #2 handles eggs 8-13 (A0 jumpered high -> 0x71)
-            mux2 = adafruit_tca9548a.TCA9548A(self.i2c, address=0x71)
+            # One mux (default address 0x70) covers all 7 eggs, channels 0-6.
+            mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
         except Exception:
             logger.exception("Multiplexer initialization failed")
             return
 
         for egg_id in range(self.NUM_EGGS):
-            channel_bus = mux1[egg_id] if egg_id < 8 else mux2[egg_id - 8]
+            channel_bus = mux[egg_id]
             try:
                 sensor_instance = adafruit_max30105.MAX30105(channel_bus)
                 sensor_instance.setup()

@@ -218,18 +218,7 @@
 </div>
 <div class="absolute inset-x-0 top-1/4 h-1/2 bg-primary/5 border-y border-primary/20"></div>
 <div class="absolute inset-0" id="graph-points">
-<!-- Points will be scaled relatively -->
-<script>
-                                (function() {
-                                    let html = '';
-                                    for(let i=0; i<25; i++) {
-                                        const left = (i / 24) * 100;
-                                        const bottom = 30 + Math.sin(i * 0.5) * 20 + (Math.random() * 10);
-                                        html += `<div class="absolute w-2.5 h-2.5 bg-secondary rounded-full shadow-[0_0_8px_rgba(69,102,66,0.2)] -translate-x-1/2" style="left: ${left}%; bottom: ${bottom}%;"></div>`;
-                                    }
-                                    document.write(html);
-                                })();
-                            </script>
+<!-- Points populated live from /api/history -->
 </div>
 </div>
 <div class="flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30">
@@ -380,19 +369,19 @@
   // --- Update function --------------------------------------------------
   function applyData(data) {
     // Temperature
-    if (data.temp !== undefined) {
+    if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
     }
 
     // CO2
-    if (data.co2 !== undefined) {
+    if (data.co2 !== undefined && data.co2 !== null) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
     }
 
     // Humidity
-    if (data.humidity !== undefined) {
+    if (data.humidity !== undefined && data.humidity !== null) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
     }
@@ -603,6 +592,14 @@
 
   // =========================================================================
   // PULSE SENSORS — poll /api/pulse every 2 s and update egg grid
+  //
+  // /api/pulse now returns one entry per egg (0-6) shaped like:
+  //   { "egg_id": 0, "present": bool, "bpm": float|null,
+  //     "ir": int, "quality_ok": bool }
+  //
+  // "present" is true when the egg's MAX30105 sensor is picking up a
+  // strong-enough IR reflection (i.e. an egg is actually seated on it).
+  // That's the single source of truth for the red → green swap below.
   // =========================================================================
   var eggGrid = document.getElementById("egg-grid");
 
@@ -617,21 +614,23 @@
     var html = "";
     sensors.forEach(function (s) {
       // Two states only:
-      //   finger detected  → green, pulsating rings, filled egg icon, BPM label
-      //   no finger        → red, static (no animation), outline egg icon, dash label
-      var active = !!s.finger_on;
+      //   present (egg detected) → green, pulsating rings, filled egg icon, BPM label
+      //   not present            → red, static (no animation), outline egg icon, dash label
+      var active = !!s.present;
       var color  = active ? "primary" : "error";
-      var label  = active && s.bpm !== null ? Math.round(s.bpm) + "" : "—";
+      var label  = active && s.bpm !== null && s.bpm !== undefined
+        ? Math.round(s.bpm) + ""
+        : "—";
       var fill   = active ? "1" : "0";
 
       // Pulsating ring divs are only added when active, so a disconnected
-      // or fingerless sensor shows a plain static red outline.
+      // or empty sensor shows a plain static red outline.
       var rings = active
         ? '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer opacity-20"></div>'
         + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
         : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
 
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer">'
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.egg_id + '">'
             + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">'
             + rings
             + '<span class="material-symbols-outlined text-3xl text-' + color + '" '
