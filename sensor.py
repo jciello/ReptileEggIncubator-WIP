@@ -244,7 +244,7 @@ class Sensor:
         for egg_id in range(self.NUM_EGGS):
             channel_bus = mux[egg_id]
             try:
-                sensor_instance = adafruit_max30105.MAX30105(channel_bus)
+                sensor_instance = max30105.MAX30105(channel_bus)
                 sensor_instance.setup()
                 sensor_instance.set_led_mode(2)  # Red + IR
                 self.heartbeat_sensors[egg_id] = sensor_instance
@@ -331,7 +331,7 @@ class Sensor:
                                 self._ir_amps[egg_id]
                             )
                         except AttributeError:
-                            # Some adafruit_max30105 versions don't expose
+                            # Some max30105 versions don't expose
                             # these setters -- AGC just becomes a no-op.
                             pass
 
