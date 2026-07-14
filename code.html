@@ -48,6 +48,23 @@
             background: var(--bg-level-2);
             border: 1px solid var(--border);
         }
+
+        /* Sensor connection LEDs */
+        @keyframes led-heartbeat {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.55; }
+        }
+        .sensor-led.led-connected {
+            background-color: #ba1a1a;
+            box-shadow: 0 0 6px 2px rgba(186, 26, 26, 0.65);
+            animation: led-heartbeat 2s ease-in-out infinite;
+        }
+        .sensor-led.led-disconnected {
+            background-color: #9aa39a;
+            box-shadow: none;
+            opacity: 0.5;
+            animation: none;
+        }
     </style>
 <script id="tailwind-config">
         tailwind.config = {
@@ -160,7 +177,7 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">°C</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">TEMP</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-temp" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>TEMP</span>
 </div>
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
@@ -173,7 +190,7 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">PPM</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">CO2</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-co2" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>CO2</span>
 </div>
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
@@ -186,7 +203,7 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">%</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">HUMIDITY</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-humidity" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>HUMIDITY</span>
 </div>
 <div class="flex flex-col items-center justify-center">
 <div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30">
@@ -197,14 +214,14 @@
 </div>
 <div class="w-full bg-[#0566d9] transition-all duration-1000 shadow-[0_-8px_20px_rgba(5,102,217,0.3)] h-[65%]" id="water-fill"></div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">H2O LVL</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-water" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>H2O LVL</span>
 </div></div>
 </section>
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0 relative group">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">TEMP VS TIME GRAPH</h2>
 <div class="flex gap-lg">
-<span class="flex items-center gap-xs font-label-caps text-xs text-secondary"><div class="w-2 h-2 bg-secondary rounded-full"></div> SENSOR_01</span>
+<span class="flex items-center gap-xs font-label-caps text-xs text-secondary"><div id="sensor-status-led" class="sensor-led w-2 h-2 rounded-full bg-surface-variant transition-all duration-300"></div> SENSOR_01</span>
 <span class="flex items-center gap-xs font-label-caps text-xs text-primary"><div class="w-2 h-2 bg-primary/30 rounded-sm"></div> OPTIMAL</span>
 </div>
 </div>
@@ -286,14 +303,15 @@
 </div>
 <div class="grid grid-cols-2 gap-md">
 <div class="flex flex-col gap-xs">
-<label class="font-label-caps text-on-surface-variant">Temperature (°F) Min</label>
-<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-min" type="number" value="75"/>
+<label class="font-label-caps text-on-surface-variant">Temperature (°C) Min</label>
+<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-min" type="number" value="24" min="0" max="50" step="0.5"/>
 </div>
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Max</label>
-<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-max" type="number" value="85"/>
+<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-max" type="number" value="32" min="0" max="50" step="0.5"/>
 </div>
 </div>
+<div id="temp-error" class="hidden text-sm text-error font-label-caps"></div>
 <div class="grid grid-cols-2 gap-md">
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Humidity (%) Min</label>
@@ -311,7 +329,7 @@
 </div>
 <div class="p-lg bg-surface-container-low flex justify-end gap-md">
 <button class="px-xl py-md rounded-lg font-label-caps text-on-surface-variant hover:bg-surface-variant transition-all" onclick="document.getElementById('settings-modal').classList.add('hidden')">Cancel</button>
-<button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings" onclick="document.getElementById('settings-modal').classList.add('hidden')">Save</button>
+<button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings">Save</button>
 </div>
 </div>
 </div>
@@ -348,22 +366,68 @@
   var elArcHumidity = document.getElementById("arc-humidity");
   var elWaterFill   = document.getElementById("water-fill");
 
+  // --- Sensor connection status (one LED per sensor) ---------------------
+  // Each gauge/reading has its own sensor, so each gets its own timeout —
+  // e.g. a dead humidity sensor shouldn't dim the temp or CO2 LEDs.
+  var SENSOR_TIMEOUT_MS = 12000; // no fresh reading within this window = treat as dead/disconnected
+
+  var sensorLeds = {
+    temp:     { el: document.getElementById("sensor-status-led-temp"),     lastAt: 0 },
+    co2:      { el: document.getElementById("sensor-status-led-co2"),      lastAt: 0 },
+    humidity: { el: document.getElementById("sensor-status-led-humidity"), lastAt: 0 },
+    water:    { el: document.getElementById("sensor-status-led-water"),    lastAt: 0 },
+    graph:    { el: document.getElementById("sensor-status-led"),          lastAt: 0 } // mirrors the temp sensor, shown on the graph card
+  };
+
+  function setSensorLed(key, connected) {
+    var s = sensorLeds[key];
+    if (!s || !s.el) return;
+    s.el.classList.toggle("led-connected", connected);
+    s.el.classList.toggle("led-disconnected", !connected);
+  }
+
+  function markSensorAlive(key) {
+    var s = sensorLeds[key];
+    if (!s) return;
+    s.lastAt = Date.now();
+    setSensorLed(key, true);
+  }
+
+  function setAllSensorsDisconnected() {
+    Object.keys(sensorLeds).forEach(function (key) { setSensorLed(key, false); });
+  }
+
+  setAllSensorsDisconnected(); // start dim until the first reading of each arrives
+
+  setInterval(function () {
+    var now = Date.now();
+    Object.keys(sensorLeds).forEach(function (key) {
+      var s = sensorLeds[key];
+      if (now - s.lastAt > SENSOR_TIMEOUT_MS) setSensorLed(key, false);
+    });
+  }, 2000);
+
   // --- Update function --------------------------------------------------
   function applyData(data) {
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
+      markSensorAlive("temp");
+      markSensorAlive("graph");
     }
     if (data.co2 !== undefined && data.co2 !== null) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
+      markSensorAlive("co2");
     }
     if (data.humidity !== undefined && data.humidity !== null) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
+      markSensorAlive("humidity");
     }
-    if (data.water !== undefined) {
+    if (data.water !== undefined && data.water !== null) {
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
+      markSensorAlive("water");
     }
   }
 
@@ -375,7 +439,10 @@
         return response.json();
       })
       .then(function (data) { applyData(data); })
-      .catch(function (err) { console.warn("[incubator] /api/data fetch failed:", err); });
+      .catch(function (err) {
+        console.warn("[incubator] /api/data fetch failed:", err);
+        setAllSensorsDisconnected();
+      });
   }
 
   poll();
@@ -459,9 +526,51 @@
     }
   });
 
+  var TEMP_INPUT_MIN = 0;   // °C floor allowed in the UI (matches gauge SCALE_MAX)
+  var TEMP_INPUT_MAX = 50;  // °C ceiling allowed in the UI (matches gauge SCALE_MAX)
+
+  function showTempError(msg) {
+    var el = document.getElementById("temp-error");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
   document.getElementById("save-settings").addEventListener("click", function () {
-    var tempMin = parseFloat(document.getElementById("temp-min").value) || 24;
-    var tempMax = parseFloat(document.getElementById("temp-max").value) || 32;
+    var minInput = document.getElementById("temp-min");
+    var maxInput = document.getElementById("temp-max");
+
+    var rawMin = minInput.value.trim();
+    var rawMax = maxInput.value.trim();
+
+    var tempMin = parseFloat(rawMin);
+    var tempMax = parseFloat(rawMax);
+
+    // Reject blank / non-numeric input instead of silently substituting a default
+    if (rawMin === "" || isNaN(tempMin) || rawMax === "" || isNaN(tempMax)) {
+      showTempError("Enter numeric values for both Min and Max temperature.");
+      return;
+    }
+
+    // Clamp to the allowed UI range
+    tempMin = Math.min(Math.max(tempMin, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+    tempMax = Math.min(Math.max(tempMax, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+
+    // Reject an inverted or zero-width range
+    if (tempMin >= tempMax) {
+      showTempError("Min temperature must be lower than Max temperature.");
+      return;
+    }
+
+    // Reflect any clamping back into the inputs so the user sees what was applied
+    minInput.value = tempMin;
+    maxInput.value = tempMax;
+    showTempError(null);
 
     SETPOINT_MIN = tempMin;
     SETPOINT_MAX = tempMax;
@@ -484,6 +593,8 @@
     }).catch(function (err) {
       console.warn("[incubator] Failed to save settings:", err);
     });
+
+    document.getElementById("settings-modal").classList.add("hidden");
   });
 
   // =========================================================================
@@ -533,6 +644,42 @@
     elGraphPoints.innerHTML = "";
     if (!points || points.length === 0) return;
     var total = points.length;
+
+    // Collect valid coordinates first so we can draw a connecting line beneath the dots
+    var linePoints = [];
+    points.forEach(function (p, i) {
+      if (p.temp === null || p.temp === undefined) return;
+      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
+      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
+      linePoints.push({ x: leftPct, y: 100 - bottomPct });
+    });
+
+    if (linePoints.length > 1) {
+      var svgNS = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("class", "absolute inset-0");
+      svg.setAttribute("width", "100%");
+      svg.setAttribute("height", "100%");
+      svg.setAttribute("viewBox", "0 0 100 100");
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.style.overflow = "visible";
+      svg.style.pointerEvents = "none";
+
+      var polyline = document.createElementNS(svgNS, "polyline");
+      polyline.setAttribute(
+        "points",
+        linePoints.map(function (pt) { return pt.x + "," + pt.y; }).join(" ")
+      );
+      polyline.setAttribute("fill", "none");
+      polyline.setAttribute("stroke", "var(--color-secondary,#456642)");
+      polyline.setAttribute("stroke-width", "2");
+      polyline.setAttribute("stroke-linejoin", "round");
+      polyline.setAttribute("stroke-linecap", "round");
+      polyline.setAttribute("vector-effect", "non-scaling-stroke");
+      svg.appendChild(polyline);
+      elGraphPoints.appendChild(svg);
+    }
+
     points.forEach(function (p, i) {
       if (p.temp === null || p.temp === undefined) return;
       var leftPct   = (i / Math.max(total - 1, 1)) * 100;
