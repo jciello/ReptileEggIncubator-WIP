@@ -158,4 +158,3 @@ class MAX30105:
         n = self._bytes_per_sample()
         data = self._read_block(_REG_FIFO_DATA, n)
         return (data[0] << 16 | data[1] << 8 | data[2]) & 0x3FFFF
-    

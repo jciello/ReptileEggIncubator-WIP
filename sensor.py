@@ -279,6 +279,18 @@ class Sensor:
                     )
                     continue
 
+                if ir_raw == 0:
+                    # The driver returns 0 to mean "no new FIFO sample was
+                    # ready this poll", not a literal IR reading of zero.
+                    # Feeding that into the detector as a real sample was
+                    # forcing a reset() almost every cycle (0 is always
+                    # below TARGET_DC_THRESHOLD), which wiped dc/envelope
+                    # state constantly and kept the AGC ramp from ever
+                    # kicking in -- so LED power never came up enough to
+                    # register a finger/egg. Just skip this egg for now
+                    # and pick it up on the next poll instead.
+                    continue
+
                 detector = self._pulse_detectors[egg_id]
                 beat = detector.update(ir_raw, now)
                 bpm = detector.bpm()
