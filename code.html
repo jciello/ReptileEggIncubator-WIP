@@ -457,6 +457,15 @@
   var SETPOINT_MAX = 40;
   var optimalBand  = document.querySelector(".absolute.inset-x-0");
 
+  // Temporary preset bounds baseline map. Adjust these numbers as you like later.
+  var SPECIES_PRESETS = {
+    "Turtles":   { temp_min: 25.0, temp_max: 30.0, hum_min: 70, hum_max: 85 },
+    "Tortoises": { temp_min: 28.0, temp_max: 32.0, hum_min: 40, hum_max: 60 },
+    "Snakes":    { temp_min: 26.0, temp_max: 29.0, hum_min: 55, hum_max: 75 },
+    "Geckos":    { temp_min: 24.0, temp_max: 27.5, hum_min: 65, hum_max: 80 },
+    "Lizards":   { temp_min: 27.0, temp_max: 34.0, hum_min: 50, hum_max: 70 }
+  };
+
   function applyOptimalBand(tempMin, tempMax) {
     var SCALE_MAX = 50;
     tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
@@ -480,9 +489,32 @@
     });
   }
 
+  // Handle dropdown switch event to apply defaults automatically
+  document.getElementById("species-select").addEventListener("change", function () {
+    var chosen = this.value;
+    if (SPECIES_PRESETS[chosen]) {
+      var preset = SPECIES_PRESETS[chosen];
+      document.getElementById("temp-min").value = preset.temp_min;
+      document.getElementById("temp-max").value = preset.temp_max;
+      document.getElementById("hum-min").value = preset.hum_min;
+      document.getElementById("hum-max").value = preset.hum_max;
+    }
+  });
+
+  // Revert option to "Custom" if fields are modified manually by the user
+  ["temp-min", "temp-max", "hum-min", "hum-max"].forEach(function(id) {
+    document.getElementById(id).addEventListener("input", function() {
+      document.getElementById("species-select").value = "Custom";
+    });
+  });
+
+  // Fetch baseline parameters on app startup
   fetch("/api/settings")
     .then(function (r) { return r.json(); })
     .then(function (s) {
+      if (s.species) {
+        document.getElementById("species-select").value = s.species;
+      }
       if (s.temp_min) {
         SETPOINT_MIN = parseFloat(s.temp_min);
         document.getElementById("temp-min").value = s.temp_min;
@@ -490,6 +522,15 @@
       if (s.temp_max) {
         SETPOINT_MAX = parseFloat(s.temp_max);
         document.getElementById("temp-max").value = s.temp_max;
+      }
+      if (s.humidity_min) {
+        document.getElementById("hum-min").value = s.humidity_min;
+      }
+      if (s.humidity_max) {
+        document.getElementById("hum-max").value = s.humidity_max;
+      }
+      if (s.co2_max) {
+        document.getElementById("co2-max").value = s.co2_max;
       }
       if (s.setpoint) {
         setpoint = parseInt(s.setpoint, 10);
@@ -526,8 +567,8 @@
     }
   });
 
-  var TEMP_INPUT_MIN = 0;   // °C floor allowed in the UI (matches gauge SCALE_MAX)
-  var TEMP_INPUT_MAX = 50;  // °C ceiling allowed in the UI (matches gauge SCALE_MAX)
+  var TEMP_INPUT_MIN = 0;   
+  var TEMP_INPUT_MAX = 50;  
 
   function showTempError(msg) {
     var el = document.getElementById("temp-error");
@@ -542,8 +583,12 @@
   }
 
   document.getElementById("save-settings").addEventListener("click", function () {
+    var speciesSelect = document.getElementById("species-select");
     var minInput = document.getElementById("temp-min");
     var maxInput = document.getElementById("temp-max");
+    var humMinInput = document.getElementById("hum-min");
+    var humMaxInput = document.getElementById("hum-max");
+    var co2MaxInput = document.getElementById("co2-max");
 
     var rawMin = minInput.value.trim();
     var rawMax = maxInput.value.trim();
@@ -551,23 +596,19 @@
     var tempMin = parseFloat(rawMin);
     var tempMax = parseFloat(rawMax);
 
-    // Reject blank / non-numeric input instead of silently substituting a default
     if (rawMin === "" || isNaN(tempMin) || rawMax === "" || isNaN(tempMax)) {
       showTempError("Enter numeric values for both Min and Max temperature.");
       return;
     }
 
-    // Clamp to the allowed UI range
     tempMin = Math.min(Math.max(tempMin, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
     tempMax = Math.min(Math.max(tempMax, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
 
-    // Reject an inverted or zero-width range
     if (tempMin >= tempMax) {
       showTempError("Min temperature must be lower than Max temperature.");
       return;
     }
 
-    // Reflect any clamping back into the inputs so the user sees what was applied
     minInput.value = tempMin;
     maxInput.value = tempMax;
     showTempError(null);
@@ -582,13 +623,18 @@
 
     applyOptimalBand(tempMin, tempMax);
 
+    // Save all inputs including environment presets to database settings context
     fetch("/api/settings", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify({
-        setpoint: String(setpoint),
-        temp_min: String(tempMin),
-        temp_max: String(tempMax)
+        species:      speciesSelect.value,
+        setpoint:     String(setpoint),
+        temp_min:     String(tempMin),
+        temp_max:     String(tempMax),
+        humidity_min: humMinInput.value.trim(),
+        humidity_max: humMaxInput.value.trim(),
+        co2_max:      co2MaxInput.value.trim()
       })
     }).catch(function (err) {
       console.warn("[incubator] Failed to save settings:", err);

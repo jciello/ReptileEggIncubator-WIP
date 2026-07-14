@@ -77,6 +77,7 @@ def init_db():
             );
 
             INSERT OR IGNORE INTO settings (key, value) VALUES
+                ('species',     'Turtles'),
                 ('setpoint',    '28'),
                 ('temp_min',    '24'),
                 ('temp_max',    '32'),
@@ -312,7 +313,9 @@ def save_settings():
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "invalid JSON"}), 400
-    allowed = {"setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max"}
+    
+    # Added 'species' to the allowed configuration payload keys
+    allowed = {"species", "setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max"}
     try:
         with get_db() as conn:
             for key, value in data.items():
