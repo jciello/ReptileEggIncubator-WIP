@@ -35,6 +35,16 @@
         .pulse-delay-1 { animation-delay: -0.5s; }
         .pulse-delay-2 { animation-delay: -1s; }
 
+        /* One-shot flash triggered by the "beat" flag from /api/pulse */
+        @keyframes egg-beat-flash {
+            0%   { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
+            30%  { transform: scale(1.35); filter: drop-shadow(0 0 6px currentColor); }
+            100% { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
+        }
+        .egg-beat {
+            animation: egg-beat-flash 0.4s ease-out;
+        }
+
         .glass-inlay {
             background: var(--bg-level-2);
             border: 1px solid var(--border);
@@ -244,7 +254,7 @@
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
 <span class="font-data-mono text-xs text-primary font-bold">UNIT_SCAN_ACTIVE</span>
 </div>
-<div id="egg-grid" class="flex-1 grid grid-cols-7 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
+<div id="egg-grid" class="flex-1 grid grid-cols-8 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
 <!-- Egg indicators populated live by /api/pulse -->
 </div>
 </section>
@@ -593,13 +603,18 @@
   // =========================================================================
   // PULSE SENSORS — poll /api/pulse every 2 s and update egg grid
   //
-  // /api/pulse now returns one entry per egg (0-6) shaped like:
-  //   { "egg_id": 0, "present": bool, "bpm": float|null,
-  //     "ir": int, "quality_ok": bool }
+  // /api/pulse returns one entry per egg (0-7) shaped like:
+  //   { "channel": 0, "finger_on": bool, "bpm": float|null,
+  //     "ir": int, "quality_ok": bool, "beat": bool }
   //
-  // "present" is true when the egg's MAX30105 sensor is picking up a
-  // strong-enough IR reflection (i.e. an egg is actually seated on it).
-  // That's the single source of truth for the red → green swap below.
+  // "finger_on" is true when the egg's MAX30105 sensor is picking up a
+  // strong-enough IR reflection (i.e. an egg/finger is actually on it) --
+  // that's the source of truth for the red → green swap below.
+  //
+  // "beat" is a one-shot flag: true only on the single poll right after a
+  // heartbeat was confirmed server-side, then it clears itself. It drives
+  // a brief flash/scale animation (see .egg-beat in <style>) so a detected
+  // heartbeat is visible in real time, not just a steady color + number.
   // =========================================================================
   var eggGrid = document.getElementById("egg-grid");
 
@@ -607,21 +622,22 @@
     // Empty/missing sensors list = no connected hardware; clear the grid
     // so disconnecting a sensor makes its egg disappear immediately.
     if (!sensors || sensors.length === 0) {
-      eggGrid.innerHTML = '<div class="col-span-7 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
+      eggGrid.innerHTML = '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
       return;
     }
 
     var html = "";
     sensors.forEach(function (s) {
       // Two states only:
-      //   present (egg detected) → green, pulsating rings, filled egg icon, BPM label
-      //   not present            → red, static (no animation), outline egg icon, dash label
-      var active = !!s.present;
+      //   finger_on (egg/finger detected) → green, pulsating rings, filled egg icon, BPM label
+      //   not detected                    → red, static (no animation), outline egg icon, dash label
+      var active = !!s.finger_on;
       var color  = active ? "primary" : "error";
       var label  = active && s.bpm !== null && s.bpm !== undefined
         ? Math.round(s.bpm) + ""
         : "—";
       var fill   = active ? "1" : "0";
+      var beatClass = s.beat ? " egg-beat" : "";
 
       // Pulsating ring divs are only added when active, so a disconnected
       // or empty sensor shows a plain static red outline.
@@ -630,10 +646,10 @@
         + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
         : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
 
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.egg_id + '">'
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
             + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">'
             + rings
-            + '<span class="material-symbols-outlined text-3xl text-' + color + '" '
+            + '<span class="material-symbols-outlined text-3xl text-' + color + beatClass + '" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
             + '<span class="font-data-mono text-[10px] text-' + color + ' mt-1">' + label + '</span>'

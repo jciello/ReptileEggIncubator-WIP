@@ -54,6 +54,16 @@ AGC_INTERVAL_SEC = 1.0
 
 HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
+# --- Debugging ---------------------------------------------------------
+# When True, prints a running diagnostic line per egg (raw IR, DC baseline,
+# signal amplitude, present/quality flags, current LED power) plus an
+# explicit line every time a beat is confirmed, so you can watch a finger
+# or egg actually being detected in real time from the console/log instead
+# of only seeing the end result on the dashboard. Flip to False once things
+# are working to quiet the logs back down.
+DEBUG_HEARTBEAT        = True
+DEBUG_LOG_INTERVAL_SEC = 1.0   # how often to print the snapshot line, per egg
+
 
 class PulseDetector:
     """
@@ -209,6 +219,7 @@ class Sensor:
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
         self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
+        self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
 
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread = threading.Thread(
@@ -294,16 +305,45 @@ class Sensor:
                 detector = self._pulse_detectors[egg_id]
                 beat = detector.update(ir_raw, now)
                 bpm = detector.bpm()
+                present = detector.target_present(ir_raw)
 
                 with self._heartbeat_lock:
                     self._heartbeat_state[egg_id] = {
-                        "present":    detector.target_present(ir_raw),
+                        "present":    present,
                         "bpm":        round(bpm, 1) if bpm else None,
                         "ir":         ir_raw,
                         "quality_ok": detector.signal_quality_ok(),
                     }
                     if beat:
                         self._beat_flags[egg_id] = True
+
+                if beat:
+                    # Fires exactly once per confirmed heartbeat -- if you
+                    # see these lines while your finger/egg is on the
+                    # sensor, the detector is genuinely finding a pulse,
+                    # not just flagging "present" from a steady DC level.
+                    logger.info(
+                        "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
+                        "amplitude=%.0f  bpm=%s",
+                        egg_id, ir_raw, detector.dc or 0.0,
+                        detector.env_max - detector.env_min,
+                        f"{bpm:.1f}" if bpm else "warming up",
+                    )
+
+                if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
+                    self._last_debug_log[egg_id] = now
+                    logger.info(
+                        "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
+                        "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
+                        egg_id,
+                        ir_raw,
+                        f"{detector.dc:.0f}" if detector.dc is not None else "None",
+                        detector.env_max - detector.env_min,
+                        present,
+                        detector.signal_quality_ok(),
+                        self._red_amps[egg_id],
+                        self._ir_amps[egg_id],
+                    )
 
                 # AGC
                 if (
