@@ -57,14 +57,14 @@
             50% { opacity: 0.55; }
         }
         .sensor-led.led-connected {
-            background-color: #ba1a1a;
-            box-shadow: 0 0 6px 2px rgba(186, 26, 26, 0.65);
+            background-color: #0d6016;
+            box-shadow: 0 0 6px 2px rgba(13, 96, 22, 0.65);
             animation: led-heartbeat 2s ease-in-out infinite;
         }
         .sensor-led.led-disconnected {
-            background-color: #9aa39a;
-            box-shadow: none;
-            opacity: 0.5;
+            background-color: #ba1a1a;
+            box-shadow: 0 0 6px 2px rgba(186, 26, 26, 0.5);
+            opacity: 1;
             animation: none;
         }
 
@@ -77,12 +77,29 @@
             border-color: #ba1a1a !important;
             animation: water-low-pulse 1.6s ease-in-out infinite;
         }
-        #water-warning-banner {
-            transform: translateY(-100%);
-            transition: transform 0.3s ease-out;
+        /* Low-water alert: pulsing red ring on the tank + modal that only
+           closes itself once the water level is no longer LOW */
+        @keyframes water-low-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
+            50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
         }
-        #water-warning-banner.visible {
-            transform: translateY(0);
+        .water-low-alert {
+            border-color: #ba1a1a !important;
+            animation: water-low-pulse 1.6s ease-in-out infinite;
+        }
+        @keyframes water-modal-pop-in {
+            0%   { opacity: 0; transform: scale(0.92); }
+            100% { opacity: 1; transform: scale(1); }
+        }
+        #water-warning-modal .water-modal-card {
+            animation: water-modal-pop-in 0.25s ease-out;
+        }
+        @keyframes water-modal-icon-pulse {
+            0%, 100% { transform: scale(1); }
+            50%      { transform: scale(1.12); }
+        }
+        #water-warning-modal .water-modal-icon {
+            animation: water-modal-icon-pulse 1.6s ease-in-out infinite;
         }
     </style>
 <script id="tailwind-config">
@@ -173,9 +190,12 @@
       </script>
 </head>
 <body class="bg-background text-on-background h-screen overflow-hidden">
-<div id="water-warning-banner" class="fixed top-0 inset-x-0 z-50 flex items-center justify-center gap-2 bg-error text-on-error font-label-caps text-xs tracking-wide py-2 px-4 shadow-md">
-<span class="material-symbols-outlined text-base">water_drop</span>
-<span>Water level low — please refill the reservoir</span>
+<div id="water-warning-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter">
+<div class="water-modal-card bg-surface-container-lowest border-2 border-error rounded-xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center p-xl gap-md">
+<span class="material-symbols-outlined water-modal-icon text-error text-5xl">water_drop</span>
+<h2 class="font-headline-sm text-on-surface">Water Level Low</h2>
+<p class="font-body-md text-on-surface-variant">Please refill the incubator's water reservoir. This will close automatically once the water level is back to normal — it can't be dismissed manually.</p>
+</div>
 </div>
 <main class="h-full w-full p-gutter md:p-xl flex flex-col gap-lg">
 <div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-lg min-h-0">
@@ -389,7 +409,7 @@
   var elArcHumidity = document.getElementById("arc-humidity");
   var elWaterFill   = document.getElementById("water-fill");
   var elWaterTank   = document.getElementById("water-tank");
-  var elWaterBanner = document.getElementById("water-warning-banner");
+  var elWaterModal  = document.getElementById("water-warning-modal");
 
   // --- Sensor connection status (one LED per sensor) ---------------------
   // Each gauge/reading has its own sensor, so each gets its own timeout —
@@ -409,6 +429,34 @@
     if (!s || !s.el) return;
     s.el.classList.toggle("led-connected", connected);
     s.el.classList.toggle("led-disconnected", !connected);
+    if (!connected) clearGaugeDisplay(key);
+  }
+
+  // Blanks out a gauge's displayed value/arc when its sensor is marked
+  // disconnected. Without this, the "28", "450", "65" baked into the HTML
+  // as placeholder demo numbers just sit there forever looking like real
+  // readings even though nothing is actually connected -- only the LED
+  // was reflecting reality before this.
+  function clearGaugeDisplay(key) {
+    switch (key) {
+      case "temp":
+        if (elValTemp) elValTemp.textContent = "--";
+        if (elArcTemp) elArcTemp.style.strokeDashoffset = "264%";
+        break;
+      case "co2":
+        if (elValCo2) elValCo2.textContent = "--";
+        if (elArcCo2) elArcCo2.style.strokeDashoffset = "264%";
+        break;
+      case "humidity":
+        if (elValHumidity) elValHumidity.textContent = "--";
+        if (elArcHumidity) elArcHumidity.style.strokeDashoffset = "264%";
+        break;
+      case "water":
+        if (elWaterFill) elWaterFill.style.height = "0%";
+        setWaterWarning(false);
+        break;
+      // "graph" mirrors the temp sensor's LED only; nothing else to clear.
+    }
   }
 
   function markSensorAlive(key) {
@@ -437,8 +485,8 @@
   // is "LOW". Nothing sticky here on purpose -- as soon as a reading
   // comes back "OK"/"FULL" the alert clears itself automatically.
   function setWaterWarning(isLow) {
-    if (elWaterBanner) elWaterBanner.classList.toggle("visible", isLow);
-    if (elWaterTank)   elWaterTank.classList.toggle("water-low-alert", isLow);
+    if (elWaterModal) elWaterModal.classList.toggle("hidden", !isLow);
+    if (elWaterTank)  elWaterTank.classList.toggle("water-low-alert", isLow);
   }
 
   // --- Update function --------------------------------------------------
@@ -463,6 +511,10 @@
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
       markSensorAlive("water");
       setWaterWarning(data.water === "LOW");
+    } else {
+      // No sensor reading -- don't keep a stale "low water" banner up if
+      // the probe drops out mid-alert.
+      setWaterWarning(false);
     }
   }
 

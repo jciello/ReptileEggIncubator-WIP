@@ -180,8 +180,7 @@ class Sensor:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
-        self.dht_pin = 16
-        self.dht_sensor = adafruit_dht.DHT22
+        self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
 
         self._load_onewire_kernel_modules()
 
@@ -228,8 +227,9 @@ class Sensor:
         self._heartbeat_thread.start()
 
         # Water level: replace with a real read (e.g. ADC/float switch) in
-        # _read_water_level(). Cached here so getWater() always has a value.
-        self.waterLevel = 0.0
+        # _read_water_level(). Stays None (no sensor) until that's wired up,
+        # so the dashboard shows "no sensor" rather than a fake reading.
+        self.waterLevel = None
 
     def _load_onewire_kernel_modules(self):
         for module in ("w1-gpio", "w1-therm"):
@@ -391,48 +391,55 @@ class Sensor:
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
     def get_humidity(self):
-        """Reads DHT22 humidity sensor. Returns 0.0 on failure."""
+        """Reads DHT22 humidity sensor. Returns None if no reading is available."""
         try:
-            humidity, _ = adafruit_dht.read_retry(self.dht_sensor, self.dht_pin)
-            return humidity if humidity is not None else 0.0
+            humidity = self.dht_sensor.humidity
+            return humidity if humidity is not None else None
+        except RuntimeError as exc:
+            # DHT22 misses reads fairly often -- this is expected/normal,
+            # not necessarily "no sensor connected". The frontend only
+            # treats it as disconnected if no good reading arrives for a
+            # while (see SENSOR_TIMEOUT_MS in code.html).
+            logger.warning("DHT22 read error: %s", exc)
+            return None
         except Exception:
             logger.exception("Failed to read humidity")
-            return 0.0
+            return None
 
     def get_temperature(self):
-        """Reads DS18B20 1-Wire temperature sensor. Returns 0.0 on failure."""
+        """Reads DS18B20 1-Wire temperature sensor. Returns None if no reading is available."""
         try:
             device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
             if not device_folders:
-                return 0.0
+                return None
             device_file = device_folders[0] + "/w1_slave"
 
             with open(device_file, "r") as f:
                 lines = f.readlines()
 
             if len(lines) < 2 or lines[0].strip()[-3:] != "YES":
-                return 0.0
+                return None
 
             equals_pos = lines[1].find("t=")
             if equals_pos == -1:
-                return 0.0
+                return None
 
             temp_string = lines[1][equals_pos + 2:]
             return float(temp_string) / 1000.0
         except Exception:
             logger.exception("Failed to read 1-Wire temperature")
-            return 0.0
+            return None
 
     def get_co2(self):
-        """Reads main-line SCD40 ambient CO2 level (ppm). Returns 0.0 on failure."""
+        """Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no reading is available."""
         if self.scd40 is None:
-            return 0.0
+            return None
         try:
             if self.scd40.data_ready:
                 return self.scd40.CO2
         except Exception:
             logger.exception("Failed to read CO2")
-        return 0.0
+        return None
 
     def get_heartbeat(self, egg_id):
         """
@@ -491,7 +498,8 @@ class Sensor:
         return flags
 
     def get_water(self):
-        """Returns the last-known water level. See _read_water_level to wire up real hardware."""
+        """Returns the last-known water level, or None if no water sensor is wired up
+        yet (see _read_water_level)."""
         return self.waterLevel
 
     def _read_water_level(self):
@@ -503,6 +511,11 @@ class Sensor:
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
         self._heartbeat_stop.set()
         self._heartbeat_thread.join(timeout=2)
+
+        try:
+            self.dht_sensor.exit()
+        except Exception:
+            logger.exception("Failed to release DHT22")
 
         if self.scd40 is not None:
             try:

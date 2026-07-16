@@ -142,7 +142,7 @@ _state = {
     "temp":     None,
     "humidity": None,
     "co2":      None,
-    "water":    "LOW",
+    "water":    None,
 }
 _state_lock = threading.Lock()
 
@@ -160,16 +160,25 @@ PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 
 
 def _read_sensors():
-    """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor."""
+    """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor.
+
+    Each Sensor getter now returns None when there's no real reading
+    available (sensor not wired up / read failed), instead of a fake 0.0.
+    That None is passed straight through here so the frontend can tell
+    "no sensor" apart from a genuine reading of zero, and light the
+    connection LEDs accordingly.
+    """
+    water_level = sensor.get_water()
+    # NOTE: Sensor._read_water_level() is still a placeholder (raises
+    # NotImplementedError and is never called), so get_water() returns
+    # None -> "no sensor" -- until a real water probe is wired up.
+    water_status = None if water_level is None else ("OK" if water_level else "LOW")
+
     new = {
         "temp":     sensor.get_temperature(),
         "humidity": sensor.get_humidity(),
         "co2":      sensor.get_co2(),
-        # NOTE: Sensor._read_water_level() is a placeholder (raises
-        # NotImplementedError and is never called), so get_water() currently
-        # just returns the cached default of 0.0 -> always reports "LOW"
-        # until a real water probe is wired up in sensor.py.
-        "water":    "OK" if sensor.get_water() else "LOW",
+        "water":    water_status,
     }
     with _state_lock:
         _state.update(new)
