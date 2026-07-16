@@ -65,6 +65,23 @@
             opacity: 0.5;
             animation: none;
         }
+
+        /* Low-water alert: pulsing red ring on the tank + slide-down banner */
+        @keyframes water-low-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
+            50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
+        }
+        .water-low-alert {
+            border-color: #ba1a1a !important;
+            animation: water-low-pulse 1.6s ease-in-out infinite;
+        }
+        #water-warning-banner {
+            transform: translateY(-100%);
+            transition: transform 0.3s ease-out;
+        }
+        #water-warning-banner.visible {
+            transform: translateY(0);
+        }
     </style>
 <script id="tailwind-config">
         tailwind.config = {
@@ -154,6 +171,10 @@
       </script>
 </head>
 <body class="bg-background text-on-background h-screen overflow-hidden">
+<div id="water-warning-banner" class="fixed top-0 inset-x-0 z-50 flex items-center justify-center gap-2 bg-error text-on-error font-label-caps text-xs tracking-wide py-2 px-4 shadow-md">
+<span class="material-symbols-outlined text-base">water_drop</span>
+<span>Water level low — please refill the reservoir</span>
+</div>
 <main class="h-full w-full p-gutter md:p-xl flex flex-col gap-lg">
 <div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-lg min-h-0">
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
@@ -206,7 +227,7 @@
 <span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-humidity" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>HUMIDITY</span>
 </div>
 <div class="flex flex-col items-center justify-center">
-<div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30">
+<div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30" id="water-tank">
 <div class="absolute inset-0 flex flex-col justify-between p-2 z-10 pointer-events-none">
 <span class="font-label-caps text-[8px] text-on-surface-variant">FULL</span>
 <span class="font-label-caps text-[8px] text-on-surface-variant">OK</span>
@@ -365,6 +386,8 @@
   var elArcCo2      = document.getElementById("arc-co2");
   var elArcHumidity = document.getElementById("arc-humidity");
   var elWaterFill   = document.getElementById("water-fill");
+  var elWaterTank   = document.getElementById("water-tank");
+  var elWaterBanner = document.getElementById("water-warning-banner");
 
   // --- Sensor connection status (one LED per sensor) ---------------------
   // Each gauge/reading has its own sensor, so each gets its own timeout —
@@ -407,6 +430,15 @@
     });
   }, 2000);
 
+  // --- Low-water alert ----------------------------------------------------
+  // Shows/hides the top banner and pulses the tank red while data.water
+  // is "LOW". Nothing sticky here on purpose -- as soon as a reading
+  // comes back "OK"/"FULL" the alert clears itself automatically.
+  function setWaterWarning(isLow) {
+    if (elWaterBanner) elWaterBanner.classList.toggle("visible", isLow);
+    if (elWaterTank)   elWaterTank.classList.toggle("water-low-alert", isLow);
+  }
+
   // --- Update function --------------------------------------------------
   function applyData(data) {
     if (data.temp !== undefined && data.temp !== null) {
@@ -428,6 +460,7 @@
     if (data.water !== undefined && data.water !== null) {
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
       markSensorAlive("water");
+      setWaterWarning(data.water === "LOW");
     }
   }
 
