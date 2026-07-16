@@ -37,11 +37,13 @@
         /* One-shot flash triggered by the "beat" flag from /api/pulse */
         @keyframes egg-beat-flash {
             0%   { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
-            30%  { transform: scale(1.35); filter: drop-shadow(0 0 6px currentColor); }
+            20%  { transform: scale(1.45); filter: drop-shadow(0 0 10px currentColor); }
+            45%  { transform: scale(0.95); filter: drop-shadow(0 0 0 currentColor); }
+            65%  { transform: scale(1.2);  filter: drop-shadow(0 0 6px currentColor); }
             100% { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
         }
         .egg-beat {
-            animation: egg-beat-flash 0.4s ease-out;
+            animation: egg-beat-flash 0.5s ease-in-out;
         }
 
         .glass-inlay {
@@ -835,9 +837,9 @@
         : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
 
       html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
-            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">'
+            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
             + rings
-            + '<span class="material-symbols-outlined text-3xl text-' + color + beatClass + '" '
+            + '<span class="material-symbols-outlined text-3xl" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
             + '<span class="font-data-mono text-[10px] text-' + color + ' mt-1">' + label + '</span>'
