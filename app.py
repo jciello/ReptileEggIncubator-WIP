@@ -1,8 +1,8 @@
 """
 Reptile Incubator Monitor — Flask backend
-Delegates all hardware access (DS18B20, DHT22, SCD40, 8x MAX30105 heartbeat
-sensors) to the Sensor class in sensor.py. Serves live data and history via
-REST API. Uses SQLite for persistence.
+Delegates all hardware access (DS18B20, DHT22, SCD40, NJK-5002C water level
+switch, 8x MAX30105 heartbeat sensors) to the Sensor class in sensor.py.
+Serves live data and history via REST API. Uses SQLite for persistence.
 """
 
 import logging
@@ -169,9 +169,10 @@ def _read_sensors():
     connection LEDs accordingly.
     """
     water_level = sensor.get_water()
-    # NOTE: Sensor._read_water_level() is still a placeholder (raises
-    # NotImplementedError and is never called), so get_water() returns
-    # None -> "no sensor" -- until a real water probe is wired up.
+    # get_water() reads the NJK-5002C float switch live: 0 = float
+    # triggered (water at/below the switch, "LOW"), 1 = not triggered
+    # ("OK"), None = the GPIO pin was never successfully set up ("no
+    # sensor" -- e.g. running on hardware without RPi.GPIO available).
     water_status = None if water_level is None else ("OK" if water_level else "LOW")
 
     new = {

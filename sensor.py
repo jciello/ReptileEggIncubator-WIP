@@ -170,11 +170,17 @@ class Sensor:
         mux (register-compatible clones of the same 8-channel I2C switch),
         each backed by a PulseDetector that turns raw IR samples into a
         live BPM + signal-quality estimate
-      - Water level (attach your own probe/ADC in _read_water_level)
+      - Water level (NJK-5002C hall-effect float switch on WATER_LEVEL_PIN)
     """
 
     NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
+
+    # NJK-5002C float switch signal wire (black). It's a 3-wire NPN,
+    # normally-open, open-collector output -- no external pull-up needed,
+    # the Pi's internal pull-up is enough since it just sinks to GND when
+    # the float's magnet is nearby and floats high otherwise.
+    WATER_LEVEL_PIN = 27
 
     def __init__(self):
         GPIO.setmode(GPIO.BCM)
@@ -227,10 +233,18 @@ class Sensor:
         )
         self._heartbeat_thread.start()
 
-        # Water level: replace with a real read (e.g. ADC/float switch) in
-        # _read_water_level(). Stays None (no sensor) until that's wired up,
-        # so the dashboard shows "no sensor" rather than a fake reading.
-        self.waterLevel = None
+        # Water level: NJK-5002C hall-effect float switch. Open-collector
+        # NPN output, so the Pi's internal pull-up does the job -- no
+        # external resistor needed. Reads live in get_water() rather than
+        # being cached, same as the other sensors.
+        self._water_switch_ready = False
+        try:
+            GPIO.setup(self.WATER_LEVEL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+            self._water_switch_ready = True
+        except Exception:
+            logger.exception(
+                "Failed to set up water level switch on GPIO%d", self.WATER_LEVEL_PIN
+            )
 
     def _load_onewire_kernel_modules(self):
         for module in ("w1-gpio", "w1-therm"):
@@ -522,14 +536,27 @@ class Sensor:
         return flags
 
     def get_water(self):
-        """Returns the last-known water level, or None if no water sensor is wired up
-        yet (see _read_water_level)."""
-        return self.waterLevel
-
-    def _read_water_level(self):
-        """Placeholder: implement a real read (ADC channel / float switch / etc.) and
-        call this from a polling loop to keep self.waterLevel current."""
-        raise NotImplementedError("Wire up your water level sensor here")
+        """
+        Reads the NJK-5002C float switch live (no caching, same pattern as
+        the other sensor getters). The switch is NPN open-collector,
+        normally open:
+          - GPIO reads LOW  -> magnet (float) is at/near the switch ->
+            water has dropped to or below the mounted height -> returns 0
+            (app.py reports this as "LOW")
+          - GPIO reads HIGH -> magnet is out of range -> water is above
+            the switch -> returns 1 ("OK")
+          - Returns None if the pin was never successfully set up (e.g.
+            GPIO unavailable), matching the "no sensor" convention used
+            by get_temperature()/get_humidity()/get_co2().
+        """
+        if not self._water_switch_ready:
+            return None
+        try:
+            triggered = GPIO.input(self.WATER_LEVEL_PIN) == GPIO.LOW
+            return 0 if triggered else 1
+        except Exception:
+            logger.exception("Failed to read water level switch")
+            return None
 
     def cleanup(self):
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
