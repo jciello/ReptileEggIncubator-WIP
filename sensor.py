@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 
-import Adafruit_DHT
+import adafruit_dht
 import RPi.GPIO as GPIO
 import board
 import busio
