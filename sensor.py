@@ -183,6 +183,7 @@ class Sensor:
         self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
 
         self._load_onewire_kernel_modules()
+        self._check_onewire_devices()
 
         self.i2c = None
         self.scd40 = None
@@ -239,6 +240,29 @@ class Sensor:
                 )
             except (subprocess.CalledProcessError, FileNotFoundError):
                 logger.exception("Failed to load kernel module: %s", module)
+
+    def _check_onewire_devices(self):
+        """
+        One-time startup check so a DS18B20 that isn't showing up reads as
+        a clear, actionable log message instead of just silent None
+        readings from get_temperature() later. modprobe'ing w1-gpio/w1-therm
+        isn't enough by itself -- 1-Wire also has to be enabled at the OS
+        level (dtoverlay=w1-gpio in /boot/config.txt, followed by a reboot)
+        before any 28-xxxxxxxxxxxx device folder will ever appear here.
+        """
+        found = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
+        if found:
+            logger.info("DS18B20 detected on the 1-Wire bus: %s", found[0].rsplit("/", 1)[-1])
+        else:
+            logger.warning(
+                "No DS18B20 found under %s28*. If one is physically wired up, check: "
+                "(1) 'dtoverlay=w1-gpio' is in /boot/config.txt and the Pi has been "
+                "rebooted since, (2) the data line has a 4.7k pull-up resistor to "
+                "3.3V, (3) the sensor is on the GPIO pin the overlay expects "
+                "(GPIO4 by default). get_temperature() will return None until this "
+                "resolves.",
+                self.ONE_WIRE_BASE_DIR,
+            )
 
     def _setup_multiplexed_heartbeats(self):
         """
