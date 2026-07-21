@@ -7,7 +7,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <style>
         :root {
-            --bg-level-0: #f8f9fa;
+            --bg-level-0: #2d7a2d;
             --bg-level-1: #f3f4f5;
             --bg-level-2: #edeeef;
             --border: #c0cab9;
@@ -144,7 +144,7 @@
                       "surface-bright": "#f8f9fa",
                       "on-tertiary-container": "#e6ecfd",
                       "surface-container-high": "#e7e8e9",
-                      "background": "#f8f9fa",
+                      "background": "rgba(45, 122, 45, 0.55)",
                       "inverse-primary": "#89d980",
                       "secondary-container": "#c6edbe",
                       "on-tertiary-fixed-variant": "#404754",
@@ -178,11 +178,11 @@
                       "body-md": ["Hanken Grotesk"]
               },
               "fontSize": {
-                      "data-mono": ["13px", {"lineHeight": "18px", "fontWeight": "400"}],
-                      "label-caps": ["11px", {"lineHeight": "16px", "letterSpacing": "0.08em", "fontWeight": "500"}],
-                      "headline-sm": ["18px", {"lineHeight": "24px", "fontWeight": "600"}],
-                      "display-value": ["48px", {"lineHeight": "48px", "letterSpacing": "-0.02em", "fontWeight": "700"}],
-                      "body-md": ["14px", {"lineHeight": "20px", "fontWeight": "400"}]
+                      "data-mono": ["19px", {"lineHeight": "26px", "fontWeight": "400"}],
+                      "label-caps": ["17px", {"lineHeight": "24px", "letterSpacing": "0.08em", "fontWeight": "500"}],
+                      "headline-sm": ["29px", {"lineHeight": "36px", "fontWeight": "600"}],
+                      "display-value": ["72px", {"lineHeight": "72px", "letterSpacing": "-0.02em", "fontWeight": "700"}],
+                      "body-md": ["22px", {"lineHeight": "30px", "fontWeight": "400"}]
               }
             },
           },
@@ -217,10 +217,10 @@
 </svg>
 <div class="absolute flex flex-col items-center">
 <span class="font-display-value text-2xl md:text-3xl font-bold md:text-4xl text-on-surface" id="val-temp">28</span>
-<span class="font-label-caps text-[10px] text-on-surface-variant">°C</span>
+<span class="font-label-caps text-[16px] text-on-surface-variant">°C</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-temp" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>TEMP</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[16px] text-xs flex items-center gap-1"><div id="sensor-status-led-temp" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>TEMP</span>
 </div>
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
@@ -230,10 +230,10 @@
 </svg>
 <div class="absolute flex flex-col items-center">
 <span class="font-display-value text-xl md:text-2xl font-bold md:text-4xl text-on-surface" id="val-co2">450</span>
-<span class="font-label-caps text-[10px] text-on-surface-variant">PPM</span>
+<span class="font-label-caps text-[16px] text-on-surface-variant">PPM</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-co2" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>CO2</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[16px] text-xs flex items-center gap-1"><div id="sensor-status-led-co2" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>CO2</span>
 </div>
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
@@ -243,29 +243,29 @@
 </svg>
 <div class="absolute flex flex-col items-center">
 <span class="font-display-value text-2xl md:text-3xl font-bold md:text-4xl text-on-surface" id="val-humidity">65</span>
-<span class="font-label-caps text-[10px] text-on-surface-variant">%</span>
+<span class="font-label-caps text-[16px] text-on-surface-variant">%</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-humidity" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>HUMIDITY</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[16px] text-xs flex items-center gap-1"><div id="sensor-status-led-humidity" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>HUMIDITY</span>
 </div>
 <div class="flex flex-col items-center justify-center">
 <div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30" id="water-tank">
 <div class="absolute inset-0 flex flex-col justify-between p-2 z-10 pointer-events-none">
-<span class="font-label-caps text-[8px] text-on-surface-variant">FULL</span>
-<span class="font-label-caps text-[8px] text-on-surface-variant">OK</span>
-<span class="font-label-caps text-[8px] text-on-surface-variant">LOW</span>
+<span class="font-label-caps text-[14px] text-on-surface-variant">FULL</span>
+<span class="font-label-caps text-[14px] text-on-surface-variant">OK</span>
+<span class="font-label-caps text-[14px] text-on-surface-variant">LOW</span>
 </div>
 <div class="w-full bg-[#0566d9] transition-all duration-1000 shadow-[0_-8px_20px_rgba(5,102,217,0.3)] h-[65%]" id="water-fill"></div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-water" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>H2O LVL</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[16px] text-xs flex items-center gap-1"><div id="sensor-status-led-water" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>H2O LVL</span>
 </div></div>
 </section>
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0 relative group">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">TEMP VS TIME GRAPH</h2>
 <div class="flex gap-lg">
-<span class="flex items-center gap-xs font-label-caps text-xs text-secondary"><div id="sensor-status-led" class="sensor-led w-2 h-2 rounded-full bg-surface-variant transition-all duration-300"></div> SENSOR_01</span>
-<span class="flex items-center gap-xs font-label-caps text-xs text-primary"><div class="w-2 h-2 bg-primary/30 rounded-sm"></div> OPTIMAL</span>
+<span class="flex items-center gap-xs font-label-caps text-sm text-secondary"><div id="sensor-status-led" class="sensor-led w-2 h-2 rounded-full bg-surface-variant transition-all duration-300"></div> SENSOR_01</span>
+<span class="flex items-center gap-xs font-label-caps text-sm text-primary"><div class="w-2 h-2 bg-primary/30 rounded-sm"></div> OPTIMAL</span>
 </div>
 </div>
 <div class="flex-1 glass-inlay rounded-xl relative p-lg flex flex-col min-h-0 border-outline-variant/30">
@@ -281,7 +281,7 @@
 <div class="absolute inset-0" id="graph-points">
 </div>
 </div>
-<div class="flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30">
+<div class="flex justify-between font-data-mono text-sm text-on-surface-variant pt-md border-t border-outline-variant/30">
 <span class="">00:00</span>
 <span class="">04:00</span>
 <span class="">08:00</span>
@@ -300,7 +300,6 @@
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
-<span class="font-data-mono text-xs text-primary font-bold">UNIT_SCAN_ACTIVE</span>
 </div>
 <div id="egg-grid" class="flex-1 grid grid-cols-8 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
 </div>
@@ -310,8 +309,8 @@
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] whitespace-nowrap text-lg">TEMP CTRL</h2>
 <span class="material-symbols-outlined text-primary text-xl">thermostat</span>
 </div>
-<div class="flex flex-col items-center justify-around flex-1 gap-md pb-md">
-<button id="btn-setpoint-up" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
+<div class="flex flex-row items-center justify-center flex-1 gap-lg pb-md">
+<button id="btn-setpoint-down" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm shrink-0"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
 <div class="flex flex-col items-center">
 <div class="relative flex items-center justify-center">
 <span id="val-setpoint" class="font-display-value text-6xl md:text-7xl text-on-surface leading-none md:text-8xl">20</span>
@@ -319,7 +318,7 @@
 </div>
 <span class="font-label-caps text-xs text-on-surface-variant mt-4 tracking-[0.3em] font-bold text-sm">SETPOINT °C</span>
 </div>
-<button id="btn-setpoint-down" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all border border-outline-variant/50 shadow-sm"><span class="material-symbols-outlined font-bold text-3xl">remove</span></button>
+<button id="btn-setpoint-up" class="w-16 h-16 bg-surface-container-low rounded-2xl flex items-center justify-center text-primary hover:bg-primary-container hover:text-on-primary-container active:scale-90 transition-all border border-outline-variant/50 shadow-sm shrink-0"><span class="material-symbols-outlined font-bold text-3xl">add</span></button>
 </div>
 </section>
 </div>
@@ -820,8 +819,8 @@
 
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
-      dot.style.left   = leftPct + "%";
-      dot.style.bottom = bottomPct + "%";
+      dot.style.left = leftPct + "%";
+      dot.style.top  = (100 - bottomPct) + "%";
       dot.style.width  = "16px";
       dot.style.height = "16px";
 
@@ -894,7 +893,7 @@
             + '<span class="material-symbols-outlined text-3xl" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
-            + '<span class="font-data-mono text-[10px] text-' + color + ' mt-1">' + label + '</span>'
+            + '<span class="font-data-mono text-[16px] text-' + color + ' mt-1">' + label + '</span>'
             + '</div>';
     });
     eggGrid.innerHTML = html;
