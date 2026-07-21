@@ -166,7 +166,7 @@ class Sensor:
         GPIO.setwarnings(False)
 
         self.dht_pin = 16
-        self.dht_sensor = Adafruit_DHT.DHT22
+        self.dht_sensor = adafruit_dht.DHT22
 
         self._load_onewire_kernel_modules()
 
@@ -328,7 +328,7 @@ class Sensor:
     def get_humidity(self):
         """Reads DHT22 humidity sensor. Returns 0.0 on failure."""
         try:
-            humidity, _ = Adafruit_DHT.read_retry(self.dht_sensor, self.dht_pin)
+            humidity, _ = adafruit_dht.read_retry(self.dht_sensor, self.dht_pin)
             return humidity if humidity is not None else 0.0
         except Exception:
             logger.exception("Failed to read humidity")
