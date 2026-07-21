@@ -72,3 +72,4 @@ with sqlite3.connect(DB_FILE) as conn:
     cursor.execute('SELECT * FROM incubator_logs')
     for row in cursor.fetchall():
         print(f"ID: {row[0]} | Time: {row[1]} | Level: {row[2]:<8} | Msg: {row[3]}")
+        #test

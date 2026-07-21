@@ -11,8 +11,12 @@ import RPi.GPIO as GPIO
 import board
 import busio
 import adafruit_scd4x
-import adafruit_tca9548a
+from smbus2 import SMBus
 import adafruit_max30105
+import adafruit_tca9548a
+import mh_z19
+
+#test
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +52,17 @@ AGC_DC_DEADBAND  = 15000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
 
-HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 14 sensors
+HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
+
+# --- Debugging ---------------------------------------------------------
+# When True, prints a running diagnostic line per egg (raw IR, DC baseline,
+# signal amplitude, present/quality flags, current LED power) plus an
+# explicit line every time a beat is confirmed, so you can watch a finger
+# or egg actually being detected in real time from the console/log instead
+# of only seeing the end result on the dashboard. Flip to False once things
+# are working to quiet the logs back down.
+DEBUG_HEARTBEAT        = True
+DEBUG_LOG_INTERVAL_SEC = 1.0   # how often to print the snapshot line, per egg
 
 
 class PulseDetector:
@@ -152,36 +166,37 @@ class Sensor:
       - DHT22 humidity/temperature
       - DS18B20 1-Wire temperature
       - SCD40 CO2 (I2C main line)
-      - 14x MAX30105 heartbeat sensors, spread across two TCA9548A muxes,
+      - 8x MAX30105 heartbeat sensors, spread across one PCA9548A/TCA9548A
+        mux (register-compatible clones of the same 8-channel I2C switch),
         each backed by a PulseDetector that turns raw IR samples into a
         live BPM + signal-quality estimate
       - Water level (attach your own probe/ADC in _read_water_level)
     """
 
-    NUM_EGGS = 14
+    NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
     def __init__(self):
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
-        self.dht_pin = 16
-        self.dht_sensor = adafruit_dht.DHT22
+        self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
 
         self._load_onewire_kernel_modules()
+        self._check_onewire_devices()
 
         self.i2c = None
         self.scd40 = None
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
-            # SCD40 CO2 sensor sits on the main I2C line alongside the multiplexers
+            # SCD40 CO2 sensor sits on the main I2C line alongside the multiplexer
             self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
             self.scd40.start_periodic_measurement()
         except Exception:
             logger.exception("Failed to initialize I2C bus / SCD40 sensor")
             self.scd40 = None
 
-        # 14 individual heartbeat sensors, one per egg
+        # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
         if self.i2c is not None:
             self._setup_multiplexed_heartbeats()
@@ -195,9 +210,16 @@ class Sensor:
             egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False}
             for egg_id in range(self.NUM_EGGS)
         }
+        # Transient per-egg "a beat happened since this was last read" flags.
+        # Consumed (read + cleared) via get_and_clear_beat_flags() so the API
+        # layer can report a one-shot beat event to the frontend without it
+        # getting stuck permanently True or missed between polls.
+        self._beat_flags = [False] * self.NUM_EGGS
+
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
         self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
+        self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
 
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread = threading.Thread(
@@ -206,8 +228,9 @@ class Sensor:
         self._heartbeat_thread.start()
 
         # Water level: replace with a real read (e.g. ADC/float switch) in
-        # _read_water_level(). Cached here so getWater() always has a value.
-        self.waterLevel = 0.0
+        # _read_water_level(). Stays None (no sensor) until that's wired up,
+        # so the dashboard shows "no sensor" rather than a fake reading.
+        self.waterLevel = None
 
     def _load_onewire_kernel_modules(self):
         for module in ("w1-gpio", "w1-therm"):
@@ -218,22 +241,44 @@ class Sensor:
             except (subprocess.CalledProcessError, FileNotFoundError):
                 logger.exception("Failed to load kernel module: %s", module)
 
+    def _check_onewire_devices(self):
+        """
+        One-time startup check so a DS18B20 that isn't showing up reads as
+        a clear, actionable log message instead of just silent None
+        readings from get_temperature() later. modprobe'ing w1-gpio/w1-therm
+        isn't enough by itself -- 1-Wire also has to be enabled at the OS
+        level (dtoverlay=w1-gpio in /boot/config.txt, followed by a reboot)
+        before any 28-xxxxxxxxxxxx device folder will ever appear here.
+        """
+        found = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
+        if found:
+            logger.info("DS18B20 detected on the 1-Wire bus: %s", found[0].rsplit("/", 1)[-1])
+        else:
+            logger.warning(
+                "No DS18B20 found under %s28*. If one is physically wired up, check: "
+                "(1) 'dtoverlay=w1-gpio' is in /boot/config.txt and the Pi has been "
+                "rebooted since, (2) the data line has a 4.7k pull-up resistor to "
+                "3.3V, (3) the sensor is on the GPIO pin the overlay expects "
+                "(GPIO4 by default). get_temperature() will return None until this "
+                "resolves.",
+                self.ONE_WIRE_BASE_DIR,
+            )
+
     def _setup_multiplexed_heartbeats(self):
         """
-        Configures two TCA9548A multiplexers to spread 14 MAX30105
-        sensors across separate channels, avoiding I2C address conflicts.
+        Configures a single 8-channel I2C multiplexer (PCA9548A hardware —
+        register-compatible with the TCA9548A this library was written for,
+        same default address 0x70) to spread the 8 MAX30105 sensors across
+        separate channels, avoiding I2C address conflicts.
         """
         try:
-            # Mux #1 handles eggs 0-7 (default address 0x70)
-            mux1 = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
-            # Mux #2 handles eggs 8-13 (A0 jumpered high -> 0x71)
-            mux2 = adafruit_tca9548a.TCA9548A(self.i2c, address=0x71)
+            mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
         except Exception:
             logger.exception("Multiplexer initialization failed")
             return
 
         for egg_id in range(self.NUM_EGGS):
-            channel_bus = mux1[egg_id] if egg_id < 8 else mux2[egg_id - 8]
+            channel_bus = mux[egg_id]
             try:
                 sensor_instance = adafruit_max30105.MAX30105(channel_bus)
                 sensor_instance.setup()
@@ -248,10 +293,11 @@ class Sensor:
         """
         Background poll loop: reads each connected MAX30105's current IR
         sample, feeds it through that egg's PulseDetector, and updates the
-        live state dict with BPM / presence / signal quality. Also runs a
-        light AGC pass that nudges LED current toward a target DC level so
-        differences in shell thickness/sensor distance don't clip or
-        starve the signal (moved from the Flask backend's pulse thread).
+        live state dict with BPM / presence / signal quality. Also records
+        a one-shot beat flag whenever the detector confirms a new beat, and
+        runs a light AGC pass that nudges LED current toward a target DC
+        level so differences in shell thickness/sensor distance don't clip
+        or starve the signal (moved from the Flask backend's pulse thread).
         """
         while not self._heartbeat_stop.is_set():
             now = time.time()
@@ -268,17 +314,60 @@ class Sensor:
                     )
                     continue
 
+                if ir_raw == 0:
+                    # The driver returns 0 to mean "no new FIFO sample was
+                    # ready this poll", not a literal IR reading of zero.
+                    # Feeding that into the detector as a real sample was
+                    # forcing a reset() almost every cycle (0 is always
+                    # below TARGET_DC_THRESHOLD), which wiped dc/envelope
+                    # state constantly and kept the AGC ramp from ever
+                    # kicking in -- so LED power never came up enough to
+                    # register a finger/egg. Just skip this egg for now
+                    # and pick it up on the next poll instead.
+                    continue
+
                 detector = self._pulse_detectors[egg_id]
-                detector.update(ir_raw, now)
+                beat = detector.update(ir_raw, now)
                 bpm = detector.bpm()
+                present = detector.target_present(ir_raw)
 
                 with self._heartbeat_lock:
                     self._heartbeat_state[egg_id] = {
-                        "present":    detector.target_present(ir_raw),
+                        "present":    present,
                         "bpm":        round(bpm, 1) if bpm else None,
                         "ir":         ir_raw,
                         "quality_ok": detector.signal_quality_ok(),
                     }
+                    if beat:
+                        self._beat_flags[egg_id] = True
+
+                if beat:
+                    # Fires exactly once per confirmed heartbeat -- if you
+                    # see these lines while your finger/egg is on the
+                    # sensor, the detector is genuinely finding a pulse,
+                    # not just flagging "present" from a steady DC level.
+                    logger.info(
+                        "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
+                        "amplitude=%.0f  bpm=%s",
+                        egg_id, ir_raw, detector.dc or 0.0,
+                        detector.env_max - detector.env_min,
+                        f"{bpm:.1f}" if bpm else "warming up",
+                    )
+
+                if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
+                    self._last_debug_log[egg_id] = now
+                    logger.info(
+                        "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
+                        "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
+                        egg_id,
+                        ir_raw,
+                        f"{detector.dc:.0f}" if detector.dc is not None else "None",
+                        detector.env_max - detector.env_min,
+                        present,
+                        detector.signal_quality_ok(),
+                        self._red_amps[egg_id],
+                        self._ir_amps[egg_id],
+                    )
 
                 # AGC
                 if (
@@ -319,64 +408,71 @@ class Sensor:
                                 self._ir_amps[egg_id]
                             )
                         except AttributeError:
-                            # Some adafruit_max30105 versions don't expose
+                            # Some max30105 versions don't expose
                             # these setters -- AGC just becomes a no-op.
                             pass
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
     def get_humidity(self):
-        """Reads DHT22 humidity sensor. Returns 0.0 on failure."""
+        """Reads DHT22 humidity sensor. Returns None if no reading is available."""
         try:
-            humidity, _ = adafruit_dht.read_retry(self.dht_sensor, self.dht_pin)
-            return humidity if humidity is not None else 0.0
+            humidity = self.dht_sensor.humidity
+            return humidity if humidity is not None else None
+        except RuntimeError as exc:
+            # DHT22 misses reads fairly often -- this is expected/normal,
+            # not necessarily "no sensor connected". The frontend only
+            # treats it as disconnected if no good reading arrives for a
+            # while (see SENSOR_TIMEOUT_MS in code.html).
+            logger.warning("DHT22 read error: %s", exc)
+            return None
         except Exception:
             logger.exception("Failed to read humidity")
-            return 0.0
+            return None
 
     def get_temperature(self):
-        """Reads DS18B20 1-Wire temperature sensor. Returns 0.0 on failure."""
+        """Reads DS18B20 1-Wire temperature sensor. Returns None if no reading is available."""
         try:
             device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
             if not device_folders:
-                return 0.0
+                return None
             device_file = device_folders[0] + "/w1_slave"
 
             with open(device_file, "r") as f:
                 lines = f.readlines()
 
             if len(lines) < 2 or lines[0].strip()[-3:] != "YES":
-                return 0.0
+                return None
 
             equals_pos = lines[1].find("t=")
             if equals_pos == -1:
-                return 0.0
+                return None
 
             temp_string = lines[1][equals_pos + 2:]
             return float(temp_string) / 1000.0
         except Exception:
             logger.exception("Failed to read 1-Wire temperature")
-            return 0.0
+            return None
 
     def get_co2(self):
-        """Reads main-line SCD40 ambient CO2 level (ppm). Returns 0.0 on failure."""
+        """Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no reading is available."""
         if self.scd40 is None:
-            return 0.0
+            return None
         try:
             if self.scd40.data_ready:
                 return self.scd40.CO2
         except Exception:
             logger.exception("Failed to read CO2")
-        return 0.0
+        return None
 
     def get_heartbeat(self, egg_id):
         """
         Fetches the raw IR reflectivity value for a designated egg target.
-        egg_id: integer in range [0, 13].
+        egg_id: integer in range [0, 7].
         Returns 0 if the id is out of range or the sensor is unavailable.
         """
         if not (0 <= egg_id < self.NUM_EGGS):
-            logger.warning("getHeartbeat called with invalid egg_id=%s", egg_id)
+            logger.warning("get_heartbeat called with invalid egg_id=%s", egg_id)
             return 0
 
         sensor_instance = self.heartbeat_sensors[egg_id]
@@ -412,8 +508,22 @@ class Sensor:
         with self._heartbeat_lock:
             return dict(self._heartbeat_state[egg_id])
 
+    def get_and_clear_beat_flags(self):
+        """
+        Returns a list of length NUM_EGGS: True for any egg that registered
+        a new confirmed heartbeat since the last call, then clears all
+        flags. Intended to be called once per API poll so the frontend gets
+        a one-shot "a beat just happened" signal instead of a level that
+        could be missed or stay stuck on.
+        """
+        with self._heartbeat_lock:
+            flags = list(self._beat_flags)
+            self._beat_flags = [False] * self.NUM_EGGS
+        return flags
+
     def get_water(self):
-        """Returns the last-known water level. See _read_water_level to wire up real hardware."""
+        """Returns the last-known water level, or None if no water sensor is wired up
+        yet (see _read_water_level)."""
         return self.waterLevel
 
     def _read_water_level(self):
@@ -425,6 +535,11 @@ class Sensor:
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
         self._heartbeat_stop.set()
         self._heartbeat_thread.join(timeout=2)
+
+        try:
+            self.dht_sensor.exit()
+        except Exception:
+            logger.exception("Failed to release DHT22")
 
         if self.scd40 is not None:
             try:

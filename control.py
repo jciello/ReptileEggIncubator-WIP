@@ -20,7 +20,14 @@ class Control:
     MAX_DUTY_CYCLE = 100.0
     MIN_DUTY_CYCLE = 0.0
 
-    def __init__(self, target_temperature=22.0, control_interval_s=1.0):
+    # Fallback bounds used until set_temperature_limits() is called with the
+    # real values from Settings (temp_min/temp_max). Deliberately wide so a
+    # forgotten wiring-up doesn't silently clamp someone to a narrow range.
+    DEFAULT_TEMP_MIN = 0.0
+    DEFAULT_TEMP_MAX = 50.0
+
+    def __init__(self, target_temperature=22.0, control_interval_s=1.0,
+                 temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX):
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
@@ -33,7 +40,12 @@ class Control:
         self._relays_off()
 
         self.sensor = Sensor()
-        self.target_temperature = target_temperature
+
+        if temp_min > temp_max:
+            raise ValueError(f"temp_min ({temp_min}) must be <= temp_max ({temp_max})")
+        self.temp_min = temp_min
+        self.temp_max = temp_max
+        self.target_temperature = min(max(target_temperature, temp_min), temp_max)
 
         # Tune P, I, D to your physical setup.
         self.pid = PID(P=2.0, I=0.1, D=0.05)
@@ -47,9 +59,36 @@ class Control:
     # --- Public control API -------------------------------------------------
 
     def change_temp(self, new_temp):
+        """
+        Updates the target temperature, clamped to [temp_min, temp_max].
+        Returns the value actually applied (which may differ from
+        new_temp if it was out of range) so the caller can reflect the
+        clamped value back to wherever it came from (e.g. Settings).
+        """
         with self._lock:
-            self.target_temperature = new_temp
-            self.pid.SetPoint = new_temp
+            clamped = min(max(new_temp, self.temp_min), self.temp_max)
+            self.target_temperature = clamped
+            self.pid.SetPoint = clamped
+            return clamped
+
+    def set_temperature_limits(self, temp_min, temp_max):
+        """
+        Updates the allowed setpoint range (e.g. from the temp_min/temp_max
+        Settings fields). If the current target temperature falls outside
+        the new bounds, it's pulled back into range immediately so the
+        incubator never keeps trying to maintain a temperature that's no
+        longer considered safe/valid for the current settings. Returns the
+        (possibly re-clamped) target temperature.
+        """
+        if temp_min > temp_max:
+            raise ValueError(f"temp_min ({temp_min}) must be <= temp_max ({temp_max})")
+        with self._lock:
+            self.temp_min = temp_min
+            self.temp_max = temp_max
+            clamped = min(max(self.target_temperature, temp_min), temp_max)
+            self.target_temperature = clamped
+            self.pid.SetPoint = clamped
+            return clamped
 
     def regulate_temp(self):
         """

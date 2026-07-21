@@ -1,5 +1,4 @@
 <!DOCTYPE html>
-
 <html class="light" lang="en"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
@@ -35,9 +34,72 @@
         .pulse-delay-1 { animation-delay: -0.5s; }
         .pulse-delay-2 { animation-delay: -1s; }
 
+        /* One-shot flash triggered by the "beat" flag from /api/pulse */
+        @keyframes egg-beat-flash {
+            0%   { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
+            20%  { transform: scale(1.45); filter: drop-shadow(0 0 10px currentColor); }
+            45%  { transform: scale(0.95); filter: drop-shadow(0 0 0 currentColor); }
+            65%  { transform: scale(1.2);  filter: drop-shadow(0 0 6px currentColor); }
+            100% { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
+        }
+        .egg-beat {
+            animation: egg-beat-flash 0.5s ease-in-out;
+        }
+
         .glass-inlay {
             background: var(--bg-level-2);
             border: 1px solid var(--border);
+        }
+
+        /* Sensor connection LEDs */
+        @keyframes led-heartbeat {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.55; }
+        }
+        .sensor-led.led-connected {
+            background-color: #0d6016;
+            box-shadow: 0 0 6px 2px rgba(13, 96, 22, 0.65);
+            animation: led-heartbeat 2s ease-in-out infinite;
+        }
+        .sensor-led.led-disconnected {
+            background-color: #ba1a1a;
+            box-shadow: 0 0 6px 2px rgba(186, 26, 26, 0.5);
+            opacity: 1;
+            animation: none;
+        }
+
+        /* Low-water alert: pulsing red ring on the tank + slide-down banner */
+        @keyframes water-low-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
+            50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
+        }
+        .water-low-alert {
+            border-color: #ba1a1a !important;
+            animation: water-low-pulse 1.6s ease-in-out infinite;
+        }
+        /* Low-water alert: pulsing red ring on the tank + modal that only
+           closes itself once the water level is no longer LOW */
+        @keyframes water-low-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
+            50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
+        }
+        .water-low-alert {
+            border-color: #ba1a1a !important;
+            animation: water-low-pulse 1.6s ease-in-out infinite;
+        }
+        @keyframes water-modal-pop-in {
+            0%   { opacity: 0; transform: scale(0.92); }
+            100% { opacity: 1; transform: scale(1); }
+        }
+        #water-warning-modal .water-modal-card {
+            animation: water-modal-pop-in 0.25s ease-out;
+        }
+        @keyframes water-modal-icon-pulse {
+            0%, 100% { transform: scale(1); }
+            50%      { transform: scale(1.12); }
+        }
+        #water-warning-modal .water-modal-icon {
+            animation: water-modal-icon-pulse 1.6s ease-in-out infinite;
         }
     </style>
 <script id="tailwind-config">
@@ -128,11 +190,15 @@
       </script>
 </head>
 <body class="bg-background text-on-background h-screen overflow-hidden">
-<!-- Main Canvas -->
+<div id="water-warning-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter">
+<div class="water-modal-card bg-surface-container-lowest border-2 border-error rounded-xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center p-xl gap-md">
+<span class="material-symbols-outlined water-modal-icon text-error text-5xl">water_drop</span>
+<h2 class="font-headline-sm text-on-surface">Water Level Low</h2>
+<p class="font-body-md text-on-surface-variant">Please refill the incubator's water reservoir. This will close automatically once the water level is back to normal — it can't be dismissed manually.</p>
+</div>
+</div>
 <main class="h-full w-full p-gutter md:p-xl flex flex-col gap-lg">
-<!-- Top Row -->
 <div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-lg min-h-0">
-<!-- Card 1: Internal Environment Status -->
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em]">INTERNAL ENVIRONMENT STATUS</h2>
@@ -143,8 +209,7 @@
 </button>
 </div>
 </div>
-<div class="grid grid-cols-2 sm:grid-cols-4 gap-xl flex-1 items-center px-md"><!-- Temp Gauge -->
-<div class="flex flex-col items-center">
+<div class="grid grid-cols-2 sm:grid-cols-4 gap-xl flex-1 items-center px-md"><div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
 <svg class="w-full h-full -rotate-90">
 <circle cx="50%" cy="50%" fill="transparent" r="42%" stroke="#e1e3e4" stroke-width="8"></circle>
@@ -155,9 +220,8 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">°C</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">TEMP</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-temp" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>TEMP</span>
 </div>
-<!-- CO2 Gauge -->
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
 <svg class="w-full h-full -rotate-90">
@@ -169,9 +233,8 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">PPM</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">CO2</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-co2" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>CO2</span>
 </div>
-<!-- Humidity Gauge -->
 <div class="flex flex-col items-center">
 <div class="relative w-24 h-24 md:w-32 md:h-32 flex items-center justify-center">
 <svg class="w-full h-full -rotate-90">
@@ -183,11 +246,10 @@
 <span class="font-label-caps text-[10px] text-on-surface-variant">%</span>
 </div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">HUMIDITY</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-humidity" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>HUMIDITY</span>
 </div>
-<!-- Water Level (Vertical) -->
 <div class="flex flex-col items-center justify-center">
-<div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30">
+<div class="w-14 glass-inlay rounded-xl relative overflow-hidden flex flex-col justify-end h-24 md:h-32 border-outline-variant/30" id="water-tank">
 <div class="absolute inset-0 flex flex-col justify-between p-2 z-10 pointer-events-none">
 <span class="font-label-caps text-[8px] text-on-surface-variant">FULL</span>
 <span class="font-label-caps text-[8px] text-on-surface-variant">OK</span>
@@ -195,15 +257,14 @@
 </div>
 <div class="w-full bg-[#0566d9] transition-all duration-1000 shadow-[0_-8px_20px_rgba(5,102,217,0.3)] h-[65%]" id="water-fill"></div>
 </div>
-<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs">H2O LVL</span>
+<span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[10px] text-xs flex items-center gap-1"><div id="sensor-status-led-water" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>H2O LVL</span>
 </div></div>
 </section>
-<!-- Card 4: Temp vs Time Graph -->
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0 relative group">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">TEMP VS TIME GRAPH</h2>
 <div class="flex gap-lg">
-<span class="flex items-center gap-xs font-label-caps text-xs text-secondary"><div class="w-2 h-2 bg-secondary rounded-full"></div> SENSOR_01</span>
+<span class="flex items-center gap-xs font-label-caps text-xs text-secondary"><div id="sensor-status-led" class="sensor-led w-2 h-2 rounded-full bg-surface-variant transition-all duration-300"></div> SENSOR_01</span>
 <span class="flex items-center gap-xs font-label-caps text-xs text-primary"><div class="w-2 h-2 bg-primary/30 rounded-sm"></div> OPTIMAL</span>
 </div>
 </div>
@@ -218,18 +279,6 @@
 </div>
 <div class="absolute inset-x-0 top-1/4 h-1/2 bg-primary/5 border-y border-primary/20"></div>
 <div class="absolute inset-0" id="graph-points">
-<!-- Points will be scaled relatively -->
-<script>
-                                (function() {
-                                    let html = '';
-                                    for(let i=0; i<25; i++) {
-                                        const left = (i / 24) * 100;
-                                        const bottom = 30 + Math.sin(i * 0.5) * 20 + (Math.random() * 10);
-                                        html += `<div class="absolute w-2.5 h-2.5 bg-secondary rounded-full shadow-[0_0_8px_rgba(69,102,66,0.2)] -translate-x-1/2" style="left: ${left}%; bottom: ${bottom}%;"></div>`;
-                                    }
-                                    document.write(html);
-                                })();
-                            </script>
 </div>
 </div>
 <div class="flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30">
@@ -247,19 +296,15 @@
 </button>
 </section>
 </div>
-<!-- Bottom Row -->
 <div class="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-lg min-h-0">
-<!-- Card 3: Pulse Sensors -->
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
 <span class="font-data-mono text-xs text-primary font-bold">UNIT_SCAN_ACTIVE</span>
 </div>
-<div id="egg-grid" class="flex-1 grid grid-cols-7 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
-<!-- Egg indicators populated live by /api/pulse -->
+<div id="egg-grid" class="flex-1 grid grid-cols-8 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
 </div>
 </section>
-<!-- Card 2: Temperature Control -->
 <section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col lg:w-72 min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] whitespace-nowrap text-lg">TEMP CTRL</h2>
@@ -279,7 +324,6 @@
 </section>
 </div>
 </main>
-<!-- Settings Modal -->
 <div class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter" id="settings-modal" onclick="if(event.target === this) { this.classList.add('hidden'); }">
 <div class="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col" onclick="event.stopPropagation()">
 <div class="p-lg border-b border-outline-variant/30 flex justify-between items-center">
@@ -292,22 +336,25 @@
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Reptile Species</label>
 <select class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="species-select">
-<option>Ball Python</option>
-<option>Bearded Dragon</option>
-<option>Leopard Gecko</option>
-<option>Crested Gecko</option>
+<option>Turtles</option>
+<option>Tortoises</option>
+<option>Snakes</option>
+<option>Geckos</option>
+<option>Lizards</option>
+<option>Custom</option>
 </select>
 </div>
 <div class="grid grid-cols-2 gap-md">
 <div class="flex flex-col gap-xs">
-<label class="font-label-caps text-on-surface-variant">Temperature (°F) Min</label>
-<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-min" type="number" value="75"/>
+<label class="font-label-caps text-on-surface-variant">Temperature (°C) Min</label>
+<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-min" type="number" value="24" min="0" max="50" step="0.5"/>
 </div>
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Max</label>
-<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-max" type="number" value="85"/>
+<input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-max" type="number" value="32" min="0" max="50" step="0.5"/>
 </div>
 </div>
+<div id="temp-error" class="hidden text-sm text-error font-label-caps"></div>
 <div class="grid grid-cols-2 gap-md">
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Humidity (%) Min</label>
@@ -325,47 +372,32 @@
 </div>
 <div class="p-lg bg-surface-container-low flex justify-end gap-md">
 <button class="px-xl py-md rounded-lg font-label-caps text-on-surface-variant hover:bg-surface-variant transition-all" onclick="document.getElementById('settings-modal').classList.add('hidden')">Cancel</button>
-<button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings" onclick="document.getElementById('settings-modal').classList.add('hidden')">Save</button>
+<button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings">Save</button>
 </div>
 </div>
 </div>
 
-<!-- =====================================================================
-     LIVE DATA FETCH LOOP
-     Calls /api/data every 5 seconds and updates the four gauges + water
-     tank without touching any other part of the DOM.
-     ===================================================================== -->
 <script>
 (function () {
   "use strict";
 
   // --- Gauge arc helpers ------------------------------------------------
-  // The SVG circles use stroke-dasharray="264%" and vary stroke-dashoffset
-  // to draw the arc. dashoffset=264% → empty, dashoffset=0% → full.
-  // So: offset = 264 * (1 - fraction)  (all in % units as strings)
-
   function tempOffset(celsius) {
-    // Map 0–50 °C → 0–100 % fill
     var fraction = Math.min(Math.max(celsius / 50, 0), 1);
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
   function co2Offset(ppm) {
-    // Map 0–5000 ppm → 0–100 % fill
     var fraction = Math.min(Math.max(ppm / 5000, 0), 1);
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
   function humidityOffset(pct) {
-    // Map 0–100 % → 0–100 % fill
     var fraction = Math.min(Math.max(pct / 100, 0), 1);
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
   // --- Water level → fill height ----------------------------------------
-  // "OK"   → 65 %   (mid-level)
-  // "FULL" → 95 %
-  // "LOW"  → 10 %
   var WATER_HEIGHTS = { OK: "65%", FULL: "95%", LOW: "10%" };
 
   // --- DOM references ---------------------------------------------------
@@ -376,30 +408,113 @@
   var elArcCo2      = document.getElementById("arc-co2");
   var elArcHumidity = document.getElementById("arc-humidity");
   var elWaterFill   = document.getElementById("water-fill");
+  var elWaterTank   = document.getElementById("water-tank");
+  var elWaterModal  = document.getElementById("water-warning-modal");
+
+  // --- Sensor connection status (one LED per sensor) ---------------------
+  // Each gauge/reading has its own sensor, so each gets its own timeout —
+  // e.g. a dead humidity sensor shouldn't dim the temp or CO2 LEDs.
+  var SENSOR_TIMEOUT_MS = 12000; // no fresh reading within this window = treat as dead/disconnected
+
+  var sensorLeds = {
+    temp:     { el: document.getElementById("sensor-status-led-temp"),     lastAt: 0 },
+    co2:      { el: document.getElementById("sensor-status-led-co2"),      lastAt: 0 },
+    humidity: { el: document.getElementById("sensor-status-led-humidity"), lastAt: 0 },
+    water:    { el: document.getElementById("sensor-status-led-water"),    lastAt: 0 },
+    graph:    { el: document.getElementById("sensor-status-led"),          lastAt: 0 } // mirrors the temp sensor, shown on the graph card
+  };
+
+  function setSensorLed(key, connected) {
+    var s = sensorLeds[key];
+    if (!s || !s.el) return;
+    s.el.classList.toggle("led-connected", connected);
+    s.el.classList.toggle("led-disconnected", !connected);
+    if (!connected) clearGaugeDisplay(key);
+  }
+
+  // Blanks out a gauge's displayed value/arc when its sensor is marked
+  // disconnected. Without this, the "28", "450", "65" baked into the HTML
+  // as placeholder demo numbers just sit there forever looking like real
+  // readings even though nothing is actually connected -- only the LED
+  // was reflecting reality before this.
+  function clearGaugeDisplay(key) {
+    switch (key) {
+      case "temp":
+        if (elValTemp) elValTemp.textContent = "--";
+        if (elArcTemp) elArcTemp.style.strokeDashoffset = "264%";
+        break;
+      case "co2":
+        if (elValCo2) elValCo2.textContent = "--";
+        if (elArcCo2) elArcCo2.style.strokeDashoffset = "264%";
+        break;
+      case "humidity":
+        if (elValHumidity) elValHumidity.textContent = "--";
+        if (elArcHumidity) elArcHumidity.style.strokeDashoffset = "264%";
+        break;
+      case "water":
+        if (elWaterFill) elWaterFill.style.height = "0%";
+        setWaterWarning(false);
+        break;
+      // "graph" mirrors the temp sensor's LED only; nothing else to clear.
+    }
+  }
+
+  function markSensorAlive(key) {
+    var s = sensorLeds[key];
+    if (!s) return;
+    s.lastAt = Date.now();
+    setSensorLed(key, true);
+  }
+
+  function setAllSensorsDisconnected() {
+    Object.keys(sensorLeds).forEach(function (key) { setSensorLed(key, false); });
+  }
+
+  setAllSensorsDisconnected(); // start dim until the first reading of each arrives
+
+  setInterval(function () {
+    var now = Date.now();
+    Object.keys(sensorLeds).forEach(function (key) {
+      var s = sensorLeds[key];
+      if (now - s.lastAt > SENSOR_TIMEOUT_MS) setSensorLed(key, false);
+    });
+  }, 2000);
+
+  // --- Low-water alert ----------------------------------------------------
+  // Shows/hides the top banner and pulses the tank red while data.water
+  // is "LOW". Nothing sticky here on purpose -- as soon as a reading
+  // comes back "OK"/"FULL" the alert clears itself automatically.
+  function setWaterWarning(isLow) {
+    if (elWaterModal) elWaterModal.classList.toggle("hidden", !isLow);
+    if (elWaterTank)  elWaterTank.classList.toggle("water-low-alert", isLow);
+  }
 
   // --- Update function --------------------------------------------------
   function applyData(data) {
-    // Temperature
-    if (data.temp !== undefined) {
+    if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
+      markSensorAlive("temp");
+      markSensorAlive("graph");
     }
-
-    // CO2
-    if (data.co2 !== undefined) {
+    if (data.co2 !== undefined && data.co2 !== null) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
+      markSensorAlive("co2");
     }
-
-    // Humidity
-    if (data.humidity !== undefined) {
+    if (data.humidity !== undefined && data.humidity !== null) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
+      markSensorAlive("humidity");
     }
-
-    // Water level
-    if (data.water !== undefined) {
+    if (data.water !== undefined && data.water !== null) {
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
+      markSensorAlive("water");
+      setWaterWarning(data.water === "LOW");
+    } else {
+      // No sensor reading -- don't keep a stale "low water" banner up if
+      // the probe drops out mid-alert.
+      setWaterWarning(false);
     }
   }
 
@@ -407,21 +522,16 @@
   function poll() {
     fetch("/api/data")
       .then(function (response) {
-        if (!response.ok) {
-          throw new Error("HTTP " + response.status);
-        }
+        if (!response.ok) throw new Error("HTTP " + response.status);
         return response.json();
       })
-      .then(function (data) {
-        applyData(data);
-      })
+      .then(function (data) { applyData(data); })
       .catch(function (err) {
         console.warn("[incubator] /api/data fetch failed:", err);
-        // Silent fail — keep displaying last values; server will recover
+        setAllSensorsDisconnected();
       });
   }
 
-  // Run immediately on load, then every 5 s
   poll();
   setInterval(poll, 5000);
 
@@ -433,6 +543,15 @@
   var SETPOINT_MIN = 10;
   var SETPOINT_MAX = 40;
   var optimalBand  = document.querySelector(".absolute.inset-x-0");
+
+  // Temporary preset bounds baseline map. Adjust these numbers as you like later.
+  var SPECIES_PRESETS = {
+    "Turtles":   { temp_min: 25.0, temp_max: 30.0, hum_min: 70, hum_max: 85 },
+    "Tortoises": { temp_min: 28.0, temp_max: 32.0, hum_min: 40, hum_max: 60 },
+    "Snakes":    { temp_min: 26.0, temp_max: 29.0, hum_min: 55, hum_max: 75 },
+    "Geckos":    { temp_min: 24.0, temp_max: 27.5, hum_min: 65, hum_max: 80 },
+    "Lizards":   { temp_min: 27.0, temp_max: 34.0, hum_min: 50, hum_max: 70 }
+  };
 
   function applyOptimalBand(tempMin, tempMax) {
     var SCALE_MAX = 50;
@@ -447,15 +566,68 @@
     }
   }
 
+  function updateSetpointAPI() {
+    fetch("/api/settings", {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ setpoint: String(setpoint) })
+    }).catch(function (err) {
+      console.warn("[incubator] Failed to save setpoint:", err);
+    });
+  }
+
+  // Handle dropdown switch event to apply defaults automatically
+  document.getElementById("species-select").addEventListener("change", function () {
+    var chosen = this.value;
+    if (SPECIES_PRESETS[chosen]) {
+      var preset = SPECIES_PRESETS[chosen];
+      document.getElementById("temp-min").value = preset.temp_min;
+      document.getElementById("temp-max").value = preset.temp_max;
+      document.getElementById("hum-min").value = preset.hum_min;
+      document.getElementById("hum-max").value = preset.hum_max;
+    }
+  });
+
+  // Revert option to "Custom" if fields are modified manually by the user
+  ["temp-min", "temp-max", "hum-min", "hum-max"].forEach(function(id) {
+    document.getElementById(id).addEventListener("input", function() {
+      document.getElementById("species-select").value = "Custom";
+    });
+  });
+
+  // Fetch baseline parameters on app startup
   fetch("/api/settings")
     .then(function (r) { return r.json(); })
     .then(function (s) {
+      if (s.species) {
+        document.getElementById("species-select").value = s.species;
+      }
+      if (s.temp_min) {
+        SETPOINT_MIN = parseFloat(s.temp_min);
+        document.getElementById("temp-min").value = s.temp_min;
+      }
+      if (s.temp_max) {
+        SETPOINT_MAX = parseFloat(s.temp_max);
+        document.getElementById("temp-max").value = s.temp_max;
+      }
+      if (s.humidity_min) {
+        document.getElementById("hum-min").value = s.humidity_min;
+      }
+      if (s.humidity_max) {
+        document.getElementById("hum-max").value = s.humidity_max;
+      }
+      if (s.co2_max) {
+        document.getElementById("co2-max").value = s.co2_max;
+      }
       if (s.setpoint) {
         setpoint = parseInt(s.setpoint, 10);
-        elSetpoint.textContent = setpoint;
       }
-      if (s.temp_min) document.getElementById("temp-min").value = s.temp_min;
-      if (s.temp_max) document.getElementById("temp-max").value = s.temp_max;
+      
+      // Enforce bounds on initial load
+      if (setpoint < SETPOINT_MIN) setpoint = SETPOINT_MIN;
+      if (setpoint > SETPOINT_MAX) setpoint = SETPOINT_MAX;
+      elSetpoint.textContent = setpoint;
+
       if (s.temp_min && s.temp_max) {
         applyOptimalBand(parseFloat(s.temp_min), parseFloat(s.temp_max));
       }
@@ -467,41 +639,101 @@
   document.getElementById("btn-setpoint-up").addEventListener("click", function () {
     if (setpoint < SETPOINT_MAX) {
       setpoint++;
+      if (setpoint > SETPOINT_MAX) setpoint = SETPOINT_MAX;
       elSetpoint.textContent = setpoint;
+      updateSetpointAPI();
     }
   });
 
   document.getElementById("btn-setpoint-down").addEventListener("click", function () {
     if (setpoint > SETPOINT_MIN) {
       setpoint--;
+      if (setpoint < SETPOINT_MIN) setpoint = SETPOINT_MIN;
       elSetpoint.textContent = setpoint;
+      updateSetpointAPI();
     }
   });
 
+  var TEMP_INPUT_MIN = 0;   
+  var TEMP_INPUT_MAX = 50;  
+
+  function showTempError(msg) {
+    var el = document.getElementById("temp-error");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
   document.getElementById("save-settings").addEventListener("click", function () {
-    var tempMin = parseFloat(document.getElementById("temp-min").value) || 24;
-    var tempMax = parseFloat(document.getElementById("temp-max").value) || 32;
+    var speciesSelect = document.getElementById("species-select");
+    var minInput = document.getElementById("temp-min");
+    var maxInput = document.getElementById("temp-max");
+    var humMinInput = document.getElementById("hum-min");
+    var humMaxInput = document.getElementById("hum-max");
+    var co2MaxInput = document.getElementById("co2-max");
+
+    var rawMin = minInput.value.trim();
+    var rawMax = maxInput.value.trim();
+
+    var tempMin = parseFloat(rawMin);
+    var tempMax = parseFloat(rawMax);
+
+    if (rawMin === "" || isNaN(tempMin) || rawMax === "" || isNaN(tempMax)) {
+      showTempError("Enter numeric values for both Min and Max temperature.");
+      return;
+    }
+
+    tempMin = Math.min(Math.max(tempMin, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+    tempMax = Math.min(Math.max(tempMax, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+
+    if (tempMin >= tempMax) {
+      showTempError("Min temperature must be lower than Max temperature.");
+      return;
+    }
+
+    minInput.value = tempMin;
+    maxInput.value = tempMax;
+    showTempError(null);
+
+    SETPOINT_MIN = tempMin;
+    SETPOINT_MAX = tempMax;
+
+    var changed = false;
+    if (setpoint < SETPOINT_MIN) { setpoint = SETPOINT_MIN; changed = true; }
+    if (setpoint > SETPOINT_MAX) { setpoint = SETPOINT_MAX; changed = true; }
+    if (changed) { elSetpoint.textContent = setpoint; }
 
     applyOptimalBand(tempMin, tempMax);
 
+    // Save all inputs including environment presets to database settings context
     fetch("/api/settings", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify({
-        setpoint: String(setpoint),
-        temp_min: String(tempMin),
-        temp_max: String(tempMax)
+        species:      speciesSelect.value,
+        setpoint:     String(setpoint),
+        temp_min:     String(tempMin),
+        temp_max:     String(tempMax),
+        humidity_min: humMinInput.value.trim(),
+        humidity_max: humMaxInput.value.trim(),
+        co2_max:      co2MaxInput.value.trim()
       })
     }).catch(function (err) {
       console.warn("[incubator] Failed to save settings:", err);
     });
+
+    document.getElementById("settings-modal").classList.add("hidden");
   });
 
   // =========================================================================
-  // HISTORY — load last 24 h of readings and plot on the graph, with hover
+  // HISTORY
   // =========================================================================
   var elGraphPoints = document.getElementById("graph-points");
-
   var tooltip = document.createElement("div");
   tooltip.id = "graph-tooltip";
   tooltip.style.cssText = [
@@ -545,6 +777,42 @@
     elGraphPoints.innerHTML = "";
     if (!points || points.length === 0) return;
     var total = points.length;
+
+    // Collect valid coordinates first so we can draw a connecting line beneath the dots
+    var linePoints = [];
+    points.forEach(function (p, i) {
+      if (p.temp === null || p.temp === undefined) return;
+      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
+      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
+      linePoints.push({ x: leftPct, y: 100 - bottomPct });
+    });
+
+    if (linePoints.length > 1) {
+      var svgNS = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("class", "absolute inset-0");
+      svg.setAttribute("width", "100%");
+      svg.setAttribute("height", "100%");
+      svg.setAttribute("viewBox", "0 0 100 100");
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.style.overflow = "visible";
+      svg.style.pointerEvents = "none";
+
+      var polyline = document.createElementNS(svgNS, "polyline");
+      polyline.setAttribute(
+        "points",
+        linePoints.map(function (pt) { return pt.x + "," + pt.y; }).join(" ")
+      );
+      polyline.setAttribute("fill", "none");
+      polyline.setAttribute("stroke", "var(--color-secondary,#456642)");
+      polyline.setAttribute("stroke-width", "2");
+      polyline.setAttribute("stroke-linejoin", "round");
+      polyline.setAttribute("stroke-linecap", "round");
+      polyline.setAttribute("vector-effect", "non-scaling-stroke");
+      svg.appendChild(polyline);
+      elGraphPoints.appendChild(svg);
+    }
+
     points.forEach(function (p, i) {
       if (p.temp === null || p.temp === undefined) return;
       var leftPct   = (i / Math.max(total - 1, 1)) * 100;
@@ -579,13 +847,8 @@
   fetch("/api/history?hours=24")
     .then(function (r) { return r.json(); })
     .then(function (data) { plotHistory(data.points); })
-    .catch(function (err) {
-      console.warn("[incubator] Failed to load history:", err);
-    });
+    .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
 
-  // =========================================================================
-  // EXPAND / COLLAPSE graph card
-  // =========================================================================
   var elIconPlay    = document.getElementById("icon-play");
   var graphCard     = document.getElementById("btn-play").closest("section");
   var graphExpanded = false;
@@ -602,39 +865,33 @@
   });
 
   // =========================================================================
-  // PULSE SENSORS — poll /api/pulse every 2 s and update egg grid
+  // PULSE SENSORS
   // =========================================================================
   var eggGrid = document.getElementById("egg-grid");
 
   function renderEggGrid(sensors) {
-    // Empty/missing sensors list = no connected hardware; clear the grid
-    // so disconnecting a sensor makes its egg disappear immediately.
     if (!sensors || sensors.length === 0) {
-      eggGrid.innerHTML = '<div class="col-span-7 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
+      eggGrid.innerHTML = '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
       return;
     }
 
     var html = "";
     sensors.forEach(function (s) {
-      // Two states only:
-      //   finger detected  → green, pulsating rings, filled egg icon, BPM label
-      //   no finger        → red, static (no animation), outline egg icon, dash label
       var active = !!s.finger_on;
       var color  = active ? "primary" : "error";
-      var label  = active && s.bpm !== null ? Math.round(s.bpm) + "" : "—";
+      var label  = active && s.bpm !== null && s.bpm !== undefined ? Math.round(s.bpm) + "" : "—";
       var fill   = active ? "1" : "0";
+      var beatClass = s.beat ? " egg-beat" : "";
 
-      // Pulsating ring divs are only added when active, so a disconnected
-      // or fingerless sensor shows a plain static red outline.
       var rings = active
         ? '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer opacity-20"></div>'
         + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
         : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
 
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer">'
-            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110">'
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
+            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
             + rings
-            + '<span class="material-symbols-outlined text-3xl text-' + color + '" '
+            + '<span class="material-symbols-outlined text-3xl" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
             + '<span class="font-data-mono text-[10px] text-' + color + ' mt-1">' + label + '</span>'

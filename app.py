@@ -1,6 +1,6 @@
 """
 Reptile Incubator Monitor — Flask backend
-Delegates all hardware access (DS18B20, DHT22, SCD40, 14x MAX30105 heartbeat
+Delegates all hardware access (DS18B20, DHT22, SCD40, 8x MAX30105 heartbeat
 sensors) to the Sensor class in sensor.py. Serves live data and history via
 REST API. Uses SQLite for persistence.
 """
@@ -64,7 +64,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS pulse_readings (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts         TEXT    NOT NULL,
-                channel    INTEGER NOT NULL,  -- egg_id (0-13)
+                channel    INTEGER NOT NULL,  -- egg_id (0-7)
                 bpm        REAL,
                 ir_raw     INTEGER,
                 finger_on  INTEGER            -- 1 if an egg is detected on the sensor
@@ -77,6 +77,7 @@ def init_db():
             );
 
             INSERT OR IGNORE INTO settings (key, value) VALUES
+                ('species',     'Turtles'),
                 ('setpoint',    '28'),
                 ('temp_min',    '24'),
                 ('temp_max',    '32'),
@@ -141,7 +142,7 @@ _state = {
     "temp":     None,
     "humidity": None,
     "co2":      None,
-    "water":    "LOW",
+    "water":    None,
 }
 _state_lock = threading.Lock()
 
@@ -153,22 +154,31 @@ sensor = Sensor()
 # ---------------------------------------------------------------------------
 # Background thread — env + pulse polling
 # ---------------------------------------------------------------------------
-POLL_INTERVAL            = 5
-PURGE_INTERVAL           = 86400
-PULSE_DB_WRITE_INTERVAL  = 5   # write pulse readings to DB every 5 s
+POLL_INTERVAL           = 5
+PURGE_INTERVAL          = 86400
+PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 
 
 def _read_sensors():
-    """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor."""
+    """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor.
+
+    Each Sensor getter now returns None when there's no real reading
+    available (sensor not wired up / read failed), instead of a fake 0.0.
+    That None is passed straight through here so the frontend can tell
+    "no sensor" apart from a genuine reading of zero, and light the
+    connection LEDs accordingly.
+    """
+    water_level = sensor.get_water()
+    # NOTE: Sensor._read_water_level() is still a placeholder (raises
+    # NotImplementedError and is never called), so get_water() returns
+    # None -> "no sensor" -- until a real water probe is wired up.
+    water_status = None if water_level is None else ("OK" if water_level else "LOW")
+
     new = {
         "temp":     sensor.get_temperature(),
         "humidity": sensor.get_humidity(),
         "co2":      sensor.get_co2(),
-        # NOTE: Sensor._read_water_level() is a placeholder (raises
-        # NotImplementedError and is never called), so get_water() currently
-        # just returns the cached default of 0.0 -> always reports "LOW"
-        # until a real water probe is wired up in sensor.py.
-        "water":    "OK" if sensor.get_water() else "LOW",
+        "water":    water_status,
     }
     with _state_lock:
         _state.update(new)
@@ -238,9 +248,21 @@ def api_pulse():
     """
     Live heartbeat sensor state — only for eggs with a currently-mounted
     MAX30105 sensor (i.e. it initialized successfully at startup).
-    Returns: { "sensors": [ { "egg_id": 0, "present": bool, "bpm": float|null,
-                               "ir": int, "quality_ok": bool }, ... ] }
+
+    Field names match the dashboard's existing JS contract (code.html
+    expects "channel", "finger_on", "beat" — carried over from the earlier
+    fingertip-sensor version of this API):
+
+    Returns: { "sensors": [ { "channel": 0, "finger_on": bool, "bpm": float|null,
+                               "ir": int, "quality_ok": bool, "beat": bool }, ... ] }
+
+    "beat" is a one-shot flag — True only on the single poll right after a
+    heartbeat was confirmed, then it clears. This is what makes the egg
+    icon flash green on the dashboard instead of just changing color once
+    and staying static.
     """
+    beat_flags = sensor.get_and_clear_beat_flags()
+
     sensors = []
     for egg_id in range(Sensor.NUM_EGGS):
         if sensor.heartbeat_sensors[egg_id] is None:
@@ -249,11 +271,12 @@ def api_pulse():
         if status is None:
             continue
         sensors.append({
-            "egg_id":     egg_id,
-            "present":    status["present"],
+            "channel":    egg_id,
+            "finger_on":  status["present"],
             "bpm":        status["bpm"],
             "ir":         status["ir"],
             "quality_ok": status["quality_ok"],
+            "beat":       beat_flags[egg_id],
         })
     return jsonify({"sensors": sensors})
 
@@ -299,7 +322,9 @@ def save_settings():
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "invalid JSON"}), 400
-    allowed = {"setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max"}
+    
+    # Added 'species' to the allowed configuration payload keys
+    allowed = {"species", "setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max"}
     try:
         with get_db() as conn:
             for key, value in data.items():
