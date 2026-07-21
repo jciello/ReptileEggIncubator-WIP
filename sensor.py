@@ -1,6 +1,10 @@
+import collections
 import glob
 import logging
+import statistics
 import subprocess
+import threading
+import time
 
 import Adafruit_DHT
 import RPi.GPIO as GPIO
@@ -12,6 +16,135 @@ import adafruit_max30105
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Heartbeat signal-processing tuning constants
+# (moved from the Flask incubator backend's MAX30105 integration)
+# ---------------------------------------------------------------------------
+SAMPLE_RATE_SPS   = 50
+SAMPLE_PERIOD_SEC = 1.0 / SAMPLE_RATE_SPS
+
+DC_ALPHA            = 0.02
+LP1_ALPHA           = 0.35
+LP2_ALPHA           = 0.35
+ENVELOPE_DECAY      = 0.995
+THRESHOLD_RATIO     = 0.5
+MIN_AMPLITUDE       = 12
+MIN_BPM             = 40
+MAX_BPM             = 220
+MIN_IBI_SEC         = 60.0 / MAX_BPM
+MAX_IBI_SEC         = 60.0 / MIN_BPM
+IBI_HISTORY_LEN     = 8
+IBI_OUTLIER_FRAC    = 0.30
+MIN_BEATS_FOR_BPM   = 3
+TARGET_DC_THRESHOLD = 20000    # was FINGER_DC_THRESHOLD; repurposed as "egg present"
+MIN_PERFUSION_INDEX = 0.05
+
+RED_LED_AMPLITUDE_DEFAULT = 0x1F
+IR_LED_AMPLITUDE_DEFAULT  = 0x1F
+LED_AMPLITUDE_MIN         = 0x04
+LED_AMPLITUDE_MAX         = 0xFF
+AGC_TARGET_DC    = 100000
+AGC_DC_DEADBAND  = 15000
+AGC_STEP         = 4
+AGC_INTERVAL_SEC = 1.0
+
+HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 14 sensors
+
+
+class PulseDetector:
+    """
+    AC-coupled peak detector with an adaptive envelope and an
+    outlier-rejecting inter-beat-interval (IBI) history. Feed it raw IR
+    samples + timestamps; it reports when a beat occurred and can produce
+    a smoothed BPM estimate.
+
+    Moved unchanged (aside from a rename of finger_present -> target_present)
+    from the Flask incubator backend, where it originally processed a
+    fingertip pulse-ox signal. The same envelope/threshold logic works for
+    detecting a heartbeat signal reflected off an egg.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.dc = None
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+        self.prev_filtered = 0.0
+        self.rising = False
+        self.peak_value = float("-inf")
+        self.peak_time = None
+        self.env_max = 0.0
+        self.env_min = 0.0
+        self.last_beat_time = None
+        self.ibi_history = collections.deque(maxlen=IBI_HISTORY_LEN)
+        self.last_perfusion_index = 0.0
+
+    def target_present(self, ir_raw):
+        """True when something (egg) is close/reflective enough to read."""
+        return ir_raw > TARGET_DC_THRESHOLD
+
+    def update(self, ir_raw: int, t: float) -> bool:
+        if not self.target_present(ir_raw):
+            self.reset()
+            return False
+        if self.dc is None:
+            self.dc = float(ir_raw)
+        self.dc += DC_ALPHA * (ir_raw - self.dc)
+        raw_ac = ir_raw - self.dc
+        self.lp1 += LP1_ALPHA * (raw_ac - self.lp1)
+        self.lp2 += LP2_ALPHA * (self.lp1 - self.lp2)
+        filtered = self.lp2
+        self.env_max = max(filtered, self.env_max * ENVELOPE_DECAY)
+        self.env_min = min(filtered, self.env_min * ENVELOPE_DECAY)
+        amplitude = self.env_max - self.env_min
+        if self.dc:
+            self.last_perfusion_index = (amplitude / self.dc) * 100.0
+        beat = False
+        if amplitude >= MIN_AMPLITUDE:
+            threshold = self.env_min + amplitude * THRESHOLD_RATIO
+            slope = filtered - self.prev_filtered
+            if slope > 0:
+                self.rising = True
+                if filtered > self.peak_value:
+                    self.peak_value = filtered
+                    self.peak_time = t
+            elif self.rising:
+                self.rising = False
+                if self.peak_value > threshold:
+                    beat = self._confirm_beat(self.peak_time)
+                self.peak_value = float("-inf")
+        self.prev_filtered = filtered
+        return beat
+
+    def _confirm_beat(self, t):
+        if self.last_beat_time is None:
+            self.last_beat_time = t
+            return True
+        ibi = t - self.last_beat_time
+        if ibi < MIN_IBI_SEC:
+            return False
+        if ibi > MAX_IBI_SEC:
+            self.last_beat_time = t
+            return True
+        if self.ibi_history:
+            median_ibi = statistics.median(self.ibi_history)
+            if abs(ibi - median_ibi) > IBI_OUTLIER_FRAC * median_ibi:
+                self.last_beat_time = t
+                return True
+        self.ibi_history.append(ibi)
+        self.last_beat_time = t
+        return True
+
+    def bpm(self):
+        if len(self.ibi_history) < MIN_BEATS_FOR_BPM:
+            return None
+        return 60.0 / statistics.median(self.ibi_history)
+
+    def signal_quality_ok(self):
+        return self.last_perfusion_index >= MIN_PERFUSION_INDEX
+
 
 class Sensor:
     """
@@ -19,7 +152,9 @@ class Sensor:
       - DHT22 humidity/temperature
       - DS18B20 1-Wire temperature
       - SCD40 CO2 (I2C main line)
-      - 14x MAX30105 heartbeat sensors, spread across two TCA9548A muxes
+      - 14x MAX30105 heartbeat sensors, spread across two TCA9548A muxes,
+        each backed by a PulseDetector that turns raw IR samples into a
+        live BPM + signal-quality estimate
       - Water level (attach your own probe/ADC in _read_water_level)
     """
 
@@ -52,6 +187,23 @@ class Sensor:
             self._setup_multiplexed_heartbeats()
         else:
             logger.warning("Skipping heartbeat sensor setup: no I2C bus available")
+
+        # --- Heartbeat signal processing state -----------------------------
+        self._pulse_detectors = [PulseDetector() for _ in range(self.NUM_EGGS)]
+        self._heartbeat_lock = threading.Lock()
+        self._heartbeat_state = {
+            egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False}
+            for egg_id in range(self.NUM_EGGS)
+        }
+        self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
+        self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
+        self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
+
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, daemon=True
+        )
+        self._heartbeat_thread.start()
 
         # Water level: replace with a real read (e.g. ADC/float switch) in
         # _read_water_level(). Cached here so getWater() always has a value.
@@ -91,6 +243,87 @@ class Sensor:
             except Exception:
                 logger.exception("Failed to mount heartbeat sensor for egg #%d", egg_id)
                 self.heartbeat_sensors[egg_id] = None
+
+    def _heartbeat_loop(self):
+        """
+        Background poll loop: reads each connected MAX30105's current IR
+        sample, feeds it through that egg's PulseDetector, and updates the
+        live state dict with BPM / presence / signal quality. Also runs a
+        light AGC pass that nudges LED current toward a target DC level so
+        differences in shell thickness/sensor distance don't clip or
+        starve the signal (moved from the Flask backend's pulse thread).
+        """
+        while not self._heartbeat_stop.is_set():
+            now = time.time()
+
+            for egg_id, sensor_instance in enumerate(self.heartbeat_sensors):
+                if sensor_instance is None:
+                    continue
+
+                try:
+                    ir_raw = sensor_instance.ir
+                except Exception:
+                    logger.exception(
+                        "Failed to poll heartbeat sensor for egg #%d", egg_id
+                    )
+                    continue
+
+                detector = self._pulse_detectors[egg_id]
+                detector.update(ir_raw, now)
+                bpm = detector.bpm()
+
+                with self._heartbeat_lock:
+                    self._heartbeat_state[egg_id] = {
+                        "present":    detector.target_present(ir_raw),
+                        "bpm":        round(bpm, 1) if bpm else None,
+                        "ir":         ir_raw,
+                        "quality_ok": detector.signal_quality_ok(),
+                    }
+
+                # AGC
+                if (
+                    now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
+                    and detector.dc is not None
+                ):
+                    self._last_agc[egg_id] = now
+                    dc = detector.dc
+                    changed = False
+                    if (
+                        dc > AGC_TARGET_DC + AGC_DC_DEADBAND
+                        and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
+                    ):
+                        self._ir_amps[egg_id] = max(
+                            LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
+                        )
+                        self._red_amps[egg_id] = max(
+                            LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
+                        )
+                        changed = True
+                    elif (
+                        dc < AGC_TARGET_DC - AGC_DC_DEADBAND
+                        and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
+                    ):
+                        self._ir_amps[egg_id] = min(
+                            LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
+                        )
+                        self._red_amps[egg_id] = min(
+                            LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
+                        )
+                        changed = True
+                    if changed:
+                        try:
+                            sensor_instance.set_pulse_amplitude_red(
+                                self._red_amps[egg_id]
+                            )
+                            sensor_instance.set_pulse_amplitude_ir(
+                                self._ir_amps[egg_id]
+                            )
+                        except AttributeError:
+                            # Some adafruit_max30105 versions don't expose
+                            # these setters -- AGC just becomes a no-op.
+                            pass
+
+            time.sleep(HEARTBEAT_POLL_INTERVAL)
 
     def get_humidity(self):
         """Reads DHT22 humidity sensor. Returns 0.0 on failure."""
@@ -138,7 +371,7 @@ class Sensor:
 
     def get_heartbeat(self, egg_id):
         """
-        Fetches the IR reflectivity value for a designated egg target.
+        Fetches the raw IR reflectivity value for a designated egg target.
         egg_id: integer in range [0, 13].
         Returns 0 if the id is out of range or the sensor is unavailable.
         """
@@ -156,6 +389,29 @@ class Sensor:
             logger.exception("Failed to read heartbeat sensor for egg #%d", egg_id)
             return 0
 
+    def get_heartbeat_bpm(self, egg_id):
+        """
+        Returns the current smoothed BPM estimate for an egg, or None if no
+        egg is detected or not enough beats have been seen yet to be
+        confident in a value.
+        """
+        if not (0 <= egg_id < self.NUM_EGGS):
+            logger.warning("get_heartbeat_bpm called with invalid egg_id=%s", egg_id)
+            return None
+        with self._heartbeat_lock:
+            return self._heartbeat_state[egg_id]["bpm"]
+
+    def get_heartbeat_status(self, egg_id):
+        """
+        Returns the full live heartbeat state dict for one egg:
+        {"present": bool, "bpm": float|None, "ir": int, "quality_ok": bool}
+        """
+        if not (0 <= egg_id < self.NUM_EGGS):
+            logger.warning("get_heartbeat_status called with invalid egg_id=%s", egg_id)
+            return None
+        with self._heartbeat_lock:
+            return dict(self._heartbeat_state[egg_id])
+
     def get_water(self):
         """Returns the last-known water level. See _read_water_level to wire up real hardware."""
         return self.waterLevel
@@ -166,7 +422,10 @@ class Sensor:
         raise NotImplementedError("Wire up your water level sensor here")
 
     def cleanup(self):
-        """Stop periodic measurements and release the I2C bus cleanly."""
+        """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
+        self._heartbeat_stop.set()
+        self._heartbeat_thread.join(timeout=2)
+
         if self.scd40 is not None:
             try:
                 self.scd40.stop_periodic_measurement()
