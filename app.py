@@ -159,6 +159,9 @@ PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 
 
+_WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
+
+
 def _read_sensors():
     """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor.
 
@@ -169,11 +172,12 @@ def _read_sensors():
     connection LEDs accordingly.
     """
     water_level = sensor.get_water()
-    # get_water() reads the HC-SR04 distance sensor live: 0 = measured
-    # distance is at/beyond the configured low-water threshold ("LOW"),
-    # 1 = water is within range ("OK"), None = no echo received / GPIO
-    # pins never successfully set up ("no sensor").
-    water_status = None if water_level is None else ("OK" if water_level else "LOW")
+    # get_water() reads the HC-SR04 distance sensor live and returns one
+    # of three states: 0 = at/beyond the low-water threshold ("LOW"),
+    # 1 = within normal range ("OK"), 2 = at/within the full threshold
+    # ("FULL"). None = no echo received / GPIO pins never set up ("no
+    # sensor").
+    water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
     new = {
         "temp":     sensor.get_temperature(),

@@ -193,6 +193,12 @@ class Sensor:
     # height -- shorter measured distance = higher water level.
     WATER_LOW_DISTANCE_CM = 15.0
 
+    # Distance (cm) at/within which the level is considered "FULL".
+    # PLACEHOLDER -- set this to the actual distance from the sensor down
+    # to the water surface when the reservoir is genuinely full; 3.0 is
+    # just a guess and almost certainly needs tuning for your mount.
+    WATER_FULL_DISTANCE_CM = 3.0
+
     def __init__(self):
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
@@ -581,9 +587,11 @@ class Sensor:
         Reads water level via the HC-SR04 (mounted above the reservoir,
         facing down at the water surface). No caching, same pattern as
         the other sensor getters:
-          - Measured distance >= WATER_LOW_DISTANCE_CM -> water has
+          - Measured distance >= WATER_LOW_DISTANCE_CM  -> water has
             dropped too far from the sensor -> returns 0 ("LOW")
-          - Measured distance < WATER_LOW_DISTANCE_CM -> returns 1 ("OK")
+          - Measured distance <= WATER_FULL_DISTANCE_CM -> water is right
+            up near the sensor -> returns 2 ("FULL")
+          - Anything in between                          -> returns 1 ("OK")
           - Returns None if the pins were never set up, or no echo came
             back (out of range / not wired up / timing glitch) --
             matching the "no sensor" convention used by
@@ -598,7 +606,11 @@ class Sensor:
             return None
         if distance_cm is None:
             return None
-        return 0 if distance_cm >= self.WATER_LOW_DISTANCE_CM else 1
+        if distance_cm >= self.WATER_LOW_DISTANCE_CM:
+            return 0
+        if distance_cm <= self.WATER_FULL_DISTANCE_CM:
+            return 2
+        return 1
 
     def cleanup(self):
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
