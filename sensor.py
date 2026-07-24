@@ -170,17 +170,28 @@ class Sensor:
         mux (register-compatible clones of the same 8-channel I2C switch),
         each backed by a PulseDetector that turns raw IR samples into a
         live BPM + signal-quality estimate
-      - Water level (NJK-5002C hall-effect float switch on WATER_LEVEL_PIN)
+      - Water level (HC-SR04 ultrasonic distance sensor on TRIG_PIN/ECHO_PIN)
     """
 
     NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
-    # NJK-5002C float switch signal wire (black). It's a 3-wire NPN,
-    # normally-open, open-collector output -- no external pull-up needed,
-    # the Pi's internal pull-up is enough since it just sinks to GND when
-    # the float's magnet is nearby and floats high otherwise.
-    WATER_LEVEL_PIN = 27
+    # HC-SR04 ultrasonic distance sensor, mounted above the reservoir
+    # facing straight down at the water surface. TRIG is a normal 3.3V
+    # output; ECHO outputs 5V and MUST be stepped down before reaching
+    # the Pi (e.g. a 1kOhm/2kOhm resistor voltage divider) -- Pi GPIOs
+    # are not 5V tolerant and will be damaged by a direct connection.
+    TRIG_PIN = 23
+    ECHO_PIN = 24
+
+    SPEED_OF_SOUND_CM_S = 34300.0   # ~343 m/s at room temperature
+    ECHO_TIMEOUT_S       = 0.03     # ~4m round trip is HC-SR04's rated max range
+    TRIGGER_PULSE_S      = 0.00001  # 10us trigger pulse per datasheet
+
+    # Distance (cm) from the sensor down to the water surface beyond
+    # which the level is considered "LOW". Tune this to your tank/mount
+    # height -- shorter measured distance = higher water level.
+    WATER_LOW_DISTANCE_CM = 15.0
 
     def __init__(self):
         GPIO.setmode(GPIO.BCM)
@@ -233,17 +244,21 @@ class Sensor:
         )
         self._heartbeat_thread.start()
 
-        # Water level: NJK-5002C hall-effect float switch. Open-collector
-        # NPN output, so the Pi's internal pull-up does the job -- no
-        # external resistor needed. Reads live in get_water() rather than
-        # being cached, same as the other sensors.
-        self._water_switch_ready = False
+        # Water level: HC-SR04 ultrasonic distance sensor. TRIG is an
+        # output we pulse to fire a ping; ECHO is an input we time to
+        # compute distance. Reads live in get_water() rather than being
+        # cached, same as the other sensors.
+        self._water_sensor_ready = False
         try:
-            GPIO.setup(self.WATER_LEVEL_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-            self._water_switch_ready = True
+            GPIO.setup(self.TRIG_PIN, GPIO.OUT)
+            GPIO.setup(self.ECHO_PIN, GPIO.IN)
+            GPIO.output(self.TRIG_PIN, GPIO.LOW)
+            time.sleep(0.05)  # let the sensor settle before first ping
+            self._water_sensor_ready = True
         except Exception:
             logger.exception(
-                "Failed to set up water level switch on GPIO%d", self.WATER_LEVEL_PIN
+                "Failed to set up HC-SR04 water level sensor on GPIO%d/GPIO%d",
+                self.TRIG_PIN, self.ECHO_PIN,
             )
 
     def _load_onewire_kernel_modules(self):
@@ -535,28 +550,55 @@ class Sensor:
             self._beat_flags = [False] * self.NUM_EGGS
         return flags
 
+    def _measure_water_distance_cm(self):
+        """
+        Fires a single HC-SR04 ping and times the ECHO pulse to compute a
+        distance in cm. Returns None on timeout (no echo -- sensor not
+        wired up, out of range, or a wiring/power issue).
+        """
+        GPIO.output(self.TRIG_PIN, GPIO.HIGH)
+        time.sleep(self.TRIGGER_PULSE_S)
+        GPIO.output(self.TRIG_PIN, GPIO.LOW)
+
+        deadline = time.time() + self.ECHO_TIMEOUT_S
+        pulse_start = time.time()
+        while GPIO.input(self.ECHO_PIN) == GPIO.LOW:
+            pulse_start = time.time()
+            if pulse_start > deadline:
+                return None
+
+        pulse_end = pulse_start
+        while GPIO.input(self.ECHO_PIN) == GPIO.HIGH:
+            pulse_end = time.time()
+            if pulse_end > deadline:
+                return None
+
+        pulse_duration = pulse_end - pulse_start
+        return (pulse_duration * self.SPEED_OF_SOUND_CM_S) / 2.0
+
     def get_water(self):
         """
-        Reads the NJK-5002C float switch live (no caching, same pattern as
-        the other sensor getters). The switch is NPN open-collector,
-        normally open:
-          - GPIO reads LOW  -> magnet (float) is at/near the switch ->
-            water has dropped to or below the mounted height -> returns 0
-            (app.py reports this as "LOW")
-          - GPIO reads HIGH -> magnet is out of range -> water is above
-            the switch -> returns 1 ("OK")
-          - Returns None if the pin was never successfully set up (e.g.
-            GPIO unavailable), matching the "no sensor" convention used
-            by get_temperature()/get_humidity()/get_co2().
+        Reads water level via the HC-SR04 (mounted above the reservoir,
+        facing down at the water surface). No caching, same pattern as
+        the other sensor getters:
+          - Measured distance >= WATER_LOW_DISTANCE_CM -> water has
+            dropped too far from the sensor -> returns 0 ("LOW")
+          - Measured distance < WATER_LOW_DISTANCE_CM -> returns 1 ("OK")
+          - Returns None if the pins were never set up, or no echo came
+            back (out of range / not wired up / timing glitch) --
+            matching the "no sensor" convention used by
+            get_temperature()/get_humidity()/get_co2().
         """
-        if not self._water_switch_ready:
+        if not self._water_sensor_ready:
             return None
         try:
-            triggered = GPIO.input(self.WATER_LEVEL_PIN) == GPIO.LOW
-            return 0 if triggered else 1
+            distance_cm = self._measure_water_distance_cm()
         except Exception:
-            logger.exception("Failed to read water level switch")
+            logger.exception("Failed to read HC-SR04 water level sensor")
             return None
+        if distance_cm is None:
+            return None
+        return 0 if distance_cm >= self.WATER_LOW_DISTANCE_CM else 1
 
     def cleanup(self):
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
