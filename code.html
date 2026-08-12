@@ -68,17 +68,9 @@
             animation: none;
         }
 
-        /* Low-water alert: pulsing red ring on the tank + slide-down banner */
-        @keyframes water-low-pulse {
-            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
-            50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
-        }
-        .water-low-alert {
-            border-color: #ba1a1a !important;
-            animation: water-low-pulse 1.6s ease-in-out infinite;
-        }
-        /* Low-water alert: pulsing red ring on the tank + modal that only
-           closes itself once the water level is no longer LOW */
+        /* Low-water alert: pulsing red ring on the tank + modal that closes
+           via the X button, replaced by a small persistent side badge
+           until the water level is no longer LOW */
         @keyframes water-low-pulse {
             0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
             50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
@@ -100,6 +92,21 @@
         }
         #water-warning-modal .water-modal-icon {
             animation: water-modal-icon-pulse 1.6s ease-in-out infinite;
+        }
+        .water-modal-close {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+        }
+        /* Small persistent badge shown after the modal is dismissed with
+           the X -- stays up as an ongoing reminder until water is OK/FULL
+           again, and can be clicked to bring the full modal back. */
+        @keyframes water-badge-pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.5); }
+            50%      { box-shadow: 0 0 0 5px rgba(186, 26, 26, 0); }
+        }
+        #water-warning-badge {
+            animation: water-badge-pulse 1.8s ease-in-out infinite;
         }
     </style>
 <script id="tailwind-config">
@@ -191,11 +198,18 @@
 </head>
 <body class="bg-background text-on-background h-screen overflow-hidden">
 <div id="water-warning-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter">
-<div class="water-modal-card bg-surface-container-lowest border-2 border-error rounded-xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center p-xl gap-md">
+<div class="water-modal-card relative bg-surface-container-lowest border-2 border-error rounded-xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center p-xl gap-md">
+<button class="water-modal-close text-on-surface-variant hover:text-on-surface p-1 rounded-full hover:bg-surface-container-low transition-colors" id="water-modal-close-btn" aria-label="Dismiss">
+<span class="material-symbols-outlined">close</span>
+</button>
 <span class="material-symbols-outlined water-modal-icon text-error text-5xl">water_drop</span>
 <h2 class="font-headline-sm text-on-surface">Water Level Low</h2>
 <p class="font-body-md text-on-surface-variant">Please refill the incubator's water tank NOW.</p>
 </div>
+</div>
+<div id="water-warning-badge" class="hidden fixed bottom-6 right-6 z-40 flex items-center gap-2 bg-error text-on-error font-label-caps text-xs tracking-wide py-2 px-4 rounded-full shadow-lg cursor-pointer">
+<span class="material-symbols-outlined text-base">water_drop</span>
+<span>Low Water</span>
 </div>
 <main class="h-full w-full p-gutter md:p-xl flex flex-col gap-lg">
 <div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-lg min-h-0">
@@ -409,6 +423,8 @@
   var elWaterFill   = document.getElementById("water-fill");
   var elWaterTank   = document.getElementById("water-tank");
   var elWaterModal  = document.getElementById("water-warning-modal");
+  var elWaterBadge  = document.getElementById("water-warning-badge");
+  var elWaterCloseBtn = document.getElementById("water-modal-close-btn");
 
   // --- Sensor connection status (one LED per sensor) ---------------------
   // Each gauge/reading has its own sensor, so each gets its own timeout —
@@ -480,12 +496,93 @@
   }, 2000);
 
   // --- Low-water alert ----------------------------------------------------
-  // Shows/hides the top banner and pulses the tank red while data.water
-  // is "LOW". Nothing sticky here on purpose -- as soon as a reading
-  // comes back "OK"/"FULL" the alert clears itself automatically.
-  function setWaterWarning(isLow) {
-    if (elWaterModal) elWaterModal.classList.toggle("hidden", !isLow);
+  // Modal pops up + plays a sound the moment water goes LOW. Pressing the
+  // X dismisses the modal but NOT the underlying alert -- a small pulsing
+  // badge stays in the corner as an ongoing reminder (and can be clicked
+  // to bring the modal back) until a reading comes back "OK"/"FULL", at
+  // which point everything clears itself automatically and the dismissal
+  // resets so the next LOW event pops the modal again.
+  var waterWasLow          = false; // for edge-detecting a fresh LOW event
+  var waterWarningDismissed = false;
+  var audioCtx = null;
+
+  function ensureAudioContext() {
+    if (audioCtx) return audioCtx;
+    var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return null;
+    audioCtx = new AudioContextClass();
+    return audioCtx;
+  }
+
+  // Most browsers block audio until the page has seen a user gesture, so
+  // this quietly "warms up" the AudioContext on the first click anywhere,
+  // well before an actual warning might need to play.
+  document.addEventListener("click", function unlockAudioOnce() {
+    var ctx = ensureAudioContext();
+    if (ctx && ctx.state === "suspended") ctx.resume();
+    document.removeEventListener("click", unlockAudioOnce);
+  }, { once: true });
+
+  function playWaterWarningSound() {
+    try {
+      var ctx = ensureAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended") ctx.resume();
+      var now = ctx.currentTime;
+      // Two short beeps read as an "alert" rather than a single blip.
+      [0, 0.25].forEach(function (offset) {
+        var osc  = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.0001, now + offset);
+        gain.gain.exponentialRampToValueAtTime(0.3, now + offset + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.2);
+      });
+    } catch (err) {
+      console.warn("[incubator] Failed to play water warning sound:", err);
+    }
+  }
+
+  function refreshWaterUi(isLow) {
     if (elWaterTank)  elWaterTank.classList.toggle("water-low-alert", isLow);
+    var showModal = isLow && !waterWarningDismissed;
+    var showBadge = isLow && waterWarningDismissed;
+    if (elWaterModal) elWaterModal.classList.toggle("hidden", !showModal);
+    if (elWaterBadge) elWaterBadge.classList.toggle("hidden", !showBadge);
+  }
+
+  function setWaterWarning(isLow) {
+    if (isLow && !waterWasLow) {
+      // Rising edge: a fresh LOW event just started -- always show the
+      // modal again (even if a previous event had been dismissed) and
+      // sound the alert.
+      waterWarningDismissed = false;
+      playWaterWarningSound();
+    } else if (!isLow) {
+      // Cleared -- reset dismissal so the next LOW event starts fresh.
+      waterWarningDismissed = false;
+    }
+    waterWasLow = isLow;
+    refreshWaterUi(isLow);
+  }
+
+  if (elWaterCloseBtn) {
+    elWaterCloseBtn.addEventListener("click", function () {
+      waterWarningDismissed = true;
+      refreshWaterUi(waterWasLow);
+    });
+  }
+
+  if (elWaterBadge) {
+    elWaterBadge.addEventListener("click", function () {
+      waterWarningDismissed = false;
+      refreshWaterUi(waterWasLow);
+    });
   }
 
   // --- Update function --------------------------------------------------
