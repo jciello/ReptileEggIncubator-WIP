@@ -11,14 +11,44 @@ logger = logging.getLogger(__name__)
 
 
 class Control:
-    # Actuator pins, from schematicFinal.png
-    PWM_PIN = 12        # GPIO12 (pin 32) -> power / duty cycle
-    RELAY_K2_PIN = 17   # GPIO17 (pin 11) -> Peltier positive side
-    RELAY_K1_PIN = 18   # GPIO18 (pin 12) -> Peltier negative side
+    """
+    Drives the Peltier through an IBT-2 (BTS7960-based) dual H-bridge motor
+    driver module instead of a pair of SPDT relays. The IBT-2 gives us two
+    independent PWM inputs -- RPWM and LPWM -- one per direction, plus a
+    R_EN/L_EN enable pin for each half-bridge:
+
+      - Driving RPWM with PWM (LPWM at 0%)  -> current one way  -> heating
+      - Driving LPWM with PWM (RPWM at 0%)  -> current the other way -> cooling
+      - R_EN/L_EN are left HIGH the whole time during normal operation
+        (that's the standard IBT-2 wiring pattern); cleanup() pulls them
+        LOW as a hard cutoff on top of zeroing the PWM duty cycles.
+
+    IBT-2 wiring (BCM numbering):
+      RPWM -> GPIO12 (physical pin 32)
+      LPWM -> GPIO13 (physical pin 33)
+      R_EN -> GPIO17 (physical pin 11)
+      L_EN -> GPIO18 (physical pin 12)
+      VCC  -> Pi 5V (logic supply for the IBT-2 board itself)
+      GND  -> Pi GND (shared ground)
+      B+/B- -> Peltier supply rail (separate, higher-current PSU)
+      M+/M- -> Peltier terminals
+    """
+
+    RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
+    LPWM_PIN = 13   # GPIO13 (pin 33) -> IBT-2 LPWM (cooling direction)
+    R_EN_PIN = 17   # GPIO17 (pin 11) -> IBT-2 R_EN (enable heating side)
+    L_EN_PIN = 18   # GPIO18 (pin 12) -> IBT-2 L_EN (enable cooling side)
 
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
-    MAX_DUTY_CYCLE = 100.0
+
     MIN_DUTY_CYCLE = 0.0
+    # Safety cap while this is still being validated on real hardware --
+    # neither PWM channel is allowed above this, no matter what the PID
+    # output calls for. Deliberately NOT 100 yet: verify heatsink/fan
+    # sizing and thermal behavior at reduced power first, then raise this
+    # once you're confident driving the Peltier at full duty won't cook
+    # anything. 50% is a reasonable starting ceiling -- tune to taste.
+    MAX_DUTY_CYCLE = 50.0
 
     # Fallback bounds used until set_temperature_limits() is called with the
     # real values from Settings (temp_min/temp_max). Deliberately wide so a
@@ -31,13 +61,25 @@ class Control:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
-        GPIO.setup(self.PWM_PIN, GPIO.OUT)
-        GPIO.setup(self.RELAY_K2_PIN, GPIO.OUT)
-        GPIO.setup(self.RELAY_K1_PIN, GPIO.OUT)
+        GPIO.setup(self.RPWM_PIN, GPIO.OUT)
+        GPIO.setup(self.LPWM_PIN, GPIO.OUT)
+        GPIO.setup(self.R_EN_PIN, GPIO.OUT)
+        GPIO.setup(self.L_EN_PIN, GPIO.OUT)
 
-        self.pwm = GPIO.PWM(self.PWM_PIN, self.PWM_FREQUENCY_HZ)
-        self.pwm.start(0)
-        self._relays_off()
+        self.rpwm = GPIO.PWM(self.RPWM_PIN, self.PWM_FREQUENCY_HZ)
+        self.lpwm = GPIO.PWM(self.LPWM_PIN, self.PWM_FREQUENCY_HZ)
+        self.rpwm.start(0)
+        self.lpwm.start(0)
+
+        # Both H-bridge halves enabled up front -- direction/power is
+        # controlled entirely by which PWM channel is driven (see
+        # _drive_heating / _drive_cooling). This is the standard IBT-2
+        # wiring pattern; these only get pulled LOW again in cleanup() as
+        # a hard cutoff on top of zeroing the duty cycles.
+        GPIO.output(self.R_EN_PIN, GPIO.HIGH)
+        GPIO.output(self.L_EN_PIN, GPIO.HIGH)
+
+        self._outputs_off()
 
         self.sensor = Sensor()
 
@@ -93,8 +135,8 @@ class Control:
     def regulate_temp(self):
         """
         Reads the current temperature, updates the PID controller, and drives
-        the SPDT polarity relays + PWM duty cycle accordingly. Safe to call
-        directly (e.g. from your own loop) or let start()/stop() run it for you.
+        the IBT-2's RPWM/LPWM channels accordingly. Safe to call directly
+        (e.g. from your own loop) or let start()/stop() run it for you.
         """
         current_temp = self.sensor.get_temperature()
 
@@ -107,8 +149,7 @@ class Control:
         elif output < 0:
             self._drive_cooling(output)
         else:
-            self._relays_off()
-            self.pwm.ChangeDutyCycle(0)
+            self._outputs_off()
 
     def regulate_humidity(self, min_humidity, max_humidity):
         current_humidity = self.sensor.get_humidity()
@@ -149,20 +190,21 @@ class Control:
     # --- Internal helpers ----------------------------------------------------
 
     def _drive_heating(self, output):
-        GPIO.output(self.RELAY_K2_PIN, GPIO.HIGH)
-        GPIO.output(self.RELAY_K1_PIN, GPIO.LOW)
+        """PID output > 0 -> drive RPWM only, LPWM held at 0%."""
         duty_cycle = self._clamp_duty_cycle(output)
-        self.pwm.ChangeDutyCycle(duty_cycle)
+        self.lpwm.ChangeDutyCycle(0)
+        self.rpwm.ChangeDutyCycle(duty_cycle)
 
     def _drive_cooling(self, output):
-        GPIO.output(self.RELAY_K2_PIN, GPIO.LOW)
-        GPIO.output(self.RELAY_K1_PIN, GPIO.HIGH)
+        """PID output < 0 -> drive LPWM only, RPWM held at 0%."""
         duty_cycle = self._clamp_duty_cycle(abs(output))
-        self.pwm.ChangeDutyCycle(duty_cycle)
+        self.rpwm.ChangeDutyCycle(0)
+        self.lpwm.ChangeDutyCycle(duty_cycle)
 
-    def _relays_off(self):
-        GPIO.output(self.RELAY_K2_PIN, GPIO.LOW)
-        GPIO.output(self.RELAY_K1_PIN, GPIO.LOW)
+    def _outputs_off(self):
+        """Zero both PWM channels -- no drive in either direction."""
+        self.rpwm.ChangeDutyCycle(0)
+        self.lpwm.ChangeDutyCycle(0)
 
     def _clamp_duty_cycle(self, value):
         return min(max(value, self.MIN_DUTY_CYCLE), self.MAX_DUTY_CYCLE)
@@ -170,19 +212,26 @@ class Control:
     # --- Lifecycle -------------------------------------------------------------
 
     def cleanup(self):
-        """Stop the loop, kill PWM, de-energize relays, and release GPIO + sensors."""
+        """Stop the loop, kill both PWM channels, disable the H-bridge, and release GPIO + sensors."""
         self.stop()
         try:
-            self.pwm.ChangeDutyCycle(0)
-            self.pwm.stop()
+            self.rpwm.ChangeDutyCycle(0)
+            self.lpwm.ChangeDutyCycle(0)
+            self.rpwm.stop()
+            self.lpwm.stop()
         except Exception:
             logger.exception("Error stopping PWM")
-        self._relays_off()
+        try:
+            # Hard cutoff on top of zeroing duty cycle -- belt and braces.
+            GPIO.output(self.R_EN_PIN, GPIO.LOW)
+            GPIO.output(self.L_EN_PIN, GPIO.LOW)
+        except Exception:
+            logger.exception("Error disabling IBT-2 enable pins")
         try:
             self.sensor.cleanup()
         except Exception:
             logger.exception("Error cleaning up sensor")
-        GPIO.cleanup([self.PWM_PIN, self.RELAY_K1_PIN, self.RELAY_K2_PIN])
+        GPIO.cleanup([self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN])
 
     def __enter__(self):
         return self
