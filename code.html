@@ -295,14 +295,7 @@
 <div class="absolute inset-0" id="graph-points">
 </div>
 </div>
-<div class="flex justify-between font-data-mono text-sm text-on-surface-variant pt-md border-t border-outline-variant/30">
-<span class="">00:00</span>
-<span class="">04:00</span>
-<span class="">08:00</span>
-<span class="">12:00</span>
-<span class="">16:00</span>
-<span class="">20:00</span>
-<span class="">24:00</span>
+<div class="flex justify-between font-data-mono text-sm text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
 </div>
 </div>
 <button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
@@ -504,6 +497,8 @@
   // resets so the next LOW event pops the modal again.
   var waterWasLow          = false; // for edge-detecting a fresh LOW event
   var waterWarningDismissed = false;
+  var waterAlarmIntervalId  = null;  // setInterval id for the repeating alarm
+  var WATER_ALARM_INTERVAL_MS = 4000; // how often the alarm re-sounds while LOW
   var audioCtx = null;
 
   function ensureAudioContext() {
@@ -548,6 +543,24 @@
     }
   }
 
+  // Keeps re-sounding the alert every WATER_ALARM_INTERVAL_MS for as long
+  // as water stays LOW -- an actual ongoing alarm, not a single beep you
+  // could miss. This runs independently of whether the modal has been
+  // dismissed: closing the popup declutters the screen, it doesn't mean
+  // the underlying low-water condition (or the noise about it) goes away.
+  function startWaterAlarm() {
+    if (waterAlarmIntervalId !== null) return; // already running
+    playWaterWarningSound();
+    waterAlarmIntervalId = setInterval(playWaterWarningSound, WATER_ALARM_INTERVAL_MS);
+  }
+
+  function stopWaterAlarm() {
+    if (waterAlarmIntervalId !== null) {
+      clearInterval(waterAlarmIntervalId);
+      waterAlarmIntervalId = null;
+    }
+  }
+
   function refreshWaterUi(isLow) {
     if (elWaterTank)  elWaterTank.classList.toggle("water-low-alert", isLow);
     var showModal = isLow && !waterWarningDismissed;
@@ -559,15 +572,18 @@
   function setWaterWarning(isLow) {
     if (isLow && !waterWasLow) {
       // Rising edge: a fresh LOW event just started -- always show the
-      // modal again (even if a previous event had been dismissed) and
-      // sound the alert.
+      // modal again (even if a previous event had been dismissed).
       waterWarningDismissed = false;
-      playWaterWarningSound();
     } else if (!isLow) {
       // Cleared -- reset dismissal so the next LOW event starts fresh.
       waterWarningDismissed = false;
     }
     waterWasLow = isLow;
+    if (isLow) {
+      startWaterAlarm();
+    } else {
+      stopWaterAlarm();
+    }
     refreshWaterUi(isLow);
   }
 
@@ -866,7 +882,17 @@
     var d = new Date(p.ts + "Z");
     var time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     var date = d.toLocaleDateString([], { month: "short", day: "numeric" });
-    return date + "  " + time + "  —  " + p.temp + " °C";
+    var parts = [date + "  " + time];
+    if (p.temp !== null && p.temp !== undefined) {
+      parts.push(p.temp.toFixed(1) + " °C");
+    }
+    if (p.humidity !== null && p.humidity !== undefined) {
+      parts.push(p.humidity.toFixed(1) + "% RH");
+    }
+    if (p.co2 !== null && p.co2 !== undefined) {
+      parts.push(Math.round(p.co2) + " ppm CO2");
+    }
+    return parts.join("  —  ");
   }
 
   function plotHistory(points) {
@@ -940,10 +966,44 @@
     });
   }
 
-  fetch("/api/history?hours=24")
-    .then(function (r) { return r.json(); })
-    .then(function (data) { plotHistory(data.points); })
-    .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
+  var elGraphAxis = document.getElementById("graph-axis-labels");
+
+  // Labels the axis with the last 7 calendar days (oldest -> today) to
+  // match the week-long window being plotted, instead of a fixed 24h
+  // 00:00-24:00 scale.
+  function updateGraphAxisLabels() {
+    if (!elGraphAxis) return;
+    var today = new Date();
+    var html = "";
+    for (var i = 6; i >= 0; i--) {
+      var d = new Date(today.getTime() - i * 24 * 60 * 60 * 1000);
+      var label = i === 0
+        ? "Today"
+        : d.toLocaleDateString([], { weekday: "short" });
+      html += "<span>" + label + "</span>";
+    }
+    elGraphAxis.innerHTML = html;
+  }
+
+  // Pulls a week of history (server aggregates it into one point every 5
+  // minutes -- see HISTORY_BUCKET_SECONDS in app.py) and redraws the
+  // graph. Called once on load, then re-run on a timer so new 5-minute
+  // buckets show up without needing a page refresh.
+  var HISTORY_HOURS = 24 * 7; // 1 week
+  function loadHistory() {
+    fetch("/api/history?hours=" + HISTORY_HOURS)
+      .then(function (r) { return r.json(); })
+      .then(function (data) { plotHistory(data.points); })
+      .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
+  }
+
+  updateGraphAxisLabels();
+  loadHistory();
+  var HISTORY_REFRESH_MS = 5 * 60 * 1000; // 5 minutes -- matches the bucket size
+  setInterval(function () {
+    updateGraphAxisLabels(); // cheap; keeps "Today" correct across midnight
+    loadHistory();
+  }, HISTORY_REFRESH_MS);
 
   var elIconPlay    = document.getElementById("icon-play");
   var graphCard     = document.getElementById("btn-play").closest("section");

@@ -286,28 +286,53 @@ def api_pulse():
     return jsonify({"sensors": sensors})
 
 
+HISTORY_DEFAULT_HOURS  = 24 * 7       # show a week by default
+HISTORY_MAX_HOURS      = RETENTION_DAYS * 24
+HISTORY_BUCKET_SECONDS = 300          # 5 minutes -- one aggregated point per bucket
+
+
 @app.route("/api/history")
 def api_history():
     try:
-        hours = min(int(request.args.get("hours", 24)), 744)
+        hours = min(int(request.args.get("hours", HISTORY_DEFAULT_HOURS)), HISTORY_MAX_HOURS)
     except ValueError:
-        hours = 24
+        hours = HISTORY_DEFAULT_HOURS
     cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
     try:
         with get_db() as conn:
+            # Raw readings land in the DB every POLL_INTERVAL (5s), so a
+            # week of history is ~120k rows -- too dense/heavy to hand the
+            # frontend directly. Bucket them into fixed 5-minute windows
+            # and average each bucket instead: one real point every 5
+            # minutes, over however wide a window is requested (up to a
+            # week by default), regardless of how many raw rows exist.
+            # `water` is a categorical string ("OK"/"LOW"/"FULL"), not
+            # something you can average, and the graph doesn't currently
+            # plot it, so it's left out of the aggregated response.
             rows = conn.execute(
-                "SELECT ts, temp, humidity, co2, water FROM readings "
-                "WHERE ts >= ? ORDER BY ts ASC", (cutoff,)
+                """
+                SELECT
+                    strftime(
+                        '%Y-%m-%dT%H:%M:%S',
+                        (CAST(strftime('%s', ts) AS INTEGER) / ?) * ?,
+                        'unixepoch'
+                    ) AS bucket_ts,
+                    AVG(temp)     AS temp,
+                    AVG(humidity) AS humidity,
+                    AVG(co2)      AS co2
+                FROM readings
+                WHERE ts >= ?
+                GROUP BY bucket_ts
+                ORDER BY bucket_ts ASC
+                """,
+                (HISTORY_BUCKET_SECONDS, HISTORY_BUCKET_SECONDS, cutoff),
             ).fetchall()
     except Exception as exc:
         log.error("DB history error: %s", exc)
         return jsonify({"points": []}), 500
-    total = len(rows)
-    if total > 200:
-        rows = [rows[int(i * total / 200)] for i in range(200)]
     return jsonify({"points": [
-        {"ts": r["ts"], "temp": r["temp"], "humidity": r["humidity"],
-         "co2": r["co2"], "water": r["water"]} for r in rows
+        {"ts": r["bucket_ts"], "temp": r["temp"], "humidity": r["humidity"],
+         "co2": r["co2"]} for r in rows
     ]})
 
 
