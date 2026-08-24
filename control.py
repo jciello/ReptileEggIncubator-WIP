@@ -56,6 +56,11 @@ class Control:
     DEFAULT_TEMP_MIN = 0.0
     DEFAULT_TEMP_MAX = 50.0
 
+    # How often to log a "still alive" status line even when the drive
+    # state (idle/heating/cooling) hasn't changed -- state *transitions*
+    # are always logged immediately regardless of this.
+    STATUS_LOG_INTERVAL_S = 30.0
+
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX):
         GPIO.setmode(GPIO.BCM)
@@ -98,6 +103,20 @@ class Control:
         self._stop_event = threading.Event()
         self._loop_thread = None
 
+        # Tracks the last logged drive state ("IDLE"/"HEATING"/"COOLING")
+        # and when we last emitted a status line, so regulate_temp() can
+        # log immediately on any change plus a periodic snapshot
+        # otherwise -- see _log_drive_status().
+        self._last_drive_state = "IDLE"
+        self._last_status_log_time = 0.0
+
+        logger.info(
+            "Peltier control initialized: target=%.1fC range=[%.1f, %.1f]C "
+            "max_duty=%.0f%%",
+            self.target_temperature, self.temp_min, self.temp_max,
+            self.MAX_DUTY_CYCLE,
+        )
+
     # --- Public control API -------------------------------------------------
 
     def change_temp(self, new_temp):
@@ -137,19 +156,68 @@ class Control:
         Reads the current temperature, updates the PID controller, and drives
         the IBT-2's RPWM/LPWM channels accordingly. Safe to call directly
         (e.g. from your own loop) or let start()/stop() run it for you.
+
+        Also logs whether the Peltier is actually idle, heating, or
+        cooling (with duty cycle + temperature error) so you can confirm
+        from the logs alone that it's working and which direction it's
+        driving, without needing to watch it run live.
         """
         current_temp = self.sensor.get_temperature()
 
         with self._lock:
             self.pid.update(current_temp)
             output = self.pid.output
+            target = self.target_temperature
 
         if output > 0:
-            self._drive_heating(output)
+            duty_cycle = self._drive_heating(output)
+            state = "HEATING"
         elif output < 0:
-            self._drive_cooling(output)
+            duty_cycle = self._drive_cooling(output)
+            state = "COOLING"
         else:
             self._outputs_off()
+            duty_cycle = 0.0
+            state = "IDLE"
+
+        self._log_drive_status(state, duty_cycle, current_temp, target)
+
+    def _log_drive_status(self, state, duty_cycle, current_temp, target):
+        """
+        Logs an immediate line the moment the drive state changes
+        (idle <-> heating <-> cooling), and otherwise a periodic "still
+        alive" snapshot every STATUS_LOG_INTERVAL_S even with no change --
+        so a silent log doesn't get mistaken for a dead control loop.
+        """
+        now = time.time()
+
+        if current_temp is None:
+            # No real temperature reading -- the PID is running blind.
+            # Worth flagging loudly regardless of the throttle, since this
+            # means nothing it's doing right now is actually meaningful.
+            logger.warning(
+                "Peltier control: no temperature reading available -- "
+                "PID is running blind (state=%s, target=%.1fC)",
+                state, target,
+            )
+            return
+
+        changed = state != self._last_drive_state
+        due = (now - self._last_status_log_time) >= self.STATUS_LOG_INTERVAL_S
+        if not (changed or due):
+            return
+
+        log_fn = logger.info
+        prefix = (
+            "Peltier state changed: %s -> %s" % (self._last_drive_state, state)
+            if changed else "Peltier status: %s" % state
+        )
+        log_fn(
+            "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%%",
+            prefix, current_temp, target, target - current_temp, duty_cycle,
+        )
+        self._last_drive_state = state
+        self._last_status_log_time = now
 
     def regulate_humidity(self, min_humidity, max_humidity):
         current_humidity = self.sensor.get_humidity()
@@ -172,12 +240,16 @@ class Control:
         self._stop_event.clear()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._loop_thread.start()
+        logger.info(
+            "Peltier control loop started (interval=%.1fs)", self.control_interval_s
+        )
 
     def stop(self):
         """Signal the background loop to stop and wait for it to exit."""
         self._stop_event.set()
         if self._loop_thread is not None:
             self._loop_thread.join(timeout=self.control_interval_s * 2)
+        logger.info("Peltier control loop stopped")
 
     def _run_loop(self):
         while not self._stop_event.is_set():
@@ -190,16 +262,18 @@ class Control:
     # --- Internal helpers ----------------------------------------------------
 
     def _drive_heating(self, output):
-        """PID output > 0 -> drive RPWM only, LPWM held at 0%."""
+        """PID output > 0 -> drive RPWM only, LPWM held at 0%. Returns the applied duty cycle."""
         duty_cycle = self._clamp_duty_cycle(output)
         self.lpwm.ChangeDutyCycle(0)
         self.rpwm.ChangeDutyCycle(duty_cycle)
+        return duty_cycle
 
     def _drive_cooling(self, output):
-        """PID output < 0 -> drive LPWM only, RPWM held at 0%."""
+        """PID output < 0 -> drive LPWM only, RPWM held at 0%. Returns the applied duty cycle."""
         duty_cycle = self._clamp_duty_cycle(abs(output))
         self.rpwm.ChangeDutyCycle(0)
         self.lpwm.ChangeDutyCycle(duty_cycle)
+        return duty_cycle
 
     def _outputs_off(self):
         """Zero both PWM channels -- no drive in either direction."""
