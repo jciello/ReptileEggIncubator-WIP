@@ -62,7 +62,16 @@ class Control:
     STATUS_LOG_INTERVAL_S = 30.0
 
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
-                 temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX):
+                 temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
+                 sensor=None):
+        """
+        sensor: an existing Sensor instance to reuse (e.g. the one app.py
+        already created for env/heartbeat polling). If omitted, Control
+        creates its own -- fine for standalone use, but do NOT do this
+        alongside app.py, since Sensor.__init__ sets up its own DHT22
+        pin, I2C bus, and heartbeat threads; two separate instances would
+        fight over the same physical hardware.
+        """
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
@@ -86,7 +95,11 @@ class Control:
 
         self._outputs_off()
 
-        self.sensor = Sensor()
+        # Only clean up the sensor in cleanup() if Control created it
+        # itself -- if it was handed a shared instance, whoever created
+        # that instance (e.g. app.py) owns its lifecycle.
+        self._owns_sensor = sensor is None
+        self.sensor = sensor if sensor is not None else Sensor()
 
         if temp_min > temp_max:
             raise ValueError(f"temp_min ({temp_min}) must be <= temp_max ({temp_max})")
@@ -301,10 +314,11 @@ class Control:
             GPIO.output(self.L_EN_PIN, GPIO.LOW)
         except Exception:
             logger.exception("Error disabling IBT-2 enable pins")
-        try:
-            self.sensor.cleanup()
-        except Exception:
-            logger.exception("Error cleaning up sensor")
+        if self._owns_sensor:
+            try:
+                self.sensor.cleanup()
+            except Exception:
+                logger.exception("Error cleaning up sensor")
         GPIO.cleanup([self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN])
 
     def __enter__(self):

@@ -5,6 +5,7 @@ sensor, 8x MAX30105 heartbeat sensors) to the Sensor class in sensor.py.
 Serves live data and history via REST API. Uses SQLite for persistence.
 """
 
+import atexit
 import logging
 import sqlite3
 import threading
@@ -15,6 +16,7 @@ from datetime import datetime, timedelta
 from flask import Flask, jsonify, request, send_from_directory
 
 from sensor import Sensor
+from control import Control
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -151,6 +153,13 @@ _state_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 sensor = Sensor()
 
+# Reuses `sensor` rather than letting Control create its own -- Sensor's
+# constructor sets up a DHT22 pin, an I2C bus, and heartbeat threads, so
+# two separate instances would fight over the same physical hardware.
+# Real target/limits get applied further down, once init_db() has run and
+# whatever's already saved in Settings can be loaded.
+control = Control(sensor=sensor)
+
 # ---------------------------------------------------------------------------
 # Background thread — env + pulse polling
 # ---------------------------------------------------------------------------
@@ -225,6 +234,36 @@ def _background_loop():
 # Startup
 # ---------------------------------------------------------------------------
 init_db()
+
+
+def _load_persisted_settings():
+    """Reads the settings table into a plain dict, or {} on any failure."""
+    try:
+        with get_db() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        return {r["key"]: r["value"] for r in rows}
+    except Exception:
+        log.exception("Failed to read persisted settings")
+        return {}
+
+
+# Seed the live Control instance with whatever's already saved in Settings
+# (falls back to Control's own class defaults if nothing's been saved
+# yet) -- without this it would silently keep targeting its hardcoded
+# 22.0C/[0,50] default forever, ignoring anything set from the dashboard
+# before the app was last restarted.
+_settings = _load_persisted_settings()
+try:
+    control.set_temperature_limits(
+        float(_settings.get("temp_min", control.temp_min)),
+        float(_settings.get("temp_max", control.temp_max)),
+    )
+    control.change_temp(float(_settings.get("setpoint", control.target_temperature)))
+except (TypeError, ValueError):
+    log.exception("Failed to apply persisted settings to Control -- using its defaults")
+
+control.start()
+atexit.register(control.cleanup)  # de-energize the Peltier + release GPIO on shutdown
 
 _env_thread = threading.Thread(target=_background_loop, daemon=True)
 _env_thread.start()
@@ -364,6 +403,21 @@ def save_settings():
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (key, str(value)),
                     )
+
+        # Apply temp-related changes to the live Control loop immediately
+        # -- without this, a saved setting only takes effect the next
+        # time the app happens to restart.
+        try:
+            if "temp_min" in data or "temp_max" in data:
+                control.set_temperature_limits(
+                    float(data.get("temp_min", control.temp_min)),
+                    float(data.get("temp_max", control.temp_max)),
+                )
+            if "setpoint" in data:
+                control.change_temp(float(data["setpoint"]))
+        except (TypeError, ValueError):
+            log.exception("Failed to apply updated settings to Control")
+
         return jsonify({"ok": True})
     except Exception as exc:
         log.error("DB settings write error: %s", exc)
