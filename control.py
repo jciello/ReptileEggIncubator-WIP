@@ -32,12 +32,44 @@ class Control:
       GND  -> Pi GND (shared ground)
       B+/B- -> Peltier supply rail (separate, higher-current PSU)
       M+/M- -> Peltier terminals
+
+    Four fans are switched through a 4-relay module (all 4 channels
+    used) rather than driven from the Pi directly, since the Pi's GPIOs
+    can't source enough current for fans. The relays are powered by
+    their own 12V 5A adapter -- entirely separate from the Pi and from
+    the Peltier's own supply rail.
+
+    4-relay module wiring (BCM numbering):
+      VCC  -> Pi 5V           (logic side -- powers the relay coils/optos)
+      GND  -> Pi GND          (shared reference; required for INx to work)
+      IN1  -> GPIO5  (pin 29) (fan 1)
+      IN2  -> GPIO6  (pin 31) (fan 2)
+      IN3  -> GPIO22 (pin 15) (fan 3)
+      IN4  -> GPIO27 (pin 13) (fan 4)
+
+    High-current side, per fan channel:
+      12V adapter (+) -> relay COM
+      relay NO        -> fan (+)
+      fan (-)         -> 12V adapter GND (common return, shared by all 4 fans)
+
+    Most cheap opto-isolated relay boards are active-LOW (a LOW signal on
+    INx closes that relay); see RELAY_ACTIVE_LOW below if yours isn't.
     """
 
     RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
     LPWM_PIN = 13   # GPIO13 (pin 33) -> IBT-2 LPWM (cooling direction)
     R_EN_PIN = 17   # GPIO17 (pin 11) -> IBT-2 R_EN (enable heating side)
     L_EN_PIN = 18   # GPIO18 (pin 12) -> IBT-2 L_EN (enable cooling side)
+
+    FAN1_RELAY_PIN = 5    # GPIO5  (pin 29) -> 4-relay module IN1 (fan 1)
+    FAN2_RELAY_PIN = 6    # GPIO6  (pin 31) -> 4-relay module IN2 (fan 2)
+    FAN3_RELAY_PIN = 22   # GPIO22 (pin 15) -> 4-relay module IN3 (fan 3)
+    FAN4_RELAY_PIN = 27   # GPIO27 (pin 13) -> 4-relay module IN4 (fan 4)
+    FAN_RELAY_PINS = (FAN1_RELAY_PIN, FAN2_RELAY_PIN, FAN3_RELAY_PIN, FAN4_RELAY_PIN)
+
+    # Flip to False if your specific relay board is active-HIGH instead
+    # (closes the relay on a HIGH signal rather than LOW).
+    RELAY_ACTIVE_LOW = True
 
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
@@ -79,6 +111,8 @@ class Control:
         GPIO.setup(self.LPWM_PIN, GPIO.OUT)
         GPIO.setup(self.R_EN_PIN, GPIO.OUT)
         GPIO.setup(self.L_EN_PIN, GPIO.OUT)
+        for pin in self.FAN_RELAY_PINS:
+            GPIO.setup(pin, GPIO.OUT)
 
         self.rpwm = GPIO.PWM(self.RPWM_PIN, self.PWM_FREQUENCY_HZ)
         self.lpwm = GPIO.PWM(self.LPWM_PIN, self.PWM_FREQUENCY_HZ)
@@ -94,6 +128,8 @@ class Control:
         GPIO.output(self.L_EN_PIN, GPIO.HIGH)
 
         self._outputs_off()
+        self._fans_on = False
+        self.fans_off()  # all 4 relays start de-energized
 
         # Only clean up the sensor in cleanup() if Control created it
         # itself -- if it was handed a shared instance, whoever created
@@ -193,6 +229,16 @@ class Control:
             duty_cycle = 0.0
             state = "IDLE"
 
+        # Fans run for as long as the Peltier is actively driven in
+        # either direction, off when idle. If you'd rather they run
+        # continuously (e.g. for constant air circulation regardless of
+        # whether the Peltier is actively working), call fans_on() once
+        # from start() instead and drop this.
+        if state == "IDLE":
+            self.fans_off()
+        else:
+            self.fans_on()
+
         self._log_drive_status(state, duty_cycle, current_temp, target)
 
     def _log_drive_status(self, state, duty_cycle, current_temp, target):
@@ -226,8 +272,9 @@ class Control:
             if changed else "Peltier status: %s" % state
         )
         log_fn(
-            "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%%",
+            "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% fans=%s",
             prefix, current_temp, target, target - current_temp, duty_cycle,
+            "ON" if self._fans_on else "OFF",
         )
         self._last_drive_state = state
         self._last_status_log_time = now
@@ -296,10 +343,38 @@ class Control:
     def _clamp_duty_cycle(self, value):
         return min(max(value, self.MIN_DUTY_CYCLE), self.MAX_DUTY_CYCLE)
 
+    def _set_relay(self, pin, energized):
+        """
+        Drives one channel of the 4-relay module. energized=True closes
+        the relay (fan powered on); False opens it (fan off). Respects
+        RELAY_ACTIVE_LOW so this behaves correctly regardless of which
+        polarity your specific relay board expects.
+        """
+        if self.RELAY_ACTIVE_LOW:
+            GPIO.output(pin, GPIO.LOW if energized else GPIO.HIGH)
+        else:
+            GPIO.output(pin, GPIO.HIGH if energized else GPIO.LOW)
+
+    def fans_on(self):
+        """Turns all 4 Peltier fans on (closes all 4 relay channels)."""
+        if not self._fans_on:
+            logger.info("Fans ON")
+        for pin in self.FAN_RELAY_PINS:
+            self._set_relay(pin, True)
+        self._fans_on = True
+
+    def fans_off(self):
+        """Turns all 4 Peltier fans off (opens all 4 relay channels)."""
+        if self._fans_on:
+            logger.info("Fans OFF")
+        for pin in self.FAN_RELAY_PINS:
+            self._set_relay(pin, False)
+        self._fans_on = False
+
     # --- Lifecycle -------------------------------------------------------------
 
     def cleanup(self):
-        """Stop the loop, kill both PWM channels, disable the H-bridge, and release GPIO + sensors."""
+        """Stop the loop, kill both PWM channels, disable the H-bridge, turn off the fans, and release GPIO + sensors."""
         self.stop()
         try:
             self.rpwm.ChangeDutyCycle(0)
@@ -314,12 +389,19 @@ class Control:
             GPIO.output(self.L_EN_PIN, GPIO.LOW)
         except Exception:
             logger.exception("Error disabling IBT-2 enable pins")
+        try:
+            self.fans_off()
+        except Exception:
+            logger.exception("Error turning off fans")
         if self._owns_sensor:
             try:
                 self.sensor.cleanup()
             except Exception:
                 logger.exception("Error cleaning up sensor")
-        GPIO.cleanup([self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN])
+        GPIO.cleanup([
+            self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
+            *self.FAN_RELAY_PINS,
+        ])
 
     def __enter__(self):
         return self
