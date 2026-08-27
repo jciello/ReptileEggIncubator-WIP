@@ -325,8 +325,8 @@ def api_pulse():
     return jsonify({"sensors": sensors})
 
 
-HISTORY_DEFAULT_HOURS  = 24 * 7       # show a week by default
-HISTORY_MAX_HOURS      = RETENTION_DAYS * 24
+HISTORY_DEFAULT_HOURS  = 24           # show the last 24 hours by default
+HISTORY_MAX_HOURS      = 24           # graph is capped at 24 hours of retention
 HISTORY_BUCKET_SECONDS = 300          # 5 minutes -- one aggregated point per bucket
 
 
@@ -339,12 +339,12 @@ def api_history():
     cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
     try:
         with get_db() as conn:
-            # Raw readings land in the DB every POLL_INTERVAL (5s), so a
-            # week of history is ~120k rows -- too dense/heavy to hand the
+            # Raw readings land in the DB every POLL_INTERVAL (5s), so even
+            # a 24-hour window is ~17k rows -- too dense/heavy to hand the
             # frontend directly. Bucket them into fixed 5-minute windows
             # and average each bucket instead: one real point every 5
-            # minutes, over however wide a window is requested (up to a
-            # week by default), regardless of how many raw rows exist.
+            # minutes, over the last 24 hours by default, regardless of
+            # how many raw rows exist.
             # `water` is a categorical string ("OK"/"LOW"/"FULL"), not
             # something you can average, and the graph doesn't currently
             # plot it, so it's left out of the aggregated response.

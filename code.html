@@ -295,7 +295,7 @@
 <div class="absolute inset-0" id="graph-points">
 </div>
 </div>
-<div class="flex justify-between font-data-mono text-sm text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
+<div class="flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
 </div>
 </div>
 <button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
@@ -968,28 +968,29 @@
 
   var elGraphAxis = document.getElementById("graph-axis-labels");
 
-  // Labels the axis with the last 7 calendar days (oldest -> today) to
-  // match the week-long window being plotted, instead of a fixed 24h
-  // 00:00-24:00 scale.
+  // Labels the axis with one mark per hour (oldest -> now), each snapped
+  // to the top of the hour, spanning the full rolling 24-hour window.
+  // This only changes the axis ticks -- the plotted dots still come from
+  // the 5-minute-bucketed data pulled by loadHistory() below.
   function updateGraphAxisLabels() {
     if (!elGraphAxis) return;
-    var today = new Date();
+    var now = new Date();
+    now.setMinutes(0, 0, 0); // snap to the top of the current hour so every label lands on :00
+    var STEP_HOURS = 1;
+    var STEPS = 24 / STEP_HOURS; // 25 labels total, 1 hour apart
     var html = "";
-    for (var i = 6; i >= 0; i--) {
-      var d = new Date(today.getTime() - i * 24 * 60 * 60 * 1000);
-      var label = i === 0
-        ? "Today"
-        : d.toLocaleDateString([], { weekday: "short" });
-      html += "<span>" + label + "</span>";
+    for (var i = STEPS; i >= 0; i--) {
+      var d = new Date(now.getTime() - i * STEP_HOURS * 60 * 60 * 1000);
+      html += "<span class=\"whitespace-nowrap\">" + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) + "</span>";
     }
     elGraphAxis.innerHTML = html;
   }
 
-  // Pulls a week of history (server aggregates it into one point every 5
-  // minutes -- see HISTORY_BUCKET_SECONDS in app.py) and redraws the
-  // graph. Called once on load, then re-run on a timer so new 5-minute
-  // buckets show up without needing a page refresh.
-  var HISTORY_HOURS = 24 * 7; // 1 week
+  // Pulls the last 24 hours of history (server aggregates it into one
+  // point every 5 minutes -- see HISTORY_BUCKET_SECONDS in app.py) and
+  // redraws the graph. Called once on load, then re-run on a timer so new
+  // 5-minute buckets show up without needing a page refresh.
+  var HISTORY_HOURS = 24; // rolling 24h window
   function loadHistory() {
     fetch("/api/history?hours=" + HISTORY_HOURS)
       .then(function (r) { return r.json(); })
@@ -1001,7 +1002,7 @@
   loadHistory();
   var HISTORY_REFRESH_MS = 5 * 60 * 1000; // 5 minutes -- matches the bucket size
   setInterval(function () {
-    updateGraphAxisLabels(); // cheap; keeps "Today" correct across midnight
+    updateGraphAxisLabels(); // cheap; keeps the hour labels aligned with "now"
     loadHistory();
   }, HISTORY_REFRESH_MS);
 
