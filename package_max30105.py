@@ -1,23 +1,5 @@
 """
-adafruit_max30105.py — local MAX30105 driver
----------------------------------------------
-There is no official or third-party CircuitPython package published under
-the name `adafruit_max30105` anywhere (Adafruit has never released a
-MAX30105 driver). The only real MAX30105 Python library on PyPI is
-Pimoroni's `max30105`, but it's a singleton module built for exactly one
-sensor on the main I2C bus — it can't be instantiated once per mux channel,
-which is what this project's 8-sensor PCA9548A/TCA9548A setup needs.
-
-This file fills that gap: a minimal driver exposing just the API surface
-sensor.py already calls — setup(), set_led_mode(), set_pulse_amplitude_red(),
-set_pulse_amplitude_ir(), and the .ir property — built on the standard
-adafruit_bus_device.I2CDevice wrapper, the same pattern every real Adafruit
-CircuitPython driver uses. Because it follows that convention, it works
-correctly when passed a TCA9548A/PCA9548A mux channel object (e.g.
-`mux[egg_id]`) exactly like any other Adafruit device driver would.
-
-Not a pip package — just drop this file in the same folder as sensor.py
-and `import adafruit_max30105` resolves to it automatically.
+package_max30105.py — local MAX30105 driver
 """
 
 import time
