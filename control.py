@@ -213,6 +213,22 @@ class Control:
         """
         current_temp = self.sensor.get_temperature()
 
+        if current_temp is None:
+            # sensor.get_temperature() returns None on a failed read (no
+            # DS18B20 found, bad checksum, etc). PID.update() has no
+            # None-guard of its own -- self.SetPoint - None raises
+            # TypeError immediately, which would otherwise bubble up,
+            # get caught by _run_loop()'s try/except, and skip this
+            # entire cycle silently. That left the Peltier AND the fans
+            # frozen at whatever they were doing on the last successful
+            # read -- including a stale "Fans ON" log that never updated
+            # again even though nothing was actually being driven anymore.
+            # Fail safe instead: everything off, and say so loudly.
+            self._outputs_off()
+            self.fans_off()
+            self._log_drive_status("IDLE", 0.0, None, self.target_temperature)
+            return
+
         with self._lock:
             self.pid.update(current_temp)
             output = self.pid.output
