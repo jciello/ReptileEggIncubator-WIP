@@ -69,7 +69,7 @@ class Control:
 
     # Flip to False if your specific relay board is active-HIGH instead
     # (closes the relay on a HIGH signal rather than LOW).
-    RELAY_ACTIVE_LOW = False
+    RELAY_ACTIVE_LOW = True
 
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
