@@ -1,5 +1,5 @@
 """
-adafruit_max30105.py — local MAX30105 driver
+package_max30105.py — local MAX30105 driver
 ---------------------------------------------
 There is no official or third-party CircuitPython package published under
 the name `adafruit_max30105` anywhere (Adafruit has never released a
