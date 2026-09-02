@@ -39,21 +39,37 @@ class Control:
     their own 12V 5A adapter -- entirely separate from the Pi and from
     the Peltier's own supply rail.
 
+    The 4 fans split into two independently-controlled groups:
+      - IN1/IN2: mounted on the Peltier's own heatsinks. Mirror its
+        drive state -- on whenever it's actively heating or cooling,
+        off when idle (see regulate_temp()).
+      - IN3/IN4: enclosure exhaust fans. Controlled independently based
+        on temperature/humidity thresholds (see _update_exhaust_fans()),
+        NOT tied to whatever the Peltier happens to be doing at that
+        instant -- e.g. they can run to vent excess humidity even while
+        the Peltier itself is idle.
+
     4-relay module wiring (BCM numbering):
       VCC  -> Pi 5V           (logic side -- powers the relay coils/optos)
       GND  -> Pi GND          (shared reference; required for INx to work)
-      IN1  -> GPIO5  (pin 29) (fan 1)
-      IN2  -> GPIO6  (pin 31) (fan 2)
-      IN3  -> GPIO22 (pin 15) (fan 3)
-      IN4  -> GPIO27 (pin 13) (fan 4)
+      IN1  -> GPIO5  (pin 29) (Peltier fan 1)
+      IN2  -> GPIO6  (pin 31) (Peltier fan 2)
+      IN3  -> GPIO22 (pin 15) (exhaust fan 1)
+      IN4  -> GPIO27 (pin 13) (exhaust fan 2)
 
     High-current side, per fan channel:
       12V adapter (+) -> relay COM
-      relay NO        -> fan (+)
+      relay NC        -> fan (+)   (NC, not NO -- fans are powered when
+                                     the relay is DE-energized; energizing
+                                     it breaks the connection and cuts
+                                     fan power. See peltier_fans_on()/
+                                     peltier_fans_off()/exhaust_fans_on()/
+                                     exhaust_fans_off().)
       fan (-)         -> 12V adapter GND (common return, shared by all 4 fans)
 
     Most cheap opto-isolated relay boards are active-LOW (a LOW signal on
-    INx closes that relay); see RELAY_ACTIVE_LOW below if yours isn't.
+    INx closes/energizes that relay); see RELAY_ACTIVE_LOW below if yours
+    isn't.
     """
 
     RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
@@ -61,11 +77,19 @@ class Control:
     R_EN_PIN = 17   # GPIO17 (pin 11) -> IBT-2 R_EN (enable heating side)
     L_EN_PIN = 18   # GPIO18 (pin 12) -> IBT-2 L_EN (enable cooling side)
 
-    FAN1_RELAY_PIN = 5    # GPIO5  (pin 29) -> 4-relay module IN1 (fan 1)
-    FAN2_RELAY_PIN = 6    # GPIO6  (pin 31) -> 4-relay module IN2 (fan 2)
-    FAN3_RELAY_PIN = 22   # GPIO22 (pin 15) -> 4-relay module IN3 (fan 3)
-    FAN4_RELAY_PIN = 27   # GPIO27 (pin 13) -> 4-relay module IN4 (fan 4)
-    FAN_RELAY_PINS = (FAN1_RELAY_PIN, FAN2_RELAY_PIN, FAN3_RELAY_PIN, FAN4_RELAY_PIN)
+    FAN1_RELAY_PIN = 5    # GPIO5  (pin 29) -> 4-relay module IN1 (Peltier fan 1)
+    FAN2_RELAY_PIN = 6    # GPIO6  (pin 31) -> 4-relay module IN2 (Peltier fan 2)
+    FAN3_RELAY_PIN = 22   # GPIO22 (pin 15) -> 4-relay module IN3 (exhaust fan 1)
+    FAN4_RELAY_PIN = 27   # GPIO27 (pin 13) -> 4-relay module IN4 (exhaust fan 2)
+
+    # IN1/IN2 sit on the Peltier's own heatsinks and mirror its drive
+    # state (see regulate_temp()). IN3/IN4 are enclosure exhaust fans,
+    # controlled independently based on temp/humidity thresholds (see
+    # _update_exhaust_fans()) -- they're NOT tied to whether the Peltier
+    # happens to be actively driving at that instant.
+    PELTIER_FAN_PINS = (FAN1_RELAY_PIN, FAN2_RELAY_PIN)
+    EXHAUST_FAN_PINS = (FAN3_RELAY_PIN, FAN4_RELAY_PIN)
+    FAN_RELAY_PINS = PELTIER_FAN_PINS + EXHAUST_FAN_PINS  # all 4, for setup/cleanup
 
     # Flip to False if your specific relay board is active-HIGH instead
     # (closes the relay on a HIGH signal rather than LOW).
@@ -93,9 +117,23 @@ class Control:
     # are always logged immediately regardless of this.
     STATUS_LOG_INTERVAL_S = 30.0
 
+    # Exhaust fans (IN3/IN4) are re-evaluated on this cadence rather than
+    # every single regulate_temp() cycle. DHT22 reads are slow and not
+    # meant to be polled faster than ~1-2s, and app.py's own background
+    # loop is already reading the same shared Sensor instance every 5s --
+    # checking humidity every control_interval_s (1s by default) on top
+    # of that would just make both readers more likely to collide on the
+    # same single-wire bus. 5s matches app.py's own poll cadence.
+    EXHAUST_CHECK_INTERVAL_S = 5.0
+
+    # No humidity ceiling until set_humidity_limits() is called with a
+    # real value from Settings -- None means exhaust fans only ever
+    # trigger off temp_max, not humidity, until that's wired up.
+    DEFAULT_HUMIDITY_MAX = None
+
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
-                 sensor=None):
+                 humidity_max=DEFAULT_HUMIDITY_MAX, sensor=None):
         """
         sensor: an existing Sensor instance to reuse (e.g. the one app.py
         already created for env/heartbeat polling). If omitted, Control
@@ -128,8 +166,11 @@ class Control:
         GPIO.output(self.L_EN_PIN, GPIO.HIGH)
 
         self._outputs_off()
-        self._fans_on = False
-        self.fans_off()  # all 4 relays start de-energized
+        self._peltier_fans_on = False
+        self._exhaust_fans_on = False
+        self.peltier_fans_off()  # both relays start de-energized (fans off, per NC wiring)
+        self.exhaust_fans_off()
+        self._last_exhaust_check_time = 0.0
 
         # Only clean up the sensor in cleanup() if Control created it
         # itself -- if it was handed a shared instance, whoever created
@@ -141,6 +182,7 @@ class Control:
             raise ValueError(f"temp_min ({temp_min}) must be <= temp_max ({temp_max})")
         self.temp_min = temp_min
         self.temp_max = temp_max
+        self.humidity_max = humidity_max
         self.target_temperature = min(max(target_temperature, temp_min), temp_max)
 
         # Tune P, I, D to your physical setup.
@@ -200,6 +242,16 @@ class Control:
             self.pid.SetPoint = clamped
             return clamped
 
+    def set_humidity_limits(self, humidity_max):
+        """
+        Updates the humidity ceiling used to trigger the exhaust fans
+        (IN3/IN4) -- e.g. from the humidity_max Settings field. Pass None
+        to disable humidity-based exhaust triggering entirely (exhaust
+        fans will then only ever respond to temp_max).
+        """
+        with self._lock:
+            self.humidity_max = humidity_max
+
     def regulate_temp(self):
         """
         Reads the current temperature, updates the PID controller, and drives
@@ -225,7 +277,7 @@ class Control:
             # again even though nothing was actually being driven anymore.
             # Fail safe instead: everything off, and say so loudly.
             self._outputs_off()
-            self.fans_off()
+            self.peltier_fans_off()
             self._log_drive_status("IDLE", 0.0, None, self.target_temperature)
             return
 
@@ -245,17 +297,49 @@ class Control:
             duty_cycle = 0.0
             state = "IDLE"
 
-        # Fans run for as long as the Peltier is actively driven in
-        # either direction, off when idle. If you'd rather they run
-        # continuously (e.g. for constant air circulation regardless of
-        # whether the Peltier is actively working), call fans_on() once
-        # from start() instead and drop this.
+        # Peltier heatsink fans (IN1/IN2) mirror its own drive state --
+        # on for as long as it's actively heating or cooling, off when
+        # idle. If you'd rather they run continuously regardless of
+        # Peltier state, call peltier_fans_on() once from start() instead
+        # and drop this.
         if state == "IDLE":
-            self.fans_off()
+            self.peltier_fans_off()
         else:
-            self.fans_on()
+            self.peltier_fans_on()
 
+        self._update_exhaust_fans(current_temp)
         self._log_drive_status(state, duty_cycle, current_temp, target)
+
+    def _update_exhaust_fans(self, current_temp):
+        """
+        Enclosure exhaust fans (IN3/IN4) -- independent of the Peltier
+        heatsink fans and of whatever state the Peltier itself is in.
+        Turns them on if EITHER current temperature exceeds temp_max OR
+        current humidity exceeds humidity_max (when set), off otherwise.
+
+        Throttled to EXHAUST_CHECK_INTERVAL_S rather than running every
+        regulate_temp() cycle, since it needs a humidity reading and the
+        DHT22 is slow, shared with app.py's own background poll on the
+        same Sensor instance, and not meant to be hammered every second.
+        """
+        now = time.time()
+        if now - self._last_exhaust_check_time < self.EXHAUST_CHECK_INTERVAL_S:
+            return
+        self._last_exhaust_check_time = now
+
+        current_humidity = self.sensor.get_humidity()
+
+        too_hot = current_temp is not None and current_temp > self.temp_max
+        too_humid = (
+            self.humidity_max is not None
+            and current_humidity is not None
+            and current_humidity > self.humidity_max
+        )
+
+        if too_hot or too_humid:
+            self.exhaust_fans_on()
+        else:
+            self.exhaust_fans_off()
 
     def _log_drive_status(self, state, duty_cycle, current_temp, target):
         """
@@ -288,16 +372,22 @@ class Control:
             if changed else "Peltier status: %s" % state
         )
         log_fn(
-            "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% fans=%s",
+            "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% "
+            "peltier_fans=%s exhaust_fans=%s",
             prefix, current_temp, target, target - current_temp, duty_cycle,
-            "ON" if self._fans_on else "OFF",
+            "ON" if self._peltier_fans_on else "OFF",
+            "ON" if self._exhaust_fans_on else "OFF",
         )
         self._last_drive_state = state
         self._last_status_log_time = now
 
     def regulate_humidity(self, min_humidity, max_humidity):
+        # The exhaust fans (IN3/IN4) are now actually wired up -- see
+        # _update_exhaust_fans(), called automatically from
+        # regulate_temp() on every control loop tick. This method is
+        # kept as a simple manual/external read; set_humidity_limits()
+        # is what actually feeds the live threshold.
         current_humidity = self.sensor.get_humidity()
-        # Hook up an exhaust fan / humidifier here if one gets added.
         return current_humidity
 
     def regulate_co2(self, max_co2):
@@ -361,31 +451,64 @@ class Control:
 
     def _set_relay(self, pin, energized):
         """
-        Drives one channel of the 4-relay module. energized=True closes
-        the relay (fan powered on); False opens it (fan off). Respects
-        RELAY_ACTIVE_LOW so this behaves correctly regardless of which
-        polarity your specific relay board expects.
+        Drives one channel of the 4-relay module's coil. energized=True
+        energizes the coil (switches COM from NC to NO); False
+        de-energizes it (COM rests on NC). This is purely about the
+        relay's electrical state -- whether that means a given fan is on
+        or off depends on which terminal (NO or NC) it's wired to; see
+        fans_on()/fans_off(). Respects RELAY_ACTIVE_LOW so this behaves
+        correctly regardless of which polarity your specific relay board
+        expects.
         """
         if self.RELAY_ACTIVE_LOW:
             GPIO.output(pin, GPIO.LOW if energized else GPIO.HIGH)
         else:
             GPIO.output(pin, GPIO.HIGH if energized else GPIO.LOW)
 
-    def fans_on(self):
-        """Turns all 4 Peltier fans on (closes all 4 relay channels)."""
-        if not self._fans_on:
-            logger.info("Fans ON")
-        for pin in self.FAN_RELAY_PINS:
-            self._set_relay(pin, True)
-        self._fans_on = True
+    def peltier_fans_on(self):
+        """
+        Turns the Peltier's heatsink fans (IN1/IN2) on. Fans are wired to
+        each relay's NC (normally closed) terminal, so they're powered
+        when the relay coil is de-energized -- this OPENS both relay
+        channels, not closes them.
+        """
+        if not self._peltier_fans_on:
+            logger.info("Peltier fans ON")
+        for pin in self.PELTIER_FAN_PINS:
+            self._set_relay(pin, False)  # de-energize -> NC contact makes -> fan powered
+        self._peltier_fans_on = True
 
-    def fans_off(self):
-        """Turns all 4 Peltier fans off (opens all 4 relay channels)."""
-        if self._fans_on:
-            logger.info("Fans OFF")
-        for pin in self.FAN_RELAY_PINS:
+    def peltier_fans_off(self):
+        """
+        Turns the Peltier's heatsink fans (IN1/IN2) off. Energizing the
+        relay breaks the NC contact, cutting fan power -- this CLOSES
+        both relay channels.
+        """
+        if self._peltier_fans_on:
+            logger.info("Peltier fans OFF")
+        for pin in self.PELTIER_FAN_PINS:
+            self._set_relay(pin, True)  # energize -> NC contact breaks -> fan off
+        self._peltier_fans_on = False
+
+    def exhaust_fans_on(self):
+        """
+        Turns the enclosure exhaust fans (IN3/IN4) on. Same NC wiring as
+        the Peltier fans -- de-energizing opens the relay and powers
+        the fan.
+        """
+        if not self._exhaust_fans_on:
+            logger.info("Exhaust fans ON")
+        for pin in self.EXHAUST_FAN_PINS:
             self._set_relay(pin, False)
-        self._fans_on = False
+        self._exhaust_fans_on = True
+
+    def exhaust_fans_off(self):
+        """Turns the enclosure exhaust fans (IN3/IN4) off."""
+        if self._exhaust_fans_on:
+            logger.info("Exhaust fans OFF")
+        for pin in self.EXHAUST_FAN_PINS:
+            self._set_relay(pin, True)
+        self._exhaust_fans_on = False
 
     # --- Lifecycle -------------------------------------------------------------
 
@@ -406,7 +529,8 @@ class Control:
         except Exception:
             logger.exception("Error disabling IBT-2 enable pins")
         try:
-            self.fans_off()
+            self.peltier_fans_off()
+            self.exhaust_fans_off()
         except Exception:
             logger.exception("Error turning off fans")
         if self._owns_sensor:
