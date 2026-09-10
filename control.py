@@ -74,9 +74,9 @@ class Control:
     isn't.
 
     Water top-up is handled by a single normally-closed solenoid valve on
-    the reservoir supply line, switched through its own relay channel
-    (separate from the 4-relay fan module above -- a 5th channel on that
-    same board works fine too, it's just wired independently here):
+    the reservoir supply line, switched through its own separate
+    single-channel relay module -- its own board, its own GPIO pin, not
+    one of the 4 channels on the fan relay module above:
 
       VCC  -> Pi 5V   (relay logic/opto side)
       GND  -> Pi GND  (shared reference)
