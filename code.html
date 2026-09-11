@@ -403,8 +403,42 @@
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
+  // --- Gauge status color (green = within optimal range, red = below/above) ---
+  // Same green/red pair used everywhere else in this dashboard for
+  // "good"/"bad" (sensor-connected LEDs, low-water alert), so a red gauge
+  // reads consistently with the rest of the UI.
+  var GAUGE_COLOR_OPTIMAL      = "#0d6016";
+  var GAUGE_COLOR_OUT_OF_RANGE = "#ba1a1a";
+  var GAUGE_SHADOW_OPTIMAL      = "drop-shadow(0 0 12px rgba(13,96,22,0.25))";
+  var GAUGE_SHADOW_OUT_OF_RANGE = "drop-shadow(0 0 12px rgba(186,26,26,0.25))";
+
+  function setGaugeStatusColor(arcEl, inRange) {
+    if (!arcEl) return;
+    arcEl.style.stroke  = inRange ? GAUGE_COLOR_OPTIMAL : GAUGE_COLOR_OUT_OF_RANGE;
+    arcEl.style.filter  = inRange ? GAUGE_SHADOW_OPTIMAL : GAUGE_SHADOW_OUT_OF_RANGE;
+  }
+
+  // A min/max that hasn't been configured yet (null) doesn't count against
+  // the reading -- same "None disables the check" convention the backend
+  // control loop uses for unset thresholds, rather than flashing every
+  // gauge red before Settings has ever been saved.
+  function isWithinRange(value, min, max) {
+    if (value === null || value === undefined || isNaN(value)) return true;
+    if (min !== null && min !== undefined && !isNaN(min) && value < min) return false;
+    if (max !== null && max !== undefined && !isNaN(max) && value > max) return false;
+    return true;
+  }
+
   // --- Water level → fill height ----------------------------------------
   var WATER_HEIGHTS = { OK: "65%", FULL: "95%", LOW: "10%" };
+
+  // Optimal-range thresholds for gauge coloring (see isWithinRange() /
+  // setGaugeStatusColor() above). null = not configured yet. temp's
+  // equivalent bounds are SETPOINT_MIN/SETPOINT_MAX, declared further
+  // down alongside the setpoint stepper since they serve double duty.
+  var humidityMin = null;
+  var humidityMax = null;
+  var co2Max      = null;
 
   // --- DOM references ---------------------------------------------------
   var elValTemp     = document.getElementById("val-temp");
@@ -498,7 +532,7 @@
   var waterWasLow          = false; // for edge-detecting a fresh LOW event
   var waterWarningDismissed = false;
   var waterAlarmIntervalId  = null;  // setInterval id for the repeating alarm
-  var WATER_ALARM_INTERVAL_MS = 4000; // how often the alarm re-sounds while LOW
+  var WATER_ALARM_INTERVAL_MS = 2500; // how often the alarm re-sounds while LOW (was 4000 -- shorter gap feels more urgent)
   var audioCtx = null;
 
   function ensureAudioContext() {
@@ -524,19 +558,28 @@
       if (!ctx) return;
       if (ctx.state === "suspended") ctx.resume();
       var now = ctx.currentTime;
-      // Two short beeps read as an "alert" rather than a single blip.
-      [0, 0.25].forEach(function (offset) {
+      // Four sharp square-wave beeps, alternating between two pitches --
+      // a siren-like warble rather than two polite sine chimes. Square
+      // wave (vs. the old sine) is intentionally harsh/buzzy, which reads
+      // as an alarm rather than a notification sound.
+      var BEEP_FREQS_HZ = [1046, 784, 1046, 784];
+      var BEEP_DURATION_S = 0.15;
+      var BEEP_GAP_S = 0.18;
+      var BEEP_PEAK_GAIN = 0.8; // was 0.3 -- much louder peak volume
+      BEEP_FREQS_HZ.forEach(function (freq, i) {
+        var offset = i * BEEP_GAP_S;
         var osc  = ctx.createOscillator();
         var gain = ctx.createGain();
-        osc.type = "sine";
-        osc.frequency.value = 880;
+        osc.type = "square";
+        osc.frequency.value = freq;
         gain.gain.setValueAtTime(0.0001, now + offset);
-        gain.gain.exponentialRampToValueAtTime(0.3, now + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.18);
+        // Faster attack (was 0.02s) for a sharper, more jarring onset.
+        gain.gain.exponentialRampToValueAtTime(BEEP_PEAK_GAIN, now + offset + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + BEEP_DURATION_S);
         osc.connect(gain);
         gain.connect(ctx.destination);
         osc.start(now + offset);
-        osc.stop(now + offset + 0.2);
+        osc.stop(now + offset + BEEP_DURATION_S + 0.02);
       });
     } catch (err) {
       console.warn("[incubator] Failed to play water warning sound:", err);
@@ -606,17 +649,20 @@
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
+      setGaugeStatusColor(elArcTemp, isWithinRange(data.temp, SETPOINT_MIN, SETPOINT_MAX));
       markSensorAlive("temp");
       markSensorAlive("graph");
     }
     if (data.co2 !== undefined && data.co2 !== null) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
+      setGaugeStatusColor(elArcCo2, isWithinRange(data.co2, null, co2Max));
       markSensorAlive("co2");
     }
     if (data.humidity !== undefined && data.humidity !== null) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
+      setGaugeStatusColor(elArcHumidity, isWithinRange(data.humidity, humidityMin, humidityMax));
       markSensorAlive("humidity");
     }
     if (data.water !== undefined && data.water !== null) {
@@ -724,12 +770,15 @@
       }
       if (s.humidity_min) {
         document.getElementById("hum-min").value = s.humidity_min;
+        humidityMin = parseFloat(s.humidity_min);
       }
       if (s.humidity_max) {
         document.getElementById("hum-max").value = s.humidity_max;
+        humidityMax = parseFloat(s.humidity_max);
       }
       if (s.co2_max) {
         document.getElementById("co2-max").value = s.co2_max;
+        co2Max = parseFloat(s.co2_max);
       }
       if (s.setpoint) {
         setpoint = parseInt(s.setpoint, 10);
@@ -814,6 +863,16 @@
 
     SETPOINT_MIN = tempMin;
     SETPOINT_MAX = tempMax;
+
+    // Keep the gauge coloring thresholds in sync with what's actually
+    // being saved, so a changed humidity/CO2 range takes effect on the
+    // gauges immediately rather than waiting for the next page load.
+    var humMinVal = parseFloat(humMinInput.value);
+    var humMaxVal = parseFloat(humMaxInput.value);
+    var co2MaxVal = parseFloat(co2MaxInput.value);
+    humidityMin = isNaN(humMinVal) ? null : humMinVal;
+    humidityMax = isNaN(humMaxVal) ? null : humMaxVal;
+    co2Max      = isNaN(co2MaxVal) ? null : co2MaxVal;
 
     var changed = false;
     if (setpoint < SETPOINT_MIN) { setpoint = SETPOINT_MIN; changed = true; }
