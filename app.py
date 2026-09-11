@@ -247,6 +247,21 @@ def _load_persisted_settings():
         return {}
 
 
+def _parse_optional_float(value):
+    """
+    Converts a settings value to float, treating None or an empty/blank
+    string as "not configured" (None) rather than a parse error --
+    humidity_min, humidity_max, and co2_max are all optional (Control's
+    own convention: None disables that particular check), unlike
+    temp_min/temp_max which Control always requires a real value for.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip() == "":
+        return None
+    return float(value)
+
+
 # Seed the live Control instance with whatever's already saved in Settings
 # (falls back to Control's own class defaults if nothing's been saved
 # yet) -- without this it would silently keep targeting its hardcoded
@@ -261,6 +276,24 @@ try:
     control.change_temp(float(_settings.get("setpoint", control.target_temperature)))
 except (TypeError, ValueError):
     log.exception("Failed to apply persisted settings to Control -- using its defaults")
+
+# Same idea for humidity_min/humidity_max (drives the water valve's
+# humidity-burst logic and the exhaust fans) and co2_max (exhaust fans)
+# -- previously only temp made it into the live Control loop, so a
+# saved humidity/CO2 range only ever affected the gauge coloring, not
+# what actually triggers the fans/valve, until the app was restarted.
+try:
+    control.set_humidity_limits(
+        _parse_optional_float(_settings.get("humidity_min")),
+        _parse_optional_float(_settings.get("humidity_max")),
+    )
+except (TypeError, ValueError):
+    log.exception("Failed to apply persisted humidity limits to Control -- using its defaults")
+
+try:
+    control.set_co2_limits(_parse_optional_float(_settings.get("co2_max")))
+except (TypeError, ValueError):
+    log.exception("Failed to apply persisted CO2 limit to Control -- using its default")
 
 control.start()
 atexit.register(control.cleanup)  # de-energize the Peltier + release GPIO on shutdown
@@ -404,15 +437,22 @@ def save_settings():
                         (key, str(value)),
                     )
 
-        # Apply temp-related changes to the live Control loop immediately
-        # -- without this, a saved setting only takes effect the next
-        # time the app happens to restart.
+        # Apply temp/humidity/CO2 changes to the live Control loop
+        # immediately -- without this a saved setting only takes effect
+        # the next time the app happens to restart.
         try:
             if "temp_min" in data or "temp_max" in data:
                 control.set_temperature_limits(
                     float(data.get("temp_min", control.temp_min)),
                     float(data.get("temp_max", control.temp_max)),
                 )
+            if "humidity_min" in data or "humidity_max" in data:
+                control.set_humidity_limits(
+                    _parse_optional_float(data.get("humidity_min", control.humidity_min)),
+                    _parse_optional_float(data.get("humidity_max", control.humidity_max)),
+                )
+            if "co2_max" in data:
+                control.set_co2_limits(_parse_optional_float(data.get("co2_max")))
             if "setpoint" in data:
                 control.change_temp(float(data["setpoint"]))
         except (TypeError, ValueError):
