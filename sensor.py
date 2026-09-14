@@ -397,104 +397,136 @@ class Sensor:
                     )
                     continue
 
-                if ir_raw == 0:
-                    # The driver returns 0 to mean "no new FIFO sample was
-                    # ready this poll", not a literal IR reading of zero.
-                    # Feeding that into the detector as a real sample was
-                    # forcing a reset() almost every cycle (0 is always
-                    # below TARGET_DC_THRESHOLD), which wiped dc/envelope
-                    # state constantly and kept the AGC ramp from ever
-                    # kicking in -- so LED power never came up enough to
-                    # register a finger/egg. Just skip this egg for now
-                    # and pick it up on the next poll instead.
-                    continue
+                # Everything below reads cleanly off ir_raw and pure Python
+                # state, EXCEPT the AGC amplitude write further down, which
+                # goes back out over I2C. An uncaught exception anywhere in
+                # this per-egg block used to be fatal to the *entire*
+                # background thread -- daemon=True means nothing restarts
+                # it, so one bad write here silently stopped heartbeat
+                # polling for every egg for the rest of the process's life
+                # (see the AGC try/except below for the specific case that
+                # actually happened). Wrapping the whole per-egg body is a
+                # blanket guard against that class of bug recurring
+                # somewhere else in here later.
+                try:
+                    if ir_raw == 0:
+                        # The driver returns 0 to mean "no new FIFO sample
+                        # was ready this poll", not a literal IR reading of
+                        # zero. Feeding that into the detector as a real
+                        # sample was forcing a reset() almost every cycle
+                        # (0 is always below TARGET_DC_THRESHOLD), which
+                        # wiped dc/envelope state constantly and kept the
+                        # AGC ramp from ever kicking in -- so LED power
+                        # never came up enough to register a finger/egg.
+                        # Just skip this egg for now and pick it up on the
+                        # next poll instead.
+                        continue
 
-                detector = self._pulse_detectors[egg_id]
-                beat = detector.update(ir_raw, now)
-                bpm = detector.bpm()
-                present = detector.target_present(ir_raw)
+                    detector = self._pulse_detectors[egg_id]
+                    beat = detector.update(ir_raw, now)
+                    bpm = detector.bpm()
+                    present = detector.target_present(ir_raw)
 
-                with self._heartbeat_lock:
-                    self._heartbeat_state[egg_id] = {
-                        "present":    present,
-                        "bpm":        round(bpm, 1) if bpm else None,
-                        "ir":         ir_raw,
-                        "quality_ok": detector.signal_quality_ok(),
-                    }
+                    with self._heartbeat_lock:
+                        self._heartbeat_state[egg_id] = {
+                            "present":    present,
+                            "bpm":        round(bpm, 1) if bpm else None,
+                            "ir":         ir_raw,
+                            "quality_ok": detector.signal_quality_ok(),
+                        }
+                        if beat:
+                            self._beat_flags[egg_id] = True
+
                     if beat:
-                        self._beat_flags[egg_id] = True
+                        # Fires exactly once per confirmed heartbeat -- if
+                        # you see these lines while your finger/egg is on
+                        # the sensor, the detector is genuinely finding a
+                        # pulse, not just flagging "present" from a steady
+                        # DC level.
+                        logger.info(
+                            "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
+                            "amplitude=%.0f  bpm=%s",
+                            egg_id, ir_raw, detector.dc or 0.0,
+                            detector.env_max - detector.env_min,
+                            f"{bpm:.1f}" if bpm else "warming up",
+                        )
 
-                if beat:
-                    # Fires exactly once per confirmed heartbeat -- if you
-                    # see these lines while your finger/egg is on the
-                    # sensor, the detector is genuinely finding a pulse,
-                    # not just flagging "present" from a steady DC level.
-                    logger.info(
-                        "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
-                        "amplitude=%.0f  bpm=%s",
-                        egg_id, ir_raw, detector.dc or 0.0,
-                        detector.env_max - detector.env_min,
-                        f"{bpm:.1f}" if bpm else "warming up",
-                    )
+                    if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
+                        self._last_debug_log[egg_id] = now
+                        logger.info(
+                            "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
+                            "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
+                            egg_id,
+                            ir_raw,
+                            f"{detector.dc:.0f}" if detector.dc is not None else "None",
+                            detector.env_max - detector.env_min,
+                            present,
+                            detector.signal_quality_ok(),
+                            self._red_amps[egg_id],
+                            self._ir_amps[egg_id],
+                        )
 
-                if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
-                    self._last_debug_log[egg_id] = now
-                    logger.info(
-                        "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
-                        "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
-                        egg_id,
-                        ir_raw,
-                        f"{detector.dc:.0f}" if detector.dc is not None else "None",
-                        detector.env_max - detector.env_min,
-                        present,
-                        detector.signal_quality_ok(),
-                        self._red_amps[egg_id],
-                        self._ir_amps[egg_id],
-                    )
-
-                # AGC
-                if (
-                    now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
-                    and detector.dc is not None
-                ):
-                    self._last_agc[egg_id] = now
-                    dc = detector.dc
-                    changed = False
+                    # AGC
                     if (
-                        dc > AGC_TARGET_DC + AGC_DC_DEADBAND
-                        and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
+                        now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
+                        and detector.dc is not None
                     ):
-                        self._ir_amps[egg_id] = max(
-                            LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
-                        )
-                        self._red_amps[egg_id] = max(
-                            LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
-                        )
-                        changed = True
-                    elif (
-                        dc < AGC_TARGET_DC - AGC_DC_DEADBAND
-                        and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
-                    ):
-                        self._ir_amps[egg_id] = min(
-                            LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
-                        )
-                        self._red_amps[egg_id] = min(
-                            LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
-                        )
-                        changed = True
-                    if changed:
-                        try:
-                            with self._i2c_lock:
-                                sensor_instance.set_pulse_amplitude_red(
-                                    self._red_amps[egg_id]
+                        self._last_agc[egg_id] = now
+                        dc = detector.dc
+                        changed = False
+                        if (
+                            dc > AGC_TARGET_DC + AGC_DC_DEADBAND
+                            and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
+                        ):
+                            self._ir_amps[egg_id] = max(
+                                LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
+                            )
+                            self._red_amps[egg_id] = max(
+                                LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
+                            )
+                            changed = True
+                        elif (
+                            dc < AGC_TARGET_DC - AGC_DC_DEADBAND
+                            and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
+                        ):
+                            self._ir_amps[egg_id] = min(
+                                LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
+                            )
+                            self._red_amps[egg_id] = min(
+                                LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
+                            )
+                            changed = True
+                        if changed:
+                            try:
+                                with self._i2c_lock:
+                                    sensor_instance.set_pulse_amplitude_red(
+                                        self._red_amps[egg_id]
+                                    )
+                                    sensor_instance.set_pulse_amplitude_ir(
+                                        self._ir_amps[egg_id]
+                                    )
+                            except AttributeError:
+                                # Some max30105 driver versions don't expose
+                                # these setters -- AGC just becomes a no-op.
+                                pass
+                            except Exception:
+                                # This is the one that actually happened: an
+                                # I2C hiccup (OSError, RuntimeError, etc.)
+                                # writing the new LED amplitude went uncaught
+                                # here, escaped the loop, and killed the
+                                # whole daemon _heartbeat_loop thread --
+                                # silently stopping heartbeat polling for
+                                # every egg for the rest of the process's
+                                # life. Log and skip; we'll just try again
+                                # next AGC_INTERVAL_SEC.
+                                logger.exception(
+                                    "Failed to update LED amplitude for egg #%d", egg_id
                                 )
-                                sensor_instance.set_pulse_amplitude_ir(
-                                    self._ir_amps[egg_id]
-                                )
-                        except AttributeError:
-                            # Some max30105 versions don't expose
-                            # these setters -- AGC just becomes a no-op.
-                            pass
+                except Exception:
+                    logger.exception(
+                        "Unexpected error processing egg #%d this cycle -- skipping",
+                        egg_id,
+                    )
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
