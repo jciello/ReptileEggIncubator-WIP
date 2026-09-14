@@ -56,13 +56,18 @@ HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
 # SCD40 sometimes isn't ready the instant the I2C bus comes up (needs a
 # brief settle time after power-on, and the Pi's I2C block has a known
-# clock-stretching weak spot that this sensor leans on) -- one transient
-# failure here used to permanently disable CO2 for the rest of the
-# session, since there was no retry. A couple of spaced-out attempts is
-# enough to ride out a boot-time hiccup without masking a genuinely
-# absent/dead sensor.
-SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up on CO2 for this session
+# clock-stretching weak spot that this sensor leans on) -- a couple of
+# spaced-out attempts at startup rides out a boot-time hiccup without
+# masking a genuinely absent/dead sensor.
+SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up at startup
 SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
+
+# If startup still exhausts all of the above, get_co2() retries once
+# every this many seconds from then on (see _maybe_reinit_scd40()) --
+# lets CO2 self-heal (e.g. once the sensor finishes an internal boot
+# routine it was still doing, or a wiring issue gets fixed) without
+# requiring the whole app to be restarted.
+SCD40_REINIT_INTERVAL_S = 60.0
 
 # --- Debugging ---------------------------------------------------------
 # When True, prints a running diagnostic line per egg (raw IR, DC baseline,
@@ -257,38 +262,8 @@ class Sensor:
             self.i2c = None
 
         if self.i2c is not None:
-            # SCD40 CO2 sensor sits on the main I2C line alongside the
-            # multiplexer. It can need a brief settle time right after
-            # the bus comes up, and a single transient hiccup here used
-            # to permanently disable CO2 for the rest of the session
-            # (nothing ever retried) -- so retry a few times, spaced out,
-            # before actually giving up on it.
-            for attempt in range(1, SCD40_INIT_MAX_ATTEMPTS + 1):
-                try:
-                    with self._i2c_lock:
-                        self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
-                        self.scd40.start_periodic_measurement()
-                    if attempt > 1:
-                        logger.info(
-                            "SCD40 initialized on attempt %d/%d",
-                            attempt, SCD40_INIT_MAX_ATTEMPTS,
-                        )
-                    break
-                except Exception:
-                    self.scd40 = None
-                    if attempt < SCD40_INIT_MAX_ATTEMPTS:
-                        logger.warning(
-                            "SCD40 init attempt %d/%d failed, retrying in %.1fs",
-                            attempt, SCD40_INIT_MAX_ATTEMPTS, SCD40_INIT_RETRY_DELAY_S,
-                            exc_info=True,
-                        )
-                        time.sleep(SCD40_INIT_RETRY_DELAY_S)
-                    else:
-                        logger.exception(
-                            "Failed to initialize SCD40 after %d attempts -- "
-                            "CO2 will read as unavailable for this session",
-                            SCD40_INIT_MAX_ATTEMPTS,
-                        )
+            self._init_scd40(attempts=SCD40_INIT_MAX_ATTEMPTS, delay_s=SCD40_INIT_RETRY_DELAY_S)
+        self._last_scd40_reinit_attempt = time.time()
 
         # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
@@ -422,104 +397,136 @@ class Sensor:
                     )
                     continue
 
-                if ir_raw == 0:
-                    # The driver returns 0 to mean "no new FIFO sample was
-                    # ready this poll", not a literal IR reading of zero.
-                    # Feeding that into the detector as a real sample was
-                    # forcing a reset() almost every cycle (0 is always
-                    # below TARGET_DC_THRESHOLD), which wiped dc/envelope
-                    # state constantly and kept the AGC ramp from ever
-                    # kicking in -- so LED power never came up enough to
-                    # register a finger/egg. Just skip this egg for now
-                    # and pick it up on the next poll instead.
-                    continue
+                # Everything below reads cleanly off ir_raw and pure Python
+                # state, EXCEPT the AGC amplitude write further down, which
+                # goes back out over I2C. An uncaught exception anywhere in
+                # this per-egg block used to be fatal to the *entire*
+                # background thread -- daemon=True means nothing restarts
+                # it, so one bad write here silently stopped heartbeat
+                # polling for every egg for the rest of the process's life
+                # (see the AGC try/except below for the specific case that
+                # actually happened). Wrapping the whole per-egg body is a
+                # blanket guard against that class of bug recurring
+                # somewhere else in here later.
+                try:
+                    if ir_raw == 0:
+                        # The driver returns 0 to mean "no new FIFO sample
+                        # was ready this poll", not a literal IR reading of
+                        # zero. Feeding that into the detector as a real
+                        # sample was forcing a reset() almost every cycle
+                        # (0 is always below TARGET_DC_THRESHOLD), which
+                        # wiped dc/envelope state constantly and kept the
+                        # AGC ramp from ever kicking in -- so LED power
+                        # never came up enough to register a finger/egg.
+                        # Just skip this egg for now and pick it up on the
+                        # next poll instead.
+                        continue
 
-                detector = self._pulse_detectors[egg_id]
-                beat = detector.update(ir_raw, now)
-                bpm = detector.bpm()
-                present = detector.target_present(ir_raw)
+                    detector = self._pulse_detectors[egg_id]
+                    beat = detector.update(ir_raw, now)
+                    bpm = detector.bpm()
+                    present = detector.target_present(ir_raw)
 
-                with self._heartbeat_lock:
-                    self._heartbeat_state[egg_id] = {
-                        "present":    present,
-                        "bpm":        round(bpm, 1) if bpm else None,
-                        "ir":         ir_raw,
-                        "quality_ok": detector.signal_quality_ok(),
-                    }
+                    with self._heartbeat_lock:
+                        self._heartbeat_state[egg_id] = {
+                            "present":    present,
+                            "bpm":        round(bpm, 1) if bpm else None,
+                            "ir":         ir_raw,
+                            "quality_ok": detector.signal_quality_ok(),
+                        }
+                        if beat:
+                            self._beat_flags[egg_id] = True
+
                     if beat:
-                        self._beat_flags[egg_id] = True
+                        # Fires exactly once per confirmed heartbeat -- if
+                        # you see these lines while your finger/egg is on
+                        # the sensor, the detector is genuinely finding a
+                        # pulse, not just flagging "present" from a steady
+                        # DC level.
+                        logger.info(
+                            "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
+                            "amplitude=%.0f  bpm=%s",
+                            egg_id, ir_raw, detector.dc or 0.0,
+                            detector.env_max - detector.env_min,
+                            f"{bpm:.1f}" if bpm else "warming up",
+                        )
 
-                if beat:
-                    # Fires exactly once per confirmed heartbeat -- if you
-                    # see these lines while your finger/egg is on the
-                    # sensor, the detector is genuinely finding a pulse,
-                    # not just flagging "present" from a steady DC level.
-                    logger.info(
-                        "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
-                        "amplitude=%.0f  bpm=%s",
-                        egg_id, ir_raw, detector.dc or 0.0,
-                        detector.env_max - detector.env_min,
-                        f"{bpm:.1f}" if bpm else "warming up",
-                    )
+                    if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
+                        self._last_debug_log[egg_id] = now
+                        logger.info(
+                            "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
+                            "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
+                            egg_id,
+                            ir_raw,
+                            f"{detector.dc:.0f}" if detector.dc is not None else "None",
+                            detector.env_max - detector.env_min,
+                            present,
+                            detector.signal_quality_ok(),
+                            self._red_amps[egg_id],
+                            self._ir_amps[egg_id],
+                        )
 
-                if DEBUG_HEARTBEAT and now - self._last_debug_log[egg_id] >= DEBUG_LOG_INTERVAL_SEC:
-                    self._last_debug_log[egg_id] = now
-                    logger.info(
-                        "[heartbeat] egg #%d  ir=%d  dc=%s  amplitude=%.0f  "
-                        "present=%s  quality_ok=%s  led(red=0x%02X ir=0x%02X)",
-                        egg_id,
-                        ir_raw,
-                        f"{detector.dc:.0f}" if detector.dc is not None else "None",
-                        detector.env_max - detector.env_min,
-                        present,
-                        detector.signal_quality_ok(),
-                        self._red_amps[egg_id],
-                        self._ir_amps[egg_id],
-                    )
-
-                # AGC
-                if (
-                    now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
-                    and detector.dc is not None
-                ):
-                    self._last_agc[egg_id] = now
-                    dc = detector.dc
-                    changed = False
+                    # AGC
                     if (
-                        dc > AGC_TARGET_DC + AGC_DC_DEADBAND
-                        and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
+                        now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
+                        and detector.dc is not None
                     ):
-                        self._ir_amps[egg_id] = max(
-                            LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
-                        )
-                        self._red_amps[egg_id] = max(
-                            LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
-                        )
-                        changed = True
-                    elif (
-                        dc < AGC_TARGET_DC - AGC_DC_DEADBAND
-                        and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
-                    ):
-                        self._ir_amps[egg_id] = min(
-                            LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
-                        )
-                        self._red_amps[egg_id] = min(
-                            LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
-                        )
-                        changed = True
-                    if changed:
-                        try:
-                            with self._i2c_lock:
-                                sensor_instance.set_pulse_amplitude_red(
-                                    self._red_amps[egg_id]
+                        self._last_agc[egg_id] = now
+                        dc = detector.dc
+                        changed = False
+                        if (
+                            dc > AGC_TARGET_DC + AGC_DC_DEADBAND
+                            and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
+                        ):
+                            self._ir_amps[egg_id] = max(
+                                LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
+                            )
+                            self._red_amps[egg_id] = max(
+                                LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
+                            )
+                            changed = True
+                        elif (
+                            dc < AGC_TARGET_DC - AGC_DC_DEADBAND
+                            and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
+                        ):
+                            self._ir_amps[egg_id] = min(
+                                LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
+                            )
+                            self._red_amps[egg_id] = min(
+                                LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
+                            )
+                            changed = True
+                        if changed:
+                            try:
+                                with self._i2c_lock:
+                                    sensor_instance.set_pulse_amplitude_red(
+                                        self._red_amps[egg_id]
+                                    )
+                                    sensor_instance.set_pulse_amplitude_ir(
+                                        self._ir_amps[egg_id]
+                                    )
+                            except AttributeError:
+                                # Some max30105 driver versions don't expose
+                                # these setters -- AGC just becomes a no-op.
+                                pass
+                            except Exception:
+                                # This is the one that actually happened: an
+                                # I2C hiccup (OSError, RuntimeError, etc.)
+                                # writing the new LED amplitude went uncaught
+                                # here, escaped the loop, and killed the
+                                # whole daemon _heartbeat_loop thread --
+                                # silently stopping heartbeat polling for
+                                # every egg for the rest of the process's
+                                # life. Log and skip; we'll just try again
+                                # next AGC_INTERVAL_SEC.
+                                logger.exception(
+                                    "Failed to update LED amplitude for egg #%d", egg_id
                                 )
-                                sensor_instance.set_pulse_amplitude_ir(
-                                    self._ir_amps[egg_id]
-                                )
-                        except AttributeError:
-                            # Some max30105 versions don't expose
-                            # these setters -- AGC just becomes a no-op.
-                            pass
+                except Exception:
+                    logger.exception(
+                        "Unexpected error processing egg #%d this cycle -- skipping",
+                        egg_id,
+                    )
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
@@ -565,16 +572,78 @@ class Sensor:
             logger.exception("Failed to read 1-Wire temperature")
             return None
 
+    def _init_scd40(self, attempts=1, delay_s=0.0):
+        """
+        (Re)initializes the SCD40, trying up to `attempts` times with
+        `delay_s` between them. Shared by __init__ (multiple spaced-out
+        attempts, to ride out the sensor's brief post-power-up settle
+        time) and _maybe_reinit_scd40() (a single attempt, since that's
+        already throttled to once every SCD40_REINIT_INTERVAL_S -- see
+        below). Sets self.scd40 on success, leaves/sets it to None on
+        failure. Returns True/False accordingly.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                with self._i2c_lock:
+                    self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
+                    self.scd40.start_periodic_measurement()
+                if attempt > 1:
+                    logger.info("SCD40 initialized on attempt %d/%d", attempt, attempts)
+                return True
+            except Exception:
+                self.scd40 = None
+                if attempt < attempts:
+                    logger.warning(
+                        "SCD40 init attempt %d/%d failed, retrying in %.1fs",
+                        attempt, attempts, delay_s, exc_info=True,
+                    )
+                    time.sleep(delay_s)
+                else:
+                    logger.exception("Failed to initialize SCD40 after %d attempt(s)", attempts)
+        return False
+
+    def _maybe_reinit_scd40(self):
+        """
+        Called from get_co2() whenever self.scd40 is None -- lets a
+        startup failure (or a later one -- see get_co2()) self-heal
+        without an app restart, by trying again in the background at
+        most once every SCD40_REINIT_INTERVAL_S. Throttled rather than
+        retried on every single get_co2() call, since each attempt
+        blocks for however long the I2C transaction takes to time out
+        against an unresponsive sensor, and get_co2() may be polled
+        every few seconds.
+        """
+        if self.i2c is None:
+            return
+        now = time.time()
+        if now - self._last_scd40_reinit_attempt < SCD40_REINIT_INTERVAL_S:
+            return
+        self._last_scd40_reinit_attempt = now
+        logger.info("Retrying SCD40 initialization...")
+        if self._init_scd40(attempts=1, delay_s=0.0):
+            logger.info("SCD40 recovered and reinitialized")
+
     def get_co2(self):
         """Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no reading is available."""
         if self.scd40 is None:
-            return None
+            self._maybe_reinit_scd40()
+            if self.scd40 is None:
+                return None
         try:
             with self._i2c_lock:
                 if self.scd40.data_ready:
                     return self.scd40.CO2
         except Exception:
             logger.exception("Failed to read CO2")
+            # NOT setting self.scd40 = None here (unlike a startup/init
+            # failure) -- a one-off read hiccup on a noisy bus is common
+            # and usually clears itself on the very next poll. Treating it
+            # as "fully dead" forced a full reinit cycle (which sends the
+            # sensor a stop_periodic_measurement() it didn't need) before
+            # CO2 could read again, throttled to once every
+            # SCD40_REINIT_INTERVAL_S -- turning one missed reading into
+            # up to a minute of no CO2 data at all. Let it just try again
+            # next poll instead.
         return None
 
     def get_heartbeat(self, egg_id):
