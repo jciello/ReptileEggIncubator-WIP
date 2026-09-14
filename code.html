@@ -433,12 +433,20 @@
   var WATER_HEIGHTS = { OK: "65%", FULL: "95%", LOW: "10%" };
 
   // Optimal-range thresholds for gauge coloring (see isWithinRange() /
-  // setGaugeStatusColor() above). null = not configured yet. temp's
-  // equivalent bounds are SETPOINT_MIN/SETPOINT_MAX, declared further
-  // down alongside the setpoint stepper since they serve double duty.
-  var humidityMin = null;
-  var humidityMax = null;
-  var co2Max      = null;
+  // setGaugeStatusColor() above). null = not configured yet -- the gauge
+  // stays uncolored/neutral until settings actually load, instead of
+  // flashing red against a placeholder range.
+  //
+  // tempRangeMin/Max are kept separate from SETPOINT_MIN/SETPOINT_MAX
+  // (declared further down): SETPOINT_MIN/MAX must stay numeric from the
+  // start because the setpoint +/- stepper clamps against them before
+  // settings has loaded, whereas the gauge coloring can safely wait.
+  // Both pairs are updated together whenever settings load or save.
+  var humidityMin  = null;
+  var humidityMax  = null;
+  var co2Max       = null;
+  var tempRangeMin = null;
+  var tempRangeMax = null;
 
   // --- DOM references ---------------------------------------------------
   var elValTemp     = document.getElementById("val-temp");
@@ -649,7 +657,7 @@
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
-      setGaugeStatusColor(elArcTemp, isWithinRange(data.temp, SETPOINT_MIN, SETPOINT_MAX));
+      setGaugeStatusColor(elArcTemp, isWithinRange(data.temp, tempRangeMin, tempRangeMax));
       markSensorAlive("temp");
       markSensorAlive("graph");
     }
@@ -762,10 +770,12 @@
       }
       if (s.temp_min) {
         SETPOINT_MIN = parseFloat(s.temp_min);
+        tempRangeMin = SETPOINT_MIN;
         document.getElementById("temp-min").value = s.temp_min;
       }
       if (s.temp_max) {
         SETPOINT_MAX = parseFloat(s.temp_max);
+        tempRangeMax = SETPOINT_MAX;
         document.getElementById("temp-max").value = s.temp_max;
       }
       if (s.humidity_min) {
@@ -863,6 +873,8 @@
 
     SETPOINT_MIN = tempMin;
     SETPOINT_MAX = tempMax;
+    tempRangeMin = tempMin;
+    tempRangeMax = tempMax;
 
     // Keep the gauge coloring thresholds in sync with what's actually
     // being saved, so a changed humidity/CO2 range takes effect on the
