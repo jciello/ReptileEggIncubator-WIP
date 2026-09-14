@@ -54,6 +54,16 @@ AGC_INTERVAL_SEC = 1.0
 
 HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
+# SCD40 sometimes isn't ready the instant the I2C bus comes up (needs a
+# brief settle time after power-on, and the Pi's I2C block has a known
+# clock-stretching weak spot that this sensor leans on) -- one transient
+# failure here used to permanently disable CO2 for the rest of the
+# session, since there was no retry. A couple of spaced-out attempts is
+# enough to ride out a boot-time hiccup without masking a genuinely
+# absent/dead sensor.
+SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up on CO2 for this session
+SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
+
 # --- Debugging ---------------------------------------------------------
 # When True, prints a running diagnostic line per egg (raw IR, DC baseline,
 # signal amplitude, present/quality flags, current LED power) plus an
@@ -203,21 +213,82 @@ class Sensor:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
+        # DHT22, DS18B20, and the HC-SR04 are each read from more than one
+        # thread too (app.py's background loop and control.py's control
+        # loop both call get_humidity()/get_temperature(), and both
+        # app.py and control.py's _update_water_valve() call get_water()
+        # on their own independent ~5s timers). Unlike the I2C devices,
+        # none of these have any Adafruit-library-level locking to fall
+        # back on -- DHT22 and the HC-SR04 are raw bit-banged GPIO timing
+        # loops that will corrupt each other if two threads hit them at
+        # once, and even the DS18B20's sysfs read can trigger overlapping
+        # conversions if two threads open it at the same moment. One lock
+        # per physical sensor keeps each of these to one reader at a time.
+        self._dht_lock      = threading.Lock()
+        self._onewire_lock  = threading.Lock()
+        self._water_lock    = threading.Lock()
+
         self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
 
         self._load_onewire_kernel_modules()
         self._check_onewire_devices()
 
+        # Single lock guarding every transaction on the shared I2C bus --
+        # the SCD40 (main line) and all 8 muxed MAX30105s sit on the same
+        # physical bus, and three different threads end up touching it:
+        # this class's own heartbeat thread (~50Hz), app.py's background
+        # poll thread (get_co2(), every 5s), and control.py's control
+        # loop (get_co2()/get_humidity() via _update_exhaust_fans(),
+        # also roughly every 5s on its own independent clock). The
+        # individual Adafruit drivers each lock around their own
+        # transactions internally, but nothing previously stopped e.g. a
+        # heartbeat read and a CO2 read from being issued back-to-back
+        # from two threads with no ordering guarantee at all. Grabbing
+        # this lock around every I2C call below makes that explicit and
+        # doesn't rely on library internals to get it right.
+        self._i2c_lock = threading.Lock()
+
         self.i2c = None
         self.scd40 = None
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
-            # SCD40 CO2 sensor sits on the main I2C line alongside the multiplexer
-            self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
-            self.scd40.start_periodic_measurement()
         except Exception:
-            logger.exception("Failed to initialize I2C bus / SCD40 sensor")
-            self.scd40 = None
+            logger.exception("Failed to initialize I2C bus")
+            self.i2c = None
+
+        if self.i2c is not None:
+            # SCD40 CO2 sensor sits on the main I2C line alongside the
+            # multiplexer. It can need a brief settle time right after
+            # the bus comes up, and a single transient hiccup here used
+            # to permanently disable CO2 for the rest of the session
+            # (nothing ever retried) -- so retry a few times, spaced out,
+            # before actually giving up on it.
+            for attempt in range(1, SCD40_INIT_MAX_ATTEMPTS + 1):
+                try:
+                    with self._i2c_lock:
+                        self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
+                        self.scd40.start_periodic_measurement()
+                    if attempt > 1:
+                        logger.info(
+                            "SCD40 initialized on attempt %d/%d",
+                            attempt, SCD40_INIT_MAX_ATTEMPTS,
+                        )
+                    break
+                except Exception:
+                    self.scd40 = None
+                    if attempt < SCD40_INIT_MAX_ATTEMPTS:
+                        logger.warning(
+                            "SCD40 init attempt %d/%d failed, retrying in %.1fs",
+                            attempt, SCD40_INIT_MAX_ATTEMPTS, SCD40_INIT_RETRY_DELAY_S,
+                            exc_info=True,
+                        )
+                        time.sleep(SCD40_INIT_RETRY_DELAY_S)
+                    else:
+                        logger.exception(
+                            "Failed to initialize SCD40 after %d attempts -- "
+                            "CO2 will read as unavailable for this session",
+                            SCD40_INIT_MAX_ATTEMPTS,
+                        )
 
         # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
@@ -306,23 +377,24 @@ class Sensor:
         same default address 0x70) to spread the 8 MAX30105 sensors across
         separate channels, avoiding I2C address conflicts.
         """
-        try:
-            mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
-        except Exception:
-            logger.exception("Multiplexer initialization failed")
-            return
-
-        for egg_id in range(self.NUM_EGGS):
-            channel_bus = mux[egg_id]
+        with self._i2c_lock:
             try:
-                sensor_instance = package_max30105.MAX30105(channel_bus)
-                sensor_instance.setup()
-                sensor_instance.set_led_mode(2)  # Red + IR
-                self.heartbeat_sensors[egg_id] = sensor_instance
-                logger.info("Mounted heartbeat sensor for egg #%d", egg_id)
+                mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
             except Exception:
-                logger.exception("Failed to mount heartbeat sensor for egg #%d", egg_id)
-                self.heartbeat_sensors[egg_id] = None
+                logger.exception("Multiplexer initialization failed")
+                return
+
+            for egg_id in range(self.NUM_EGGS):
+                channel_bus = mux[egg_id]
+                try:
+                    sensor_instance = package_max30105.MAX30105(channel_bus)
+                    sensor_instance.setup()
+                    sensor_instance.set_led_mode(2)  # Red + IR
+                    self.heartbeat_sensors[egg_id] = sensor_instance
+                    logger.info("Mounted heartbeat sensor for egg #%d", egg_id)
+                except Exception:
+                    logger.exception("Failed to mount heartbeat sensor for egg #%d", egg_id)
+                    self.heartbeat_sensors[egg_id] = None
 
     def _heartbeat_loop(self):
         """
@@ -342,7 +414,8 @@ class Sensor:
                     continue
 
                 try:
-                    ir_raw = sensor_instance.ir
+                    with self._i2c_lock:
+                        ir_raw = sensor_instance.ir
                 except Exception:
                     logger.exception(
                         "Failed to poll heartbeat sensor for egg #%d", egg_id
@@ -436,12 +509,13 @@ class Sensor:
                         changed = True
                     if changed:
                         try:
-                            sensor_instance.set_pulse_amplitude_red(
-                                self._red_amps[egg_id]
-                            )
-                            sensor_instance.set_pulse_amplitude_ir(
-                                self._ir_amps[egg_id]
-                            )
+                            with self._i2c_lock:
+                                sensor_instance.set_pulse_amplitude_red(
+                                    self._red_amps[egg_id]
+                                )
+                                sensor_instance.set_pulse_amplitude_ir(
+                                    self._ir_amps[egg_id]
+                                )
                         except AttributeError:
                             # Some max30105 versions don't expose
                             # these setters -- AGC just becomes a no-op.
@@ -452,7 +526,8 @@ class Sensor:
     def get_humidity(self):
         """Reads DHT22 humidity sensor. Returns None if no reading is available."""
         try:
-            humidity = self.dht_sensor.humidity
+            with self._dht_lock:
+                humidity = self.dht_sensor.humidity
             return humidity if humidity is not None else None
         except RuntimeError as exc:
             # DHT22 misses reads fairly often -- this is expected/normal,
@@ -468,23 +543,24 @@ class Sensor:
     def get_temperature(self):
         """Reads DS18B20 1-Wire temperature sensor. Returns None if no reading is available."""
         try:
-            device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
-            if not device_folders:
-                return None
-            device_file = device_folders[0] + "/w1_slave"
+            with self._onewire_lock:
+                device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
+                if not device_folders:
+                    return None
+                device_file = device_folders[0] + "/w1_slave"
 
-            with open(device_file, "r") as f:
-                lines = f.readlines()
+                with open(device_file, "r") as f:
+                    lines = f.readlines()
 
-            if len(lines) < 2 or lines[0].strip()[-3:] != "YES":
-                return None
+                if len(lines) < 2 or lines[0].strip()[-3:] != "YES":
+                    return None
 
-            equals_pos = lines[1].find("t=")
-            if equals_pos == -1:
-                return None
+                equals_pos = lines[1].find("t=")
+                if equals_pos == -1:
+                    return None
 
-            temp_string = lines[1][equals_pos + 2:]
-            return float(temp_string) / 1000.0
+                temp_string = lines[1][equals_pos + 2:]
+                return float(temp_string) / 1000.0
         except Exception:
             logger.exception("Failed to read 1-Wire temperature")
             return None
@@ -494,8 +570,9 @@ class Sensor:
         if self.scd40 is None:
             return None
         try:
-            if self.scd40.data_ready:
-                return self.scd40.CO2
+            with self._i2c_lock:
+                if self.scd40.data_ready:
+                    return self.scd40.CO2
         except Exception:
             logger.exception("Failed to read CO2")
         return None
@@ -515,7 +592,8 @@ class Sensor:
             return 0
 
         try:
-            return sensor_instance.ir
+            with self._i2c_lock:
+                return sensor_instance.ir
         except Exception:
             logger.exception("Failed to read heartbeat sensor for egg #%d", egg_id)
             return 0
@@ -600,7 +678,8 @@ class Sensor:
         if not self._water_sensor_ready:
             return None
         try:
-            distance_cm = self._measure_water_distance_cm()
+            with self._water_lock:
+                distance_cm = self._measure_water_distance_cm()
         except Exception:
             logger.exception("Failed to read HC-SR04 water level sensor")
             return None
