@@ -371,6 +371,7 @@
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="hum-max" type="number" value="60"/>
 </div>
 </div>
+<div id="hum-error" class="hidden text-sm text-error font-label-caps"></div>
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">CO2 Max (ppm)</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="co2-max" type="number" value="1000"/>
@@ -706,8 +707,6 @@
   // =========================================================================
   var setpoint     = 20;
   var elSetpoint   = document.getElementById("val-setpoint");
-  var SETPOINT_MIN = 10;
-  var SETPOINT_MAX = 40;
   var optimalBand  = document.querySelector(".absolute.inset-x-0");
 
   // Temporary preset bounds baseline map. Adjust these numbers as you like later.
@@ -769,13 +768,13 @@
         document.getElementById("species-select").value = s.species;
       }
       if (s.temp_min) {
-        SETPOINT_MIN = parseFloat(s.temp_min);
-        tempRangeMin = SETPOINT_MIN;
+        tempRangeMin = parseFloat(s.temp_min);
+        tempRangeMin = tempRangeMin;
         document.getElementById("temp-min").value = s.temp_min;
       }
       if (s.temp_max) {
-        SETPOINT_MAX = parseFloat(s.temp_max);
-        tempRangeMax = SETPOINT_MAX;
+        tempRangeMax = parseFloat(s.temp_max);
+        tempRangeMax = tempRangeMax;
         document.getElementById("temp-max").value = s.temp_max;
       }
       if (s.humidity_min) {
@@ -795,8 +794,8 @@
       }
       
       // Enforce bounds on initial load
-      if (setpoint < SETPOINT_MIN) setpoint = SETPOINT_MIN;
-      if (setpoint > SETPOINT_MAX) setpoint = SETPOINT_MAX;
+      if (setpoint < tempRangeMin) setpoint = tempRangeMin;
+      if (setpoint > tempRangeMax) setpoint = tempRangeMax;
       elSetpoint.textContent = setpoint;
 
       if (s.temp_min && s.temp_max) {
@@ -808,18 +807,18 @@
     });
 
   document.getElementById("btn-setpoint-up").addEventListener("click", function () {
-    if (setpoint < SETPOINT_MAX) {
+    if (setpoint < tempRangeMax) {
       setpoint++;
-      if (setpoint > SETPOINT_MAX) setpoint = SETPOINT_MAX;
+      if (setpoint > tempRangeMax) setpoint = tempRangeMax;
       elSetpoint.textContent = setpoint;
       updateSetpointAPI();
     }
   });
 
   document.getElementById("btn-setpoint-down").addEventListener("click", function () {
-    if (setpoint > SETPOINT_MIN) {
+    if (setpoint > tempRangeMin) {
       setpoint--;
-      if (setpoint < SETPOINT_MIN) setpoint = SETPOINT_MIN;
+      if (setpoint < tempRangeMin) setpoint = tempRangeMin;
       elSetpoint.textContent = setpoint;
       updateSetpointAPI();
     }
@@ -827,6 +826,9 @@
 
   var TEMP_INPUT_MIN = 0;   
   var TEMP_INPUT_MAX = 50;  
+
+  var HUM_INPUT_MIN = 0;
+  var HUM_INPUT_MAX = 100;
 
   function showTempError(msg) {
     var el = document.getElementById("temp-error");
@@ -840,16 +842,28 @@
     }
   }
 
+  function showHumError(msg) {
+    var el = document.getElementById("hum-error");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
   document.getElementById("save-settings").addEventListener("click", function () {
     var speciesSelect = document.getElementById("species-select");
-    var minInput = document.getElementById("temp-min");
-    var maxInput = document.getElementById("temp-max");
+    var tempMinInput = document.getElementById("temp-min");
+    var tempMaxInput = document.getElementById("temp-max");
     var humMinInput = document.getElementById("hum-min");
     var humMaxInput = document.getElementById("hum-max");
     var co2MaxInput = document.getElementById("co2-max");
 
-    var rawMin = minInput.value.trim();
-    var rawMax = maxInput.value.trim();
+    var rawMin = tempMinInput.value.trim();
+    var rawMax = tempMaxInput.value.trim();
 
     var tempMin = parseFloat(rawMin);
     var tempMax = parseFloat(rawMax);
@@ -867,28 +881,51 @@
       return;
     }
 
-    minInput.value = tempMin;
-    maxInput.value = tempMax;
+    tempMinInput.value = tempMin;
+    tempMaxInput.value = tempMax;
     showTempError(null);
 
-    SETPOINT_MIN = tempMin;
-    SETPOINT_MAX = tempMax;
     tempRangeMin = tempMin;
     tempRangeMax = tempMax;
 
-    // Keep the gauge coloring thresholds in sync with what's actually
-    // being saved, so a changed humidity/CO2 range takes effect on the
-    // gauges immediately rather than waiting for the next page load.
-    var humMinVal = parseFloat(humMinInput.value);
-    var humMaxVal = parseFloat(humMaxInput.value);
+    // Humidity now follows the same validation as temperature: require
+    // numeric Min/Max, clamp to sane input bounds, and reject Min >= Max
+    // before it's allowed to reach the gauge thresholds or the API call.
+    var rawHumMin = humMinInput.value.trim();
+    var rawHumMax = humMaxInput.value.trim();
+
+    var humMin = parseFloat(rawHumMin);
+    var humMax = parseFloat(rawHumMax);
+
+    if (rawHumMin === "" || isNaN(humMin) || rawHumMax === "" || isNaN(humMax)) {
+      showHumError("Enter numeric values for both Min and Max humidity.");
+      return;
+    }
+
+    humMin = Math.min(Math.max(humMin, HUM_INPUT_MIN), HUM_INPUT_MAX);
+    humMax = Math.min(Math.max(humMax, HUM_INPUT_MIN), HUM_INPUT_MAX);
+
+    if (humMin >= humMax) {
+      showHumError("Min humidity must be lower than Max humidity.");
+      return;
+    }
+
+    humMinInput.value = humMin;
+    humMaxInput.value = humMax;
+    showHumError(null);
+
+    humidityMin = humMin;
+    humidityMax = humMax;
+
+    // Keep the gauge coloring threshold in sync with what's actually
+    // being saved, so a changed CO2 range takes effect on the gauge
+    // immediately rather than waiting for the next page load.
     var co2MaxVal = parseFloat(co2MaxInput.value);
-    humidityMin = isNaN(humMinVal) ? null : humMinVal;
-    humidityMax = isNaN(humMaxVal) ? null : humMaxVal;
-    co2Max      = isNaN(co2MaxVal) ? null : co2MaxVal;
+    co2Max = isNaN(co2MaxVal) ? null : co2MaxVal;
 
     var changed = false;
-    if (setpoint < SETPOINT_MIN) { setpoint = SETPOINT_MIN; changed = true; }
-    if (setpoint > SETPOINT_MAX) { setpoint = SETPOINT_MAX; changed = true; }
+    if (setpoint < tempRangeMin) { setpoint = tempRangeMin; changed = true; }
+    if (setpoint > tempRangeMax) { setpoint = tempRangeMax; changed = true; }
     if (changed) { elSetpoint.textContent = setpoint; }
 
     applyOptimalBand(tempMin, tempMax);
@@ -902,8 +939,8 @@
         setpoint:     String(setpoint),
         temp_min:     String(tempMin),
         temp_max:     String(tempMax),
-        humidity_min: humMinInput.value.trim(),
-        humidity_max: humMaxInput.value.trim(),
+        humidity_min: String(humMin),
+        humidity_max: String(humMax),
         co2_max:      co2MaxInput.value.trim()
       })
     }).catch(function (err) {
