@@ -56,13 +56,18 @@ HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
 # SCD40 sometimes isn't ready the instant the I2C bus comes up (needs a
 # brief settle time after power-on, and the Pi's I2C block has a known
-# clock-stretching weak spot that this sensor leans on) -- one transient
-# failure here used to permanently disable CO2 for the rest of the
-# session, since there was no retry. A couple of spaced-out attempts is
-# enough to ride out a boot-time hiccup without masking a genuinely
-# absent/dead sensor.
-SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up on CO2 for this session
+# clock-stretching weak spot that this sensor leans on) -- a couple of
+# spaced-out attempts at startup rides out a boot-time hiccup without
+# masking a genuinely absent/dead sensor.
+SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up at startup
 SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
+
+# If startup still exhausts all of the above, get_co2() retries once
+# every this many seconds from then on (see _maybe_reinit_scd40()) --
+# lets CO2 self-heal (e.g. once the sensor finishes an internal boot
+# routine it was still doing, or a wiring issue gets fixed) without
+# requiring the whole app to be restarted.
+SCD40_REINIT_INTERVAL_S = 60.0
 
 # --- Debugging ---------------------------------------------------------
 # When True, prints a running diagnostic line per egg (raw IR, DC baseline,
@@ -257,38 +262,8 @@ class Sensor:
             self.i2c = None
 
         if self.i2c is not None:
-            # SCD40 CO2 sensor sits on the main I2C line alongside the
-            # multiplexer. It can need a brief settle time right after
-            # the bus comes up, and a single transient hiccup here used
-            # to permanently disable CO2 for the rest of the session
-            # (nothing ever retried) -- so retry a few times, spaced out,
-            # before actually giving up on it.
-            for attempt in range(1, SCD40_INIT_MAX_ATTEMPTS + 1):
-                try:
-                    with self._i2c_lock:
-                        self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
-                        self.scd40.start_periodic_measurement()
-                    if attempt > 1:
-                        logger.info(
-                            "SCD40 initialized on attempt %d/%d",
-                            attempt, SCD40_INIT_MAX_ATTEMPTS,
-                        )
-                    break
-                except Exception:
-                    self.scd40 = None
-                    if attempt < SCD40_INIT_MAX_ATTEMPTS:
-                        logger.warning(
-                            "SCD40 init attempt %d/%d failed, retrying in %.1fs",
-                            attempt, SCD40_INIT_MAX_ATTEMPTS, SCD40_INIT_RETRY_DELAY_S,
-                            exc_info=True,
-                        )
-                        time.sleep(SCD40_INIT_RETRY_DELAY_S)
-                    else:
-                        logger.exception(
-                            "Failed to initialize SCD40 after %d attempts -- "
-                            "CO2 will read as unavailable for this session",
-                            SCD40_INIT_MAX_ATTEMPTS,
-                        )
+            self._init_scd40(attempts=SCD40_INIT_MAX_ATTEMPTS, delay_s=SCD40_INIT_RETRY_DELAY_S)
+        self._last_scd40_reinit_attempt = time.time()
 
         # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
@@ -565,16 +540,74 @@ class Sensor:
             logger.exception("Failed to read 1-Wire temperature")
             return None
 
+    def _init_scd40(self, attempts=1, delay_s=0.0):
+        """
+        (Re)initializes the SCD40, trying up to `attempts` times with
+        `delay_s` between them. Shared by __init__ (multiple spaced-out
+        attempts, to ride out the sensor's brief post-power-up settle
+        time) and _maybe_reinit_scd40() (a single attempt, since that's
+        already throttled to once every SCD40_REINIT_INTERVAL_S -- see
+        below). Sets self.scd40 on success, leaves/sets it to None on
+        failure. Returns True/False accordingly.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                with self._i2c_lock:
+                    self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
+                    self.scd40.start_periodic_measurement()
+                if attempt > 1:
+                    logger.info("SCD40 initialized on attempt %d/%d", attempt, attempts)
+                return True
+            except Exception:
+                self.scd40 = None
+                if attempt < attempts:
+                    logger.warning(
+                        "SCD40 init attempt %d/%d failed, retrying in %.1fs",
+                        attempt, attempts, delay_s, exc_info=True,
+                    )
+                    time.sleep(delay_s)
+                else:
+                    logger.exception("Failed to initialize SCD40 after %d attempt(s)", attempts)
+        return False
+
+    def _maybe_reinit_scd40(self):
+        """
+        Called from get_co2() whenever self.scd40 is None -- lets a
+        startup failure (or a later one -- see get_co2()) self-heal
+        without an app restart, by trying again in the background at
+        most once every SCD40_REINIT_INTERVAL_S. Throttled rather than
+        retried on every single get_co2() call, since each attempt
+        blocks for however long the I2C transaction takes to time out
+        against an unresponsive sensor, and get_co2() may be polled
+        every few seconds.
+        """
+        if self.i2c is None:
+            return
+        now = time.time()
+        if now - self._last_scd40_reinit_attempt < SCD40_REINIT_INTERVAL_S:
+            return
+        self._last_scd40_reinit_attempt = now
+        logger.info("Retrying SCD40 initialization...")
+        if self._init_scd40(attempts=1, delay_s=0.0):
+            logger.info("SCD40 recovered and reinitialized")
+
     def get_co2(self):
         """Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no reading is available."""
         if self.scd40 is None:
-            return None
+            self._maybe_reinit_scd40()
+            if self.scd40 is None:
+                return None
         try:
             with self._i2c_lock:
                 if self.scd40.data_ready:
                     return self.scd40.CO2
         except Exception:
             logger.exception("Failed to read CO2")
+            # Treat a read failure the same as an init failure -- fold it
+            # into the same throttled reinit path above, rather than
+            # silently retrying a possibly-wedged sensor on every single
+            # poll forever.
+            self.scd40 = None
         return None
 
     def get_heartbeat(self, egg_id):
