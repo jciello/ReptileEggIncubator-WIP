@@ -380,6 +380,16 @@ class Control:
             self._outputs_off()
             self.peltier_fans_off()
             self._log_drive_status("IDLE", 0.0, None, self.target_temperature)
+            # Exhaust fans and the water valve don't actually depend on a
+            # successful temperature read -- they key off humidity/CO2/
+            # water level (both already handle current_temp=None safely).
+            # Skipping them here used to mean a dead/disconnected DS18B20
+            # silently froze CO2 (and its retry-to-recover logic),
+            # humidity-driven venting, and water top-up right along with
+            # the temperature control -- three unrelated systems held
+            # hostage by one sensor.
+            self._update_exhaust_fans(current_temp)
+            self._update_water_valve()
             return
 
         with self._lock:
