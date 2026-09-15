@@ -295,7 +295,7 @@
 <div class="absolute inset-0" id="graph-points">
 </div>
 </div>
-<div class="flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
+<div class="hidden flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
 </div>
 </div>
 <button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
@@ -867,53 +867,57 @@
 
     var tempMin = parseFloat(rawMin);
     var tempMax = parseFloat(rawMax);
+    var tempValid = true;
 
     if (rawMin === "" || isNaN(tempMin) || rawMax === "" || isNaN(tempMax)) {
       showTempError("Enter numeric values for both Min and Max temperature.");
-      return;
+      tempValid = false;
+    } else {
+      tempMin = Math.min(Math.max(tempMin, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+      tempMax = Math.min(Math.max(tempMax, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
+
+      if (tempMin >= tempMax) {
+        showTempError("Min temperature must be lower than Max temperature.");
+        tempValid = false;
+      } else {
+        tempMinInput.value = tempMin;
+        tempMaxInput.value = tempMax;
+        showTempError(null);
+      }
     }
 
-    tempMin = Math.min(Math.max(tempMin, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
-    tempMax = Math.min(Math.max(tempMax, TEMP_INPUT_MIN), TEMP_INPUT_MAX);
-
-    if (tempMin >= tempMax) {
-      showTempError("Min temperature must be lower than Max temperature.");
-      return;
-    }
-
-    tempMinInput.value = tempMin;
-    tempMaxInput.value = tempMax;
-    showTempError(null);
-
-    tempRangeMin = tempMin;
-    tempRangeMax = tempMax;
-
-    // Humidity now follows the same validation as temperature: require
-    // numeric Min/Max, clamp to sane input bounds, and reject Min >= Max
-    // before it's allowed to reach the gauge thresholds or the API call.
+    // Humidity follows the same validation as temperature, but checked
+    // independently instead of being gated behind an early return -- that
+    // way an invalid Temp field can no longer hide a Humidity problem (or
+    // vice versa); both errors can show at the same time.
     var rawHumMin = humMinInput.value.trim();
     var rawHumMax = humMaxInput.value.trim();
 
     var humMin = parseFloat(rawHumMin);
     var humMax = parseFloat(rawHumMax);
+    var humValid = true;
 
     if (rawHumMin === "" || isNaN(humMin) || rawHumMax === "" || isNaN(humMax)) {
       showHumError("Enter numeric values for both Min and Max humidity.");
-      return;
+      humValid = false;
+    } else {
+      humMin = Math.min(Math.max(humMin, HUM_INPUT_MIN), HUM_INPUT_MAX);
+      humMax = Math.min(Math.max(humMax, HUM_INPUT_MIN), HUM_INPUT_MAX);
+
+      if (humMin >= humMax) {
+        showHumError("Min humidity must be lower than Max humidity.");
+        humValid = false;
+      } else {
+        humMinInput.value = humMin;
+        humMaxInput.value = humMax;
+        showHumError(null);
+      }
     }
 
-    humMin = Math.min(Math.max(humMin, HUM_INPUT_MIN), HUM_INPUT_MAX);
-    humMax = Math.min(Math.max(humMax, HUM_INPUT_MIN), HUM_INPUT_MAX);
+    if (!tempValid || !humValid) return;
 
-    if (humMin >= humMax) {
-      showHumError("Min humidity must be lower than Max humidity.");
-      return;
-    }
-
-    humMinInput.value = humMin;
-    humMaxInput.value = humMax;
-    showHumError(null);
-
+    tempRangeMin = tempMin;
+    tempRangeMax = tempMax;
     humidityMin = humMin;
     humidityMax = humMax;
 
@@ -1127,6 +1131,9 @@
     } else {
       graphCard.className = graphCard.dataset.origClass;
     }
+    // Axis labels are only legible with the extra room fullscreen gives --
+    // keep them hidden while the graph is minimized to its normal card size.
+    if (elGraphAxis) elGraphAxis.classList.toggle("hidden", !graphExpanded);
   });
 
   // =========================================================================
