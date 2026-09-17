@@ -1189,4 +1189,24 @@
 
 })();
 </script>
+
+<!-- TEMPORARY DEBUG READOUT -- delete once we know the real panel size.
+     Shows the live viewport/screen dimensions in the corner so we can
+     read them off a photo instead of guessing what the 5" panel
+     actually renders at. -->
+<div id="debug-viewport-size" style="position:fixed;bottom:4px;left:4px;z-index:9999;background:rgba(0,0,0,0.8);color:#0f0;font-family:monospace;font-size:14px;padding:4px 8px;border-radius:4px;pointer-events:none;white-space:nowrap;"></div>
+<script>
+(function () {
+  var el = document.getElementById("debug-viewport-size");
+  function update() {
+    if (!el) return;
+    el.textContent =
+      "viewport " + window.innerWidth + "x" + window.innerHeight +
+      "  screen " + window.screen.width + "x" + window.screen.height +
+      "  dpr " + window.devicePixelRatio;
+  }
+  update();
+  window.addEventListener("resize", update);
+})();
+</script>
 </body></html>
