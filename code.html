@@ -355,6 +355,12 @@
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-eggs" aria-label="Pulse sensors"></button>
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-tempctrl" aria-label="Temperature control"></button>
 </div>
+<button id="slide-prev" class="lg:hidden fixed left-2 top-1/2 -translate-y-1/2 z-40 w-9 h-9 rounded-full bg-surface-container-lowest/90 border border-outline-variant/50 shadow-md flex items-center justify-center text-on-surface-variant active:scale-90 transition-all" aria-label="Previous panel">
+<span class="material-symbols-outlined text-xl">chevron_left</span>
+</button>
+<button id="slide-next" class="lg:hidden fixed right-2 top-1/2 -translate-y-1/2 z-40 w-9 h-9 rounded-full bg-surface-container-lowest/90 border border-outline-variant/50 shadow-md flex items-center justify-center text-on-surface-variant active:scale-90 transition-all" aria-label="Next panel">
+<span class="material-symbols-outlined text-xl">chevron_right</span>
+</button>
 <div class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter" id="settings-modal" onclick="if(event.target === this) { this.classList.add('hidden'); }">
 <div class="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl w-full max-w-md sm:max-w-2xl max-h-full overflow-hidden flex flex-col" onclick="event.stopPropagation()">
 <div class="p-lg border-b border-outline-variant/30 flex justify-between items-center shrink-0">
@@ -1261,13 +1267,32 @@
     });
   });
 
+  function goToIndex(index) {
+    index = Math.max(0, Math.min(panels.length - 1, index));
+    var panel = panels[index];
+    if (!panel) return;
+    carousel.scrollTo({ left: panel.offsetLeft, behavior: "smooth" });
+    setActiveDot(index);
+  }
+
   dots.forEach(function (dot, i) {
     dot.addEventListener("click", function () {
-      var panel = panels[i];
-      if (!panel) return;
-      carousel.scrollTo({ left: panel.offsetLeft, behavior: "smooth" });
+      goToIndex(i);
     });
   });
+
+  var prevBtn = document.getElementById("slide-prev");
+  var nextBtn = document.getElementById("slide-next");
+  if (prevBtn) {
+    prevBtn.addEventListener("click", function () {
+      goToIndex(closestPanelIndex() - 1);
+    });
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener("click", function () {
+      goToIndex(closestPanelIndex() + 1);
+    });
+  }
 
   setActiveDot(0);
 })();
