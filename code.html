@@ -108,6 +108,22 @@
         #water-warning-badge {
             animation: water-badge-pulse 1.8s ease-in-out infinite;
         }
+
+        /* Mobile/RPi-touchscreen swipe carousel -- panels are stacked
+           side by side below the lg breakpoint and scroll-snapped; the
+           dots at the bottom show/track which panel is in view. */
+        #main-carousel {
+            -webkit-overflow-scrolling: touch;
+            scrollbar-width: none;
+        }
+        #main-carousel::-webkit-scrollbar {
+            display: none;
+        }
+        .slide-dot.active {
+            background-color: #0d6016;
+            width: 1.25rem;
+            border-radius: 9999px;
+        }
     </style>
 <script id="tailwind-config">
         tailwind.config = {
@@ -211,9 +227,9 @@
 <span class="material-symbols-outlined text-base">water_drop</span>
 <span>Low Water</span>
 </div>
-<main class="h-full w-full p-gutter md:p-xl flex flex-col gap-lg">
-<div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-lg min-h-0">
-<section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
+<main id="main-carousel" class="h-full w-full p-gutter md:p-xl flex flex-row lg:flex-col gap-0 lg:gap-lg overflow-x-auto lg:overflow-visible snap-x snap-mandatory lg:snap-none scroll-smooth relative">
+<div class="contents lg:grid lg:flex-1 lg:grid-cols-2 lg:gap-lg lg:min-h-0">
+<section id="slide-env" class="slide-panel w-full shrink-0 snap-center lg:w-auto lg:shrink lg:snap-align-none overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em]">INTERNAL ENVIRONMENT STATUS</h2>
 <div class="flex items-center">
@@ -274,7 +290,7 @@
 <span class="font-label-caps mt-md text-on-surface-variant tracking-widest text-[16px] text-xs flex items-center gap-1"><div id="sensor-status-led-water" class="sensor-led w-1.5 h-1.5 rounded-full bg-surface-variant transition-all duration-300"></div>H2O LVL</span>
 </div></div>
 </section>
-<section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0 relative group">
+<section id="slide-graph" class="slide-panel w-full shrink-0 snap-center lg:w-auto lg:shrink lg:snap-align-none overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0 relative group">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">TEMP VS TIME GRAPH</h2>
 <div class="flex gap-lg">
@@ -303,15 +319,15 @@
 </button>
 </section>
 </div>
-<div class="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-lg min-h-0">
-<section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
+<div class="contents lg:grid lg:flex-1 lg:grid-cols-[1fr_auto] lg:gap-lg lg:min-h-0">
+<section id="slide-eggs" class="slide-panel w-full shrink-0 snap-center lg:w-auto lg:shrink lg:snap-align-none overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
 </div>
 <div id="egg-grid" class="flex-1 grid grid-cols-8 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
 </div>
 </section>
-<section class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col lg:w-72 min-h-0">
+<section id="slide-tempctrl" class="slide-panel w-full shrink-0 snap-center lg:w-72 lg:shrink lg:snap-align-none overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] whitespace-nowrap text-lg">TEMP CTRL</h2>
 <span class="material-symbols-outlined text-primary text-xl">thermostat</span>
@@ -330,6 +346,12 @@
 </section>
 </div>
 </main>
+<div id="slide-dots" class="lg:hidden fixed bottom-3 inset-x-0 z-40 flex justify-center gap-2 pointer-events-none">
+<button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-env" aria-label="Environment status"></button>
+<button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-graph" aria-label="Temperature graph"></button>
+<button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-eggs" aria-label="Pulse sensors"></button>
+<button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-tempctrl" aria-label="Temperature control"></button>
+</div>
 <div class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter" id="settings-modal" onclick="if(event.target === this) { this.classList.add('hidden'); }">
 <div class="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col" onclick="event.stopPropagation()">
 <div class="p-lg border-b border-outline-variant/30 flex justify-between items-center">
@@ -1187,6 +1209,64 @@
   pollPulse();
   setInterval(pollPulse, 2000);
 
+})();
+</script>
+
+<script>
+(function () {
+  "use strict";
+
+  // Drives the swipeable carousel used on small (RPi-panel-sized) screens.
+  // At the lg breakpoint the CSS switches back to the original static
+  // grid and this just becomes a no-op (dots are hidden via lg:hidden).
+  var carousel = document.getElementById("main-carousel");
+  var dots = Array.prototype.slice.call(document.querySelectorAll(".slide-dot"));
+  if (!carousel || dots.length === 0) return;
+
+  var panels = dots.map(function (dot) {
+    return document.getElementById(dot.getAttribute("data-target"));
+  });
+
+  function setActiveDot(index) {
+    dots.forEach(function (dot, i) {
+      dot.classList.toggle("active", i === index);
+    });
+  }
+
+  function closestPanelIndex() {
+    var center = carousel.scrollLeft + carousel.clientWidth / 2;
+    var best = 0;
+    var bestDist = Infinity;
+    panels.forEach(function (panel, i) {
+      if (!panel) return;
+      var panelCenter = panel.offsetLeft + panel.offsetWidth / 2;
+      var dist = Math.abs(panelCenter - center);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    });
+    return best;
+  }
+
+  var scrollRAF = null;
+  carousel.addEventListener("scroll", function () {
+    if (scrollRAF) return;
+    scrollRAF = window.requestAnimationFrame(function () {
+      setActiveDot(closestPanelIndex());
+      scrollRAF = null;
+    });
+  });
+
+  dots.forEach(function (dot, i) {
+    dot.addEventListener("click", function () {
+      var panel = panels[i];
+      if (!panel) return;
+      carousel.scrollTo({ left: panel.offsetLeft, behavior: "smooth" });
+    });
+  });
+
+  setActiveDot(0);
 })();
 </script>
 
