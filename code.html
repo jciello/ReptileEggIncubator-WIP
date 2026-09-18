@@ -193,6 +193,9 @@
                       "xl": "32px",
                       "xs": "8px"
               },
+              "screens": {
+                      "md": "900px"
+              },
               "fontFamily": {
                       "data-mono": ["JetBrains Mono"],
                       "label-caps": ["JetBrains Mono"],
@@ -353,14 +356,15 @@
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-tempctrl" aria-label="Temperature control"></button>
 </div>
 <div class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/40 backdrop-blur-sm p-gutter" id="settings-modal" onclick="if(event.target === this) { this.classList.add('hidden'); }">
-<div class="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col" onclick="event.stopPropagation()">
-<div class="p-lg border-b border-outline-variant/30 flex justify-between items-center">
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl w-full max-w-md sm:max-w-2xl max-h-full overflow-hidden flex flex-col" onclick="event.stopPropagation()">
+<div class="p-lg border-b border-outline-variant/30 flex justify-between items-center shrink-0">
 <h2 class="font-headline-sm text-on-surface">Incubator Settings</h2>
 <button class="text-on-surface-variant hover:text-on-surface p-1 rounded-full hover:bg-surface-container-low transition-colors" onclick="document.getElementById('settings-modal').classList.add('hidden')">
 <span class="material-symbols-outlined">close</span>
 </button>
 </div>
-<div class="p-lg flex flex-col gap-lg">
+<div class="p-lg flex flex-col gap-lg overflow-y-auto min-h-0">
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-md">
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Reptile Species</label>
 <select class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="species-select">
@@ -372,34 +376,33 @@
 <option>Custom</option>
 </select>
 </div>
-<div class="grid grid-cols-2 gap-md">
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Temperature (°C) Min</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-min" type="number" value="24" min="0" max="50" step="0.5"/>
 </div>
 <div class="flex flex-col gap-xs">
-<label class="font-label-caps text-on-surface-variant">Max</label>
+<label class="font-label-caps text-on-surface-variant">Temperature (°C) Max</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="temp-max" type="number" value="32" min="0" max="50" step="0.5"/>
 </div>
 </div>
 <div id="temp-error" class="hidden text-sm text-error font-label-caps"></div>
-<div class="grid grid-cols-2 gap-md">
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-md">
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">Humidity (%) Min</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="hum-min" type="number" value="50"/>
 </div>
 <div class="flex flex-col gap-xs">
-<label class="font-label-caps text-on-surface-variant">Max</label>
+<label class="font-label-caps text-on-surface-variant">Humidity (%) Max</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="hum-max" type="number" value="60"/>
 </div>
-</div>
-<div id="hum-error" class="hidden text-sm text-error font-label-caps"></div>
 <div class="flex flex-col gap-xs">
 <label class="font-label-caps text-on-surface-variant">CO2 Max (ppm)</label>
 <input class="bg-surface-container-low border border-outline-variant/50 rounded-lg p-md text-on-surface focus:border-primary outline-none" id="co2-max" type="number" value="1000"/>
 </div>
 </div>
-<div class="p-lg bg-surface-container-low flex justify-end gap-md">
+<div id="hum-error" class="hidden text-sm text-error font-label-caps"></div>
+</div>
+<div class="p-lg bg-surface-container-low flex justify-end gap-md shrink-0">
 <button class="px-xl py-md rounded-lg font-label-caps text-on-surface-variant hover:bg-surface-variant transition-all" onclick="document.getElementById('settings-modal').classList.add('hidden')">Cancel</button>
 <button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings">Save</button>
 </div>
