@@ -45,7 +45,7 @@ class Control:
         off when idle (see regulate_temp()).
       - IN3/IN4: enclosure exhaust fans. Controlled independently based
         on temperature/humidity/CO2 thresholds (see
-        _update_exhaust_fans()), NOT tied to whatever the Peltier
+        _update_ventilation()), NOT tied to whatever the Peltier
         happens to be doing at that instant -- e.g. they can run to
         vent excess humidity or CO2 even while the Peltier itself is
         idle. They trip whenever temperature, humidity, or CO2 goes
@@ -111,6 +111,88 @@ class Control:
         before re-checking humidity and possibly opening again.
       Either job is skipped once the reservoir reads FULL, so neither
       one can overflow it.
+
+    Two enclosure vents are each driven open/closed by their own
+    stepper motor through a STEP/DIR driver (A4988/DRV8825/TMC2208 or
+    similar -- anything that takes a STEP pulse train plus a DIR level).
+    Unlike the fans/valve above, these are open-loop: there's no limit
+    switch or other feedback telling us where the vent flap physically
+    is, so this class just counts steps and trusts that count. That
+    means the vents MUST be manually positioned fully closed before the
+    script starts (see __init__), and the mechanism needs to reliably
+    survive running past its own end stop for VENT_STEPS steps in
+    either direction without binding -- e.g. a slip clutch, a slightly
+    undersized VENT_STEPS, or a mechanical stop the motor can stall
+    against safely.
+
+    Both vents are driven together, in lockstep, off the SAME condition
+    -- see _update_ventilation(): OPEN if temperature is too LOW, or
+    humidity or CO2 exceed their configured max, CLOSED otherwise. Note
+    this is the opposite temperature condition from the exhaust fans
+    (which trip on too HOT) -- that's intentional, per how this
+    incubator is designed to use the vents (open them to admit outside
+    air when the enclosure's running cold, alongside the Peltier's own
+    heating response), not a mistake to "fix" into matching the fans.
+
+    STEP/DIR driver wiring (BCM numbering), one driver per vent, each
+    driving its own NEMA 17 stepper:
+      VENT1 driver STEP -> GPIO20 (physical pin 38)
+      VENT1 driver DIR  -> GPIO21 (physical pin 40)
+      VENT2 driver STEP -> GPIO19 (physical pin 35)
+      VENT2 driver DIR  -> GPIO25 (physical pin 22)
+      Driver VMOT/GND   -> separate motor supply matching your NEMA 17's
+                            rated voltage/current, NOT the Pi's 5V rail
+      Driver VDD/GND    -> Pi 3.3V/GND (logic side)
+      Driver ENABLE (and MS1/MS2/MS3 if present) -> tied to GND on the
+        driver board itself, not wired to a Pi GPIO -- this keeps both
+        drivers permanently enabled at full-step (holding torque isn't
+        critical for a slow-moving vent flap, so there's no need to
+        spend two more GPIOs micromanaging enable/microstepping).
+
+    Each vent also has its own small fan mounted just outside it,
+    facing outward, to actively pull air through that vent while it's
+    open rather than relying on passive airflow alone -- see
+    vent_fans_on()/vent_fans_off(), driven from inside open_vents()/
+    close_vents() so each fan tracks its own vent's motion exactly
+    (fan switches on right as that vent starts opening, off once it's
+    fully closed again). These are separate from, and independent of,
+    the enclosure exhaust fans (IN3/IN4) described above -- both are
+    colloquially "exhaust fans" but this file calls the vent-mounted
+    pair "vent fans" specifically to keep the two apart in code/logs.
+
+    Unlike every other fan in this class, the two vent fans are driven
+    directly by the Pi over PWM through an IRLZ44N logic-level N-channel
+    MOSFET each (low-side switching), not through a relay -- this gives
+    variable fan speed (VENT_FAN_DUTY_CYCLE) instead of a plain on/off,
+    at the cost of needing its own MOSFET per fan rather than sharing
+    a relay board:
+
+      Pi GPIO      -> 100-220 ohm gate resistor -> IRLZ44N Gate
+      IRLZ44N Gate -> 10k ohm resistor -> GND (pulldown -- holds the
+                       MOSFET off during boot, before the GPIO is
+                       configured as an output, so the fan can't
+                       glitch on before Control.__init__ runs)
+      IRLZ44N Source -> GND, common with the fan supply's GND and the
+                         Pi's GND (shared reference across all three)
+      IRLZ44N Drain  -> fan (-)
+      fan (+)        -> fan supply positive, matching your fan's rated
+                         voltage (does not need to be the Pi's 5V rail)
+      A flyback diode across the fan's two leads (cathode to fan +) is
+      cheap insurance if it's a bare 2-wire DC fan rather than a
+      3/4-wire fan with its own internal driver -- most 3/4-wire PC-
+      style fans already include this internally.
+
+      VENT1 fan MOSFET Gate -> GPIO4  (pin 7)
+      VENT2 fan MOSFET Gate -> GPIO7  (pin 26) -- this is normally SPI0
+                                CE1; fine to repurpose as a plain GPIO
+                                as long as nothing else on the board
+                                needs SPI0.
+
+    PWM frequency (VENT_FAN_PWM_FREQUENCY_HZ) is deliberately modest
+    (not the 25kHz used for the Peltier) -- a simple 2-wire fan being
+    chopped by a MOSFET doesn't need anything close to that, and a very
+    high software-PWM frequency on the Pi risks jitter/CPU overhead for
+    no benefit here.
     """
 
     RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
@@ -125,10 +207,25 @@ class Control:
 
     WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay
 
+    VENT1_STEP_PIN = 20   # GPIO20 (pin 38) -> vent 1 driver STEP
+    VENT1_DIR_PIN = 21    # GPIO21 (pin 40) -> vent 1 driver DIR
+    VENT2_STEP_PIN = 19   # GPIO19 (pin 35) -> vent 2 driver STEP
+    VENT2_DIR_PIN = 25    # GPIO25 (pin 22) -> vent 2 driver DIR
+
+    VENT1_FAN_PWM_PIN = 4   # GPIO4  (pin 7)  -> vent 1 fan IRLZ44N gate (via series resistor)
+    VENT2_FAN_PWM_PIN = 7   # GPIO7  (pin 26) -> vent 2 fan IRLZ44N gate (via series resistor)
+
+    # Paired so _update_ventilation()/open_vents()/close_vents() can
+    # drive both motors (and their fans) identically with a single
+    # zip() loop.
+    VENT_STEP_PINS = (VENT1_STEP_PIN, VENT2_STEP_PIN)
+    VENT_DIR_PINS = (VENT1_DIR_PIN, VENT2_DIR_PIN)
+    VENT_FAN_PWM_PINS = (VENT1_FAN_PWM_PIN, VENT2_FAN_PWM_PIN)
+
     # IN1/IN2 sit on the Peltier's own heatsinks and mirror its drive
     # state (see regulate_temp()). IN3/IN4 are enclosure exhaust fans,
     # controlled independently based on temp/humidity thresholds (see
-    # _update_exhaust_fans()) -- they're NOT tied to whether the Peltier
+    # _update_ventilation()) -- they're NOT tied to whether the Peltier
     # happens to be actively driving at that instant.
     PELTIER_FAN_PINS = (FAN1_RELAY_PIN, FAN2_RELAY_PIN)
     EXHAUST_FAN_PINS = (FAN3_RELAY_PIN, FAN4_RELAY_PIN)
@@ -198,6 +295,30 @@ class Control:
     # on the same stale low reading.
     HUMIDITY_VALVE_COOLDOWN_S = 30.0
 
+    # How many STEP pulses drive a vent fully open (same count used for
+    # fully closed, in the opposite DIR). Tune to your actual mechanism
+    # -- lead screw pitch, rack-and-pinion ratio, motor step angle, and
+    # any microstepping the driver is hardwired to (see ENABLE/MSx
+    # wiring note above) all factor in here. There's no feedback to
+    # verify this against, so get it right on the bench first.
+    VENT_STEPS = 200
+
+    # Delay between toggling STEP high and low (one full pulse is
+    # 2x this). Smaller = faster vent movement but more torque needed
+    # and more risk of the motor skipping steps; larger = slower but
+    # more reliable. 0.002s (2ms) is a conservative starting point for
+    # a small NEMA17-class motor at full-step.
+    VENT_STEP_DELAY_S = 0.002
+
+    # PWM frequency for the two IRLZ44N-switched vent fans. Modest on
+    # purpose -- see class docstring.
+    VENT_FAN_PWM_FREQUENCY_HZ = 1000
+
+    # Duty cycle applied to a vent's paired fan while that vent is
+    # open (0 while closed). Tune down from 100 for a quieter/gentler
+    # airflow if full speed is more than the vent actually needs.
+    VENT_FAN_DUTY_CYCLE = 100.0
+
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
                  humidity_min=DEFAULT_HUMIDITY_MIN, humidity_max=DEFAULT_HUMIDITY_MAX,
@@ -220,11 +341,24 @@ class Control:
         for pin in self.FAN_RELAY_PINS:
             GPIO.setup(pin, GPIO.OUT)
         GPIO.setup(self.WATER_VALVE_PIN, GPIO.OUT)
+        for pin in self.VENT_STEP_PINS + self.VENT_DIR_PINS:
+            GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
+        for pin in self.VENT_FAN_PWM_PINS:
+            GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
 
         self.rpwm = GPIO.PWM(self.RPWM_PIN, self.PWM_FREQUENCY_HZ)
         self.lpwm = GPIO.PWM(self.LPWM_PIN, self.PWM_FREQUENCY_HZ)
         self.rpwm.start(0)
         self.lpwm.start(0)
+
+        # One PWM channel per vent fan, driving its IRLZ44N gate directly
+        # (software PWM works on any GPIO via RPi.GPIO, same as rpwm/lpwm
+        # above -- no dedicated hardware PWM pin needed).
+        self._vent_fan_pwms = tuple(
+            GPIO.PWM(pin, self.VENT_FAN_PWM_FREQUENCY_HZ) for pin in self.VENT_FAN_PWM_PINS
+        )
+        for fan_pwm in self._vent_fan_pwms:
+            fan_pwm.start(0)
 
         # Both H-bridge halves enabled up front -- direction/power is
         # controlled entirely by which PWM channel is driven (see
@@ -241,6 +375,12 @@ class Control:
         self.peltier_fans_off()  # both relays start de-energized (fans off, per NC wiring)
         self.exhaust_fans_off()
         self.water_valve_close()  # valve starts de-energized (closed, per NC wiring)
+        # Vents are open-loop (no limit-switch feedback) -- this assumes
+        # they're already manually positioned fully closed before the
+        # script starts, per the class docstring. There's no safe way to
+        # "home" them automatically without knowing their real position.
+        self._vents_open = False
+        self._vent_fans_on = False
         self._last_exhaust_check_time = 0.0
         self._last_water_check_time = 0.0
         self._last_water_level = None
@@ -286,7 +426,8 @@ class Control:
 
         logger.info(
             "Peltier control initialized: target=%.1fC range=[%.1f, %.1f]C "
-            "max_duty=%.0f%% humidity_min=%s%% humidity_max=%s%% co2_max=%s ppm",
+            "max_duty=%.0f%% humidity_min=%s%% humidity_max=%s%% co2_max=%s ppm "
+            "vents=CLOSED(assumed)",
             self.target_temperature, self.temp_min, self.temp_max,
             self.MAX_DUTY_CYCLE, self.humidity_min, self.humidity_max, self.co2_max,
         )
@@ -329,7 +470,7 @@ class Control:
         """
         Updates the allowed humidity range -- e.g. from the
         humidity_min/humidity_max Settings fields. humidity_max drives
-        the exhaust fans (IN3/IN4, see _update_exhaust_fans());
+        the exhaust fans (IN3/IN4, see _update_ventilation());
         humidity_min drives the water valve's humidity-burst logic (see
         _update_water_valve()) -- dropping below it means the air's too
         dry, and the fix is adding water for evaporation, not venting.
@@ -388,7 +529,7 @@ class Control:
             # humidity-driven venting, and water top-up right along with
             # the temperature control -- three unrelated systems held
             # hostage by one sensor.
-            self._update_exhaust_fans(current_temp)
+            self._update_ventilation(current_temp)
             self._update_water_valve()
             return
 
@@ -418,18 +559,29 @@ class Control:
         else:
             self.peltier_fans_on()
 
-        self._update_exhaust_fans(current_temp)
+        self._update_ventilation(current_temp)
         self._update_water_valve()
         self._log_drive_status(state, duty_cycle, current_temp, target)
 
-    def _update_exhaust_fans(self, current_temp):
+    def _update_ventilation(self, current_temp):
         """
-        Enclosure exhaust fans (IN3/IN4) -- independent of the Peltier
-        heatsink fans and of whatever state the Peltier itself is in.
-        Turns them on if current temperature exceeds temp_max, OR
-        current humidity exceeds humidity_max, OR current CO2 exceeds
-        co2_max (each check only applied when its limit is set), off
-        otherwise.
+        Re-evaluates both airflow responses to temperature/humidity/CO2
+        on the same throttled cadence (EXHAUST_CHECK_INTERVAL_S), since
+        both need the same humidity/CO2 reads and there's no reason to
+        poll the slow DHT22/SCD40 twice for two different actuators:
+
+          - Enclosure exhaust fans (IN3/IN4) -- independent of the
+            Peltier heatsink fans and of whatever state the Peltier
+            itself is in. ON if current temperature exceeds temp_max,
+            OR current humidity exceeds humidity_max, OR current CO2
+            exceeds co2_max (each check only applied when its limit is
+            set), OFF otherwise.
+          - Vents (VENT1/VENT2 stepper motors, see open_vents()/
+            close_vents()) -- OPEN if current temperature is BELOW
+            temp_min, OR current humidity exceeds humidity_max, OR
+            current CO2 exceeds co2_max, CLOSED otherwise. The
+            temperature condition is deliberately the opposite of the
+            fans' (cold, not hot) -- see the class docstring.
 
         Throttled to EXHAUST_CHECK_INTERVAL_S rather than running every
         regulate_temp() cycle, since it needs humidity/CO2 readings and
@@ -446,6 +598,7 @@ class Control:
         current_co2 = self.sensor.get_co2()
 
         too_hot = current_temp is not None and current_temp > self.temp_max
+        too_cold = current_temp is not None and current_temp < self.temp_min
         too_humid = (
             self.humidity_max is not None
             and current_humidity is not None
@@ -461,6 +614,11 @@ class Control:
             self.exhaust_fans_on()
         else:
             self.exhaust_fans_off()
+
+        if too_cold or too_humid or too_much_co2:
+            self.open_vents()
+        else:
+            self.close_vents()
 
     def _update_water_valve(self):
         """
@@ -490,7 +648,7 @@ class Control:
         run underneath it.
 
         Throttled to WATER_CHECK_INTERVAL_S for the water-level read, for
-        the same reason _update_exhaust_fans() throttles its humidity/CO2
+        the same reason _update_ventilation() throttles its humidity/CO2
         reads -- avoid hammering sensors that app.py's own background
         loop already polls on the same shared Sensor instance.
         """
@@ -566,17 +724,19 @@ class Control:
         )
         log_fn(
             "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% "
-            "peltier_fans=%s exhaust_fans=%s",
+            "peltier_fans=%s exhaust_fans=%s vents=%s vent_fans=%s",
             prefix, current_temp, target, target - current_temp, duty_cycle,
             "ON" if self._peltier_fans_on else "OFF",
             "ON" if self._exhaust_fans_on else "OFF",
+            "OPEN" if self._vents_open else "CLOSED",
+            "ON" if self._vent_fans_on else "OFF",
         )
         self._last_drive_state = state
         self._last_status_log_time = now
 
     def regulate_humidity(self, min_humidity, max_humidity):
         # The exhaust fans (IN3/IN4) are now actually wired up -- see
-        # _update_exhaust_fans(), called automatically from
+        # _update_ventilation(), called automatically from
         # regulate_temp() on every control loop tick. This method is
         # kept as a simple manual/external read; set_humidity_limits()
         # is what actually feeds the live threshold.
@@ -585,7 +745,7 @@ class Control:
 
     def regulate_co2(self, max_co2):
         # Also wired into the exhaust fans (IN3/IN4) now -- see
-        # _update_exhaust_fans(), called automatically from
+        # _update_ventilation(), called automatically from
         # regulate_temp() on every control loop tick. This method is
         # kept as a simple manual/external read; set_co2_limits() is
         # what actually feeds the live threshold.
@@ -707,6 +867,84 @@ class Control:
             self._set_relay(pin, True)
         self._exhaust_fans_on = False
 
+    def _step_motor(self, step_pin, dir_pin, steps, opening):
+        """
+        Pulses one stepper driver's STEP pin `steps` times, with DIR
+        set according to `opening` (True = the "open" direction, False
+        = "close" -- swap VENT*_DIR_PIN wiring, or flip these two GPIO
+        levels, if a given vent runs backwards on your hardware).
+
+        Blocks for roughly steps * VENT_STEP_DELAY_S * 2 seconds. That's
+        fine here: this only ever runs on the control loop's own
+        background thread, same as every other actuator call in this
+        class, and a vent move is short (a couple hundred ms to a few
+        seconds depending on VENT_STEPS/VENT_STEP_DELAY_S).
+        """
+        GPIO.output(dir_pin, GPIO.HIGH if opening else GPIO.LOW)
+        time.sleep(0.005)  # brief settle time after changing DIR, per typical driver datasheets
+        for _ in range(steps):
+            GPIO.output(step_pin, GPIO.HIGH)
+            time.sleep(self.VENT_STEP_DELAY_S)
+            GPIO.output(step_pin, GPIO.LOW)
+            time.sleep(self.VENT_STEP_DELAY_S)
+
+    def vent_fans_on(self):
+        """
+        Turns both vent-mounted fans on (see class docstring -- these
+        are separate from the enclosure exhaust fans, IN3/IN4), by
+        setting each fan's IRLZ44N gate PWM to VENT_FAN_DUTY_CYCLE.
+        """
+        if not self._vent_fans_on:
+            logger.info("Vent fans ON")
+        for fan_pwm in self._vent_fan_pwms:
+            fan_pwm.ChangeDutyCycle(self.VENT_FAN_DUTY_CYCLE)
+        self._vent_fans_on = True
+
+    def vent_fans_off(self):
+        """Turns both vent-mounted fans off (PWM duty cycle to 0)."""
+        if self._vent_fans_on:
+            logger.info("Vent fans OFF")
+        for fan_pwm in self._vent_fan_pwms:
+            fan_pwm.ChangeDutyCycle(0)
+        self._vent_fans_on = False
+
+    def open_vents(self):
+        """
+        Opens both vents by driving their stepper motors VENT_STEPS
+        steps in the "open" direction, and switches their paired fans
+        on so each starts pulling air through its vent right as that
+        vent begins opening. No-op if the vents are already open --
+        unlike the relay-driven fans/valve, which can safely re-confirm
+        their state every call, these steppers are open-loop with no
+        limit switch: blindly re-issuing the same move on every check
+        would just keep grinding the mechanism into its end stop
+        instead of doing nothing harmlessly.
+        """
+        if self._vents_open:
+            return
+        logger.info("Vents OPENING")
+        self.vent_fans_on()
+        for step_pin, dir_pin in zip(self.VENT_STEP_PINS, self.VENT_DIR_PINS):
+            self._step_motor(step_pin, dir_pin, self.VENT_STEPS, opening=True)
+        self._vents_open = True
+        logger.info("Vents OPEN")
+
+    def close_vents(self):
+        """
+        Closes both vents -- see open_vents() for why this is a no-op
+        if already closed. Fans are switched off only after both
+        motors finish closing, so airflow doesn't stop before the
+        vent's actually sealed.
+        """
+        if not self._vents_open:
+            return
+        logger.info("Vents CLOSING")
+        for step_pin, dir_pin in zip(self.VENT_STEP_PINS, self.VENT_DIR_PINS):
+            self._step_motor(step_pin, dir_pin, self.VENT_STEPS, opening=False)
+        self.vent_fans_off()
+        self._vents_open = False
+        logger.info("Vents CLOSED")
+
     def water_valve_open(self):
         """
         Opens the water top-up solenoid valve. The valve is
@@ -732,10 +970,24 @@ class Control:
         """Stop the loop, kill both PWM channels, disable the H-bridge, turn off the fans, and release GPIO + sensors."""
         self.stop()
         try:
+            self.peltier_fans_off()
+            self.exhaust_fans_off()
+            self.water_valve_close()  # fail safe: don't leave the reservoir filling unattended
+            self.close_vents()  # fail safe: don't leave the enclosure open to outside air unattended
+            self.vent_fans_off()  # belt and braces on top of close_vents()'s own fan-off
+        except Exception:
+            logger.exception("Error turning off fans/water valve/vents")
+        try:
+            # Stopped only after the shutdown calls above, since
+            # close_vents()/vent_fans_off() still need a live PWM
+            # channel to zero the vent fans' duty cycle through.
             self.rpwm.ChangeDutyCycle(0)
             self.lpwm.ChangeDutyCycle(0)
             self.rpwm.stop()
             self.lpwm.stop()
+            for fan_pwm in self._vent_fan_pwms:
+                fan_pwm.ChangeDutyCycle(0)
+                fan_pwm.stop()
         except Exception:
             logger.exception("Error stopping PWM")
         try:
@@ -744,12 +996,6 @@ class Control:
             GPIO.output(self.L_EN_PIN, GPIO.LOW)
         except Exception:
             logger.exception("Error disabling IBT-2 enable pins")
-        try:
-            self.peltier_fans_off()
-            self.exhaust_fans_off()
-            self.water_valve_close()  # fail safe: don't leave the reservoir filling unattended
-        except Exception:
-            logger.exception("Error turning off fans/water valve")
         if self._owns_sensor:
             try:
                 self.sensor.cleanup()
@@ -758,6 +1004,7 @@ class Control:
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
             *self.FAN_RELAY_PINS, self.WATER_VALVE_PIN,
+            *self.VENT_STEP_PINS, *self.VENT_DIR_PINS, *self.VENT_FAN_PWM_PINS,
         ])
 
     def __enter__(self):
