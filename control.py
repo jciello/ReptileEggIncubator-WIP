@@ -182,11 +182,12 @@ class Control:
       3/4-wire fan with its own internal driver -- most 3/4-wire PC-
       style fans already include this internally.
 
-      VENT1 fan MOSFET Gate -> GPIO4  (pin 7)
-      VENT2 fan MOSFET Gate -> GPIO7  (pin 26) -- this is normally SPI0
-                                CE1; fine to repurpose as a plain GPIO
+      VENT1 fan MOSFET Gate -> GPIO8  (pin 24) -- this is normally SPI0
+                                CE0; fine to repurpose as a plain GPIO
                                 as long as nothing else on the board
                                 needs SPI0.
+      VENT2 fan MOSFET Gate -> GPIO7  (pin 26) -- this is normally SPI0
+                                CE1; same caveat as GPIO8 above.
 
     PWM frequency (VENT_FAN_PWM_FREQUENCY_HZ) is deliberately modest
     (not the 25kHz used for the Peltier) -- a simple 2-wire fan being
@@ -212,7 +213,7 @@ class Control:
     VENT2_STEP_PIN = 19   # GPIO19 (pin 35) -> vent 2 driver STEP
     VENT2_DIR_PIN = 25    # GPIO25 (pin 22) -> vent 2 driver DIR
 
-    VENT1_FAN_PWM_PIN = 4   # GPIO4  (pin 7)  -> vent 1 fan IRLZ44N gate (via series resistor)
+    VENT1_FAN_PWM_PIN = 8   # GPIO8  (pin 24) -> vent 1 fan IRLZ44N gate (via series resistor)
     VENT2_FAN_PWM_PIN = 7   # GPIO7  (pin 26) -> vent 2 fan IRLZ44N gate (via series resistor)
 
     # Paired so _update_ventilation()/open_vents()/close_vents() can

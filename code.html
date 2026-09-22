@@ -348,12 +348,43 @@
 </div>
 </section>
 </div>
+<section id="slide-idle" class="slide-panel w-full shrink-0 snap-center lg:hidden overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col gap-md min-h-0">
+<div class="flex justify-between items-center border-b border-outline-variant/30 pb-md shrink-0">
+<h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em]">INCUBATOR OVERVIEW</h2>
+</div>
+<div class="grid grid-cols-3 gap-md shrink-0">
+<div class="idle-metric flex flex-col items-center justify-center gap-xs rounded-xl border-2 border-outline-variant/50 p-md" id="idle-tile-temp">
+<span class="font-label-caps text-on-surface-variant text-xs tracking-widest">TEMP</span>
+<span class="font-display-value text-5xl font-bold text-on-surface leading-none" id="idle-val-temp">--</span>
+<span class="font-data-mono text-xs text-on-surface-variant">°C</span>
+</div>
+<div class="idle-metric flex flex-col items-center justify-center gap-xs rounded-xl border-2 border-outline-variant/50 p-md" id="idle-tile-humidity">
+<span class="font-label-caps text-on-surface-variant text-xs tracking-widest">HUMIDITY</span>
+<span class="font-display-value text-5xl font-bold text-on-surface leading-none" id="idle-val-humidity">--</span>
+<span class="font-data-mono text-xs text-on-surface-variant">%</span>
+</div>
+<div class="idle-metric flex flex-col items-center justify-center gap-xs rounded-xl border-2 border-outline-variant/50 p-md" id="idle-tile-co2">
+<span class="font-label-caps text-on-surface-variant text-xs tracking-widest">CO2</span>
+<span class="font-display-value text-5xl font-bold text-on-surface leading-none" id="idle-val-co2">--</span>
+<span class="font-data-mono text-xs text-on-surface-variant">ppm</span>
+</div>
+</div>
+<div class="flex flex-col gap-xs shrink-0">
+<span class="font-label-caps text-on-surface-variant text-xs tracking-widest">EGG HEARTBEAT</span>
+<div id="idle-egg-grid" class="grid grid-cols-8 gap-x-md items-center justify-items-center"></div>
+</div>
+<div class="flex-1 flex flex-col gap-xs min-h-0">
+<span class="font-label-caps text-on-surface-variant text-xs tracking-widest shrink-0">WARNINGS</span>
+<div id="idle-warnings-list" class="flex-1 overflow-y-auto flex flex-col gap-xs"></div>
+</div>
+</section>
 </main>
 <div id="slide-dots" class="lg:hidden fixed bottom-3 inset-x-0 z-40 flex justify-center gap-2 pointer-events-none">
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-env" aria-label="Environment status"></button>
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-graph" aria-label="Temperature graph"></button>
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-eggs" aria-label="Pulse sensors"></button>
 <button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-tempctrl" aria-label="Temperature control"></button>
+<button class="slide-dot pointer-events-auto w-2.5 h-2.5 rounded-full bg-on-surface-variant/40 transition-all" data-target="slide-idle" aria-label="Overview"></button>
 </div>
 <button id="slide-prev" class="lg:hidden fixed left-2 top-1/2 -translate-y-1/2 z-40 w-9 h-9 rounded-full bg-surface-container-lowest/90 border border-outline-variant/50 shadow-md flex items-center justify-center text-on-surface-variant active:scale-90 transition-all" aria-label="Previous panel">
 <span class="material-symbols-outlined text-xl">chevron_left</span>
@@ -450,6 +481,16 @@
     arcEl.style.filter  = inRange ? GAUGE_SHADOW_OPTIMAL : GAUGE_SHADOW_OUT_OF_RANGE;
   }
 
+  // Same idea as setGaugeStatusColor() above, but for the plain bordered
+  // tiles on the idle overview slide instead of an SVG gauge arc.
+  function setIdleTileStatus(tileEl, inRange) {
+    if (!tileEl) return;
+    tileEl.style.borderColor = inRange ? GAUGE_COLOR_OPTIMAL : GAUGE_COLOR_OUT_OF_RANGE;
+    tileEl.style.boxShadow   = inRange
+      ? "0 0 16px rgba(13,96,22,0.25)"
+      : "0 0 16px rgba(186,26,26,0.25)";
+  }
+
   // A min/max that hasn't been configured yet (null) doesn't count against
   // the reading -- same "None disables the check" convention the backend
   // control loop uses for unset thresholds, rather than flashing every
@@ -493,6 +534,25 @@
   var elWaterBadge  = document.getElementById("water-warning-badge");
   var elWaterCloseBtn = document.getElementById("water-modal-close-btn");
 
+  // --- Idle overview slide (see class docstring-equivalent comment
+  // near the carousel script below) -- mirrors the same temp/humidity/
+  // co2/water readings into larger tiles, plus a live warnings list.
+  var elIdleValTemp     = document.getElementById("idle-val-temp");
+  var elIdleValHumidity = document.getElementById("idle-val-humidity");
+  var elIdleValCo2      = document.getElementById("idle-val-co2");
+  var elIdleTileTemp     = document.getElementById("idle-tile-temp");
+  var elIdleTileHumidity = document.getElementById("idle-tile-humidity");
+  var elIdleTileCo2      = document.getElementById("idle-tile-co2");
+  var elIdleWarningsList = document.getElementById("idle-warnings-list");
+
+  // Latest raw readings, kept around purely so renderWarnings() (and the
+  // idle tiles) have something to check against without re-parsing DOM
+  // text content back into numbers.
+  var lastTemp = null;
+  var lastHumidity = null;
+  var lastCo2 = null;
+  var lastWater = null;
+
   // --- Sensor connection status (one LED per sensor) ---------------------
   // Each gauge/reading has its own sensor, so each gets its own timeout —
   // e.g. a dead humidity sensor shouldn't dim the temp or CO2 LEDs.
@@ -512,6 +572,7 @@
     s.el.classList.toggle("led-connected", connected);
     s.el.classList.toggle("led-disconnected", !connected);
     if (!connected) clearGaugeDisplay(key);
+    renderWarnings();
   }
 
   // Blanks out a gauge's displayed value/arc when its sensor is marked
@@ -524,21 +585,91 @@
       case "temp":
         if (elValTemp) elValTemp.textContent = "--";
         if (elArcTemp) elArcTemp.style.strokeDashoffset = "264%";
+        lastTemp = null;
+        if (elIdleValTemp) elIdleValTemp.textContent = "--";
+        setIdleTileStatus(elIdleTileTemp, true);
         break;
       case "co2":
         if (elValCo2) elValCo2.textContent = "--";
         if (elArcCo2) elArcCo2.style.strokeDashoffset = "264%";
+        lastCo2 = null;
+        if (elIdleValCo2) elIdleValCo2.textContent = "--";
+        setIdleTileStatus(elIdleTileCo2, true);
         break;
       case "humidity":
         if (elValHumidity) elValHumidity.textContent = "--";
         if (elArcHumidity) elArcHumidity.style.strokeDashoffset = "264%";
+        lastHumidity = null;
+        if (elIdleValHumidity) elIdleValHumidity.textContent = "--";
+        setIdleTileStatus(elIdleTileHumidity, true);
         break;
       case "water":
         if (elWaterFill) elWaterFill.style.height = "0%";
+        lastWater = null;
         setWaterWarning(false);
         break;
       // "graph" mirrors the temp sensor's LED only; nothing else to clear.
     }
+  }
+
+  // --- Warnings (idle overview slide) -------------------------------------
+  // Pulls together every "something needs attention" condition already
+  // tracked elsewhere in this file -- out-of-range readings (same
+  // isWithinRange() check the gauges use), a LOW water reservoir, and a
+  // sensor that's gone quiet past SENSOR_TIMEOUT_MS -- into one list.
+  // Called after every reading (applyData()) and every connect/disconnect
+  // transition (setSensorLed()), so it's always current by the time
+  // someone actually looks at the idle slide.
+  function sensorIsDead(key) {
+    var s = sensorLeds[key];
+    return !s || (Date.now() - s.lastAt) > SENSOR_TIMEOUT_MS;
+  }
+
+  function renderWarnings() {
+    if (!elIdleWarningsList) return;
+    var warnings = [];
+
+    if (sensorIsDead("temp")) {
+      warnings.push("Temperature sensor offline");
+    } else if (!isWithinRange(lastTemp, tempRangeMin, tempRangeMax)) {
+      warnings.push(
+        (tempRangeMin !== null && lastTemp < tempRangeMin ? "Temperature too LOW (" : "Temperature too HIGH (")
+        + lastTemp.toFixed(1) + "\u00b0C)"
+      );
+    }
+
+    if (sensorIsDead("humidity")) {
+      warnings.push("Humidity sensor offline");
+    } else if (!isWithinRange(lastHumidity, humidityMin, humidityMax)) {
+      warnings.push(
+        (humidityMin !== null && lastHumidity < humidityMin ? "Humidity too LOW (" : "Humidity too HIGH (")
+        + lastHumidity.toFixed(1) + "%)"
+      );
+    }
+
+    if (sensorIsDead("co2")) {
+      warnings.push("CO2 sensor offline");
+    } else if (!isWithinRange(lastCo2, null, co2Max)) {
+      warnings.push("CO2 too HIGH (" + lastCo2 + " ppm)");
+    }
+
+    if (sensorIsDead("water")) {
+      warnings.push("Water level sensor offline");
+    } else if (lastWater === "LOW") {
+      warnings.push("Water reservoir LOW");
+    }
+
+    if (warnings.length === 0) {
+      elIdleWarningsList.innerHTML =
+        '<div class="flex items-center gap-xs text-primary font-label-caps text-sm">'
+        + '<span class="material-symbols-outlined text-lg">check_circle</span>All systems normal</div>';
+      return;
+    }
+
+    elIdleWarningsList.innerHTML = warnings.map(function (w) {
+      return '<div class="flex items-center gap-xs bg-error/10 border border-error/40 text-error rounded-lg px-md py-xs font-label-caps text-sm">'
+           + '<span class="material-symbols-outlined text-lg">warning</span>' + w + '</div>';
+    }).join("");
   }
 
   function markSensorAlive(key) {
@@ -692,28 +823,40 @@
       setGaugeStatusColor(elArcTemp, isWithinRange(data.temp, tempRangeMin, tempRangeMax));
       markSensorAlive("temp");
       markSensorAlive("graph");
+      lastTemp = data.temp;
+      if (elIdleValTemp) elIdleValTemp.textContent = data.temp.toFixed(1);
+      setIdleTileStatus(elIdleTileTemp, isWithinRange(data.temp, tempRangeMin, tempRangeMax));
     }
     if (data.co2 !== undefined && data.co2 !== null) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
       setGaugeStatusColor(elArcCo2, isWithinRange(data.co2, null, co2Max));
       markSensorAlive("co2");
+      lastCo2 = data.co2;
+      if (elIdleValCo2) elIdleValCo2.textContent = data.co2;
+      setIdleTileStatus(elIdleTileCo2, isWithinRange(data.co2, null, co2Max));
     }
     if (data.humidity !== undefined && data.humidity !== null) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
       setGaugeStatusColor(elArcHumidity, isWithinRange(data.humidity, humidityMin, humidityMax));
       markSensorAlive("humidity");
+      lastHumidity = data.humidity;
+      if (elIdleValHumidity) elIdleValHumidity.textContent = data.humidity.toFixed(1);
+      setIdleTileStatus(elIdleTileHumidity, isWithinRange(data.humidity, humidityMin, humidityMax));
     }
     if (data.water !== undefined && data.water !== null) {
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
       markSensorAlive("water");
+      lastWater = data.water;
       setWaterWarning(data.water === "LOW");
     } else {
       // No sensor reading -- don't keep a stale "low water" banner up if
       // the probe drops out mid-alert.
+      lastWater = null;
       setWaterWarning(false);
     }
+    renderWarnings();
   }
 
   // --- Fetch loop -------------------------------------------------------
@@ -1171,12 +1314,16 @@
   // PULSE SENSORS
   // =========================================================================
   var eggGrid = document.getElementById("egg-grid");
+  var idleEggGrid = document.getElementById("idle-egg-grid");
 
-  function renderEggGrid(sensors) {
+  function buildEggHtml(sensors, large) {
     if (!sensors || sensors.length === 0) {
-      eggGrid.innerHTML = '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
-      return;
+      return '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
     }
+
+    var iconSize     = large ? "w-16 h-20" : "w-12 h-16";
+    var iconTextSize = large ? "text-4xl"  : "text-3xl";
+    var labelTextSize = large ? "text-lg"  : "text-[16px]";
 
     var html = "";
     sensors.forEach(function (s) {
@@ -1192,15 +1339,20 @@
         : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
 
       html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
-            + '<div class="relative w-12 h-16 flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
+            + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
             + rings
-            + '<span class="material-symbols-outlined text-3xl" '
+            + '<span class="material-symbols-outlined ' + iconTextSize + '" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
-            + '<span class="font-data-mono text-[16px] text-' + color + ' mt-1">' + label + '</span>'
+            + '<span class="font-data-mono ' + labelTextSize + ' text-' + color + ' mt-1">' + label + '</span>'
             + '</div>';
     });
-    eggGrid.innerHTML = html;
+    return html;
+  }
+
+  function renderEggGrid(sensors) {
+    eggGrid.innerHTML = buildEggHtml(sensors, false);
+    if (idleEggGrid) idleEggGrid.innerHTML = buildEggHtml(sensors, true);
   }
 
   function pollPulse() {
@@ -1292,6 +1444,41 @@
     nextBtn.addEventListener("click", function () {
       goToIndex(closestPanelIndex() + 1);
     });
+  }
+
+  // --- Idle overview auto-show --------------------------------------
+  // After IDLE_TIMEOUT_MS with no touch/click/scroll/key activity
+  // anywhere on the page, jump to the combined "overview" slide (temp/
+  // humidity/CO2 + egg heartbeat + warnings, all at a glance) so a
+  // screen left unattended still shows something useful instead of
+  // whatever slide it happened to be sitting on. Any activity resets
+  // the clock; this only fires once per idle period (idleTriggered
+  // guards against re-scrolling to it every tick while still idle),
+  // and nothing forces the user back to their previous slide once
+  // they interact again -- they can swipe/tap a dot away from the
+  // overview slide same as any other.
+  var IDLE_TIMEOUT_MS = 60000;
+  var lastInteractionAt = Date.now();
+  var idleTriggered = false;
+  var idleSlideIndex = panels.findIndex(function (p) { return p && p.id === "slide-idle"; });
+
+  function noteInteraction() {
+    lastInteractionAt = Date.now();
+    idleTriggered = false;
+  }
+
+  ["touchstart", "mousedown", "wheel", "keydown"].forEach(function (evt) {
+    document.addEventListener(evt, noteInteraction, { passive: true });
+  });
+
+  if (idleSlideIndex !== -1) {
+    setInterval(function () {
+      if (idleTriggered) return;
+      if (Date.now() - lastInteractionAt >= IDLE_TIMEOUT_MS) {
+        idleTriggered = true;
+        goToIndex(idleSlideIndex);
+      }
+    }, 1000);
   }
 
   setActiveDot(0);
