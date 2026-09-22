@@ -318,7 +318,7 @@ class Control:
     # Duty cycle applied to a vent's paired fan while that vent is
     # open (0 while closed). Tune down from 100 for a quieter/gentler
     # airflow if full speed is more than the vent actually needs.
-    VENT_FAN_DUTY_CYCLE = 100.0
+    VENT_FAN_DUTY_CYCLE = 50.0
 
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
