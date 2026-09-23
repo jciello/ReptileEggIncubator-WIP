@@ -112,18 +112,10 @@ class Control:
       Either job is skipped once the reservoir reads FULL, so neither
       one can overflow it.
 
-    Two enclosure vents are each driven open/closed by their own
-    stepper motor through a STEP/DIR driver (A4988/DRV8825/TMC2208 or
-    similar -- anything that takes a STEP pulse train plus a DIR level).
-    Unlike the fans/valve above, these are open-loop: there's no limit
-    switch or other feedback telling us where the vent flap physically
-    is, so this class just counts steps and trusts that count. That
-    means the vents MUST be manually positioned fully closed before the
-    script starts (see __init__), and the mechanism needs to reliably
-    survive running past its own end stop for VENT_STEPS steps in
-    either direction without binding -- e.g. a slip clutch, a slightly
-    undersized VENT_STEPS, or a mechanical stop the motor can stall
-    against safely.
+    Two enclosure vents are each driven open/closed by TT DC geared motors
+    controlled via an L298D dual H-bridge motor driver board. Each vent is
+    actuated by running its motor forward or reverse for a fixed duration
+    (VENT_RUN_TIME_S).
 
     Both vents are driven together, in lockstep, off the SAME condition
     -- see _update_ventilation(): OPEN if temperature is too LOW, or
@@ -134,20 +126,14 @@ class Control:
     air when the enclosure's running cold, alongside the Peltier's own
     heating response), not a mistake to "fix" into matching the fans.
 
-    STEP/DIR driver wiring (BCM numbering), one driver per vent, each
-    driving its own NEMA 17 stepper:
-      VENT1 driver STEP -> GPIO20 (physical pin 38)
-      VENT1 driver DIR  -> GPIO21 (physical pin 40)
-      VENT2 driver STEP -> GPIO19 (physical pin 35)
-      VENT2 driver DIR  -> GPIO25 (physical pin 22)
-      Driver VMOT/GND   -> separate motor supply matching your NEMA 17's
-                            rated voltage/current, NOT the Pi's 5V rail
-      Driver VDD/GND    -> Pi 3.3V/GND (logic side)
-      Driver ENABLE (and MS1/MS2/MS3 if present) -> tied to GND on the
-        driver board itself, not wired to a Pi GPIO -- this keeps both
-        drivers permanently enabled at full-step (holding torque isn't
-        critical for a slow-moving vent flap, so there's no need to
-        spend two more GPIOs micromanaging enable/microstepping).
+    L298D Driver wiring (BCM numbering):
+      VENT1 motor IN1 -> GPIO20 (physical pin 38)
+      VENT1 motor IN2 -> GPIO21 (physical pin 40)
+      VENT2 motor IN1 -> GPIO19 (physical pin 35)
+      VENT2 motor IN2 -> GPIO25 (physical pin 22)
+      L298D VCC / GND -> Motor supply rail (5V-12V depending on TT motor rating)
+                         and shared GND with Pi.
+      L298D Enable pins (ENA/ENB) -> tied to 5V (permanently enabled)
 
     Each vent also has its own small fan mounted just outside it,
     facing outward, to actively pull air through that vent while it's
@@ -208,19 +194,15 @@ class Control:
 
     WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay
 
-    VENT1_STEP_PIN = 20   # GPIO20 (pin 38) -> vent 1 driver STEP
-    VENT1_DIR_PIN = 21    # GPIO21 (pin 40) -> vent 1 driver DIR
-    VENT2_STEP_PIN = 19   # GPIO19 (pin 35) -> vent 2 driver STEP
-    VENT2_DIR_PIN = 25    # GPIO25 (pin 22) -> vent 2 driver DIR
+    VENT1_IN1_PIN = 20    # GPIO20 (pin 38) -> L298D IN1 (Vent 1 motor dir A)
+    VENT1_IN2_PIN = 21    # GPIO21 (pin 40) -> L298D IN2 (Vent 1 motor dir B)
+    VENT2_IN1_PIN = 19    # GPIO19 (pin 35) -> L298D IN3 (Vent 2 motor dir A)
+    VENT2_IN2_PIN = 25    # GPIO25 (pin 22) -> L298D IN4 (Vent 2 motor dir B)
 
     VENT1_FAN_PWM_PIN = 8   # GPIO8  (pin 24) -> vent 1 fan IRLZ44N gate (via series resistor)
     VENT2_FAN_PWM_PIN = 7   # GPIO7  (pin 26) -> vent 2 fan IRLZ44N gate (via series resistor)
 
-    # Paired so _update_ventilation()/open_vents()/close_vents() can
-    # drive both motors (and their fans) identically with a single
-    # zip() loop.
-    VENT_STEP_PINS = (VENT1_STEP_PIN, VENT2_STEP_PIN)
-    VENT_DIR_PINS = (VENT1_DIR_PIN, VENT2_DIR_PIN)
+    VENT_IN_PINS = (VENT1_IN1_PIN, VENT1_IN2_PIN, VENT2_IN1_PIN, VENT2_IN2_PIN)
     VENT_FAN_PWM_PINS = (VENT1_FAN_PWM_PIN, VENT2_FAN_PWM_PIN)
 
     # IN1/IN2 sit on the Peltier's own heatsinks and mirror its drive
@@ -296,20 +278,9 @@ class Control:
     # on the same stale low reading.
     HUMIDITY_VALVE_COOLDOWN_S = 30.0
 
-    # How many STEP pulses drive a vent fully open (same count used for
-    # fully closed, in the opposite DIR). Tune to your actual mechanism
-    # -- lead screw pitch, rack-and-pinion ratio, motor step angle, and
-    # any microstepping the driver is hardwired to (see ENABLE/MSx
-    # wiring note above) all factor in here. There's no feedback to
-    # verify this against, so get it right on the bench first.
-    VENT_STEPS = 200
-
-    # Delay between toggling STEP high and low (one full pulse is
-    # 2x this). Smaller = faster vent movement but more torque needed
-    # and more risk of the motor skipping steps; larger = slower but
-    # more reliable. 0.002s (2ms) is a conservative starting point for
-    # a small NEMA17-class motor at full-step.
-    VENT_STEP_DELAY_S = 0.002
+    # Time (in seconds) to run the TT DC geared motors to transition
+    # the vent flaps between fully open and fully closed states.
+    VENT_RUN_TIME_S = 3.0
 
     # PWM frequency for the two IRLZ44N-switched vent fans. Modest on
     # purpose -- see class docstring.
@@ -342,7 +313,7 @@ class Control:
         for pin in self.FAN_RELAY_PINS:
             GPIO.setup(pin, GPIO.OUT)
         GPIO.setup(self.WATER_VALVE_PIN, GPIO.OUT)
-        for pin in self.VENT_STEP_PINS + self.VENT_DIR_PINS:
+        for pin in self.VENT_IN_PINS:
             GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
         for pin in self.VENT_FAN_PWM_PINS:
             GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
@@ -376,10 +347,6 @@ class Control:
         self.peltier_fans_off()  # both relays start de-energized (fans off, per NC wiring)
         self.exhaust_fans_off()
         self.water_valve_close()  # valve starts de-energized (closed, per NC wiring)
-        # Vents are open-loop (no limit-switch feedback) -- this assumes
-        # they're already manually positioned fully closed before the
-        # script starts, per the class docstring. There's no safe way to
-        # "home" them automatically without knowing their real position.
         self._vents_open = False
         self._vent_fans_on = False
         self._last_exhaust_check_time = 0.0
@@ -577,7 +544,7 @@ class Control:
             OR current humidity exceeds humidity_max, OR current CO2
             exceeds co2_max (each check only applied when its limit is
             set), OFF otherwise.
-          - Vents (VENT1/VENT2 stepper motors, see open_vents()/
+          - Vents (VENT1/VENT2 TT DC geared motors, see open_vents()/
             close_vents()) -- OPEN if current temperature is BELOW
             temp_min, OR current humidity exceeds humidity_max, OR
             current CO2 exceeds co2_max, CLOSED otherwise. The
@@ -868,26 +835,29 @@ class Control:
             self._set_relay(pin, True)
         self._exhaust_fans_on = False
 
-    def _step_motor(self, step_pin, dir_pin, steps, opening):
+    def _run_vent_motors(self, opening):
         """
-        Pulses one stepper driver's STEP pin `steps` times, with DIR
-        set according to `opening` (True = the "open" direction, False
-        = "close" -- swap VENT*_DIR_PIN wiring, or flip these two GPIO
-        levels, if a given vent runs backwards on your hardware).
+        Drives both TT DC geared motors using the L298D driver to open or
+        close the vents. `opening=True` runs motors in the opening direction,
+        `opening=False` runs them in the closing direction.
+        Runs for VENT_RUN_TIME_S seconds and then stops both motors.
+        """
+        in1_state = GPIO.HIGH if opening else GPIO.LOW
+        in2_state = GPIO.LOW if opening else GPIO.HIGH
 
-        Blocks for roughly steps * VENT_STEP_DELAY_S * 2 seconds. That's
-        fine here: this only ever runs on the control loop's own
-        background thread, same as every other actuator call in this
-        class, and a vent move is short (a couple hundred ms to a few
-        seconds depending on VENT_STEPS/VENT_STEP_DELAY_S).
-        """
-        GPIO.output(dir_pin, GPIO.HIGH if opening else GPIO.LOW)
-        time.sleep(0.005)  # brief settle time after changing DIR, per typical driver datasheets
-        for _ in range(steps):
-            GPIO.output(step_pin, GPIO.HIGH)
-            time.sleep(self.VENT_STEP_DELAY_S)
-            GPIO.output(step_pin, GPIO.LOW)
-            time.sleep(self.VENT_STEP_DELAY_S)
+        GPIO.output(self.VENT1_IN1_PIN, in1_state)
+        GPIO.output(self.VENT1_IN2_PIN, in2_state)
+        GPIO.output(self.VENT2_IN1_PIN, in1_state)
+        GPIO.output(self.VENT2_IN2_PIN, in2_state)
+
+        time.sleep(self.VENT_RUN_TIME_S)
+
+        self._stop_vent_motors()
+
+    def _stop_vent_motors(self):
+        """Stops both TT DC geared motors by bringing all L298D IN pins LOW."""
+        for pin in self.VENT_IN_PINS:
+            GPIO.output(pin, GPIO.LOW)
 
     def vent_fans_on(self):
         """
@@ -907,41 +877,33 @@ class Control:
             logger.info("Vent fans OFF")
         for fan_pwm in self._vent_fan_pwms:
             fan_pwm.ChangeDutyCycle(0)
-        self._vent_fans_on = False
+        self._vent_fans_off = False
 
     def open_vents(self):
         """
-        Opens both vents by driving their stepper motors VENT_STEPS
-        steps in the "open" direction, and switches their paired fans
-        on so each starts pulling air through its vent right as that
-        vent begins opening. No-op if the vents are already open --
-        unlike the relay-driven fans/valve, which can safely re-confirm
-        their state every call, these steppers are open-loop with no
-        limit switch: blindly re-issuing the same move on every check
-        would just keep grinding the mechanism into its end stop
-        instead of doing nothing harmlessly.
+        Opens both vents by driving their TT DC geared motors in the
+        opening direction for VENT_RUN_TIME_S seconds, and switches their
+        paired fans on right as the vents start opening.
         """
         if self._vents_open:
             return
         logger.info("Vents OPENING")
         self.vent_fans_on()
-        for step_pin, dir_pin in zip(self.VENT_STEP_PINS, self.VENT_DIR_PINS):
-            self._step_motor(step_pin, dir_pin, self.VENT_STEPS, opening=True)
+        self._run_vent_motors(opening=True)
         self._vents_open = True
         logger.info("Vents OPEN")
 
     def close_vents(self):
         """
-        Closes both vents -- see open_vents() for why this is a no-op
-        if already closed. Fans are switched off only after both
-        motors finish closing, so airflow doesn't stop before the
-        vent's actually sealed.
+        Closes both vents by driving their TT DC geared motors in the
+        closing direction for VENT_RUN_TIME_S seconds. Fans are switched
+        off after the motors finish closing so airflow doesn't stop
+        before the vent is fully sealed.
         """
         if not self._vents_open:
             return
         logger.info("Vents CLOSING")
-        for step_pin, dir_pin in zip(self.VENT_STEP_PINS, self.VENT_DIR_PINS):
-            self._step_motor(step_pin, dir_pin, self.VENT_STEPS, opening=False)
+        self._run_vent_motors(opening=False)
         self.vent_fans_off()
         self._vents_open = False
         logger.info("Vents CLOSED")
@@ -974,7 +936,7 @@ class Control:
             self.peltier_fans_off()
             self.exhaust_fans_off()
             self.water_valve_close()  # fail safe: don't leave the reservoir filling unattended
-            self.close_vents()  # fail safe: don't leave the enclosure open to outside air unattended
+            self._stop_vent_motors()
             self.vent_fans_off()  # belt and braces on top of close_vents()'s own fan-off
         except Exception:
             logger.exception("Error turning off fans/water valve/vents")
@@ -1005,7 +967,7 @@ class Control:
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
             *self.FAN_RELAY_PINS, self.WATER_VALVE_PIN,
-            *self.VENT_STEP_PINS, *self.VENT_DIR_PINS, *self.VENT_FAN_PWM_PINS,
+            *self.VENT_IN_PINS, *self.VENT_FAN_PWM_PINS,
         ])
 
     def __enter__(self):
