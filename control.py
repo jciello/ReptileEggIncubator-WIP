@@ -112,24 +112,22 @@ class Control:
       Either job is skipped once the reservoir reads FULL, so neither
       one can overflow it.
 
-    Two enclosure vents are each driven open/closed by a TT DC geared
-    motor, both wired through a single L298N dual H-bridge module (one
-    module covers both motors -- L298N has two independent channels).
-    Unlike the fans/valve above, these are open-loop: there's no limit
-    switch or other feedback telling us where the vent flap physically
-    is, so this class just runs the motor for VENT_MOVE_TIME_S and
-    trusts that's long enough. That means the vents MUST be manually
-    positioned fully closed before the script starts (see __init__),
-    and the mechanism needs to reliably survive running past its own
-    end stop for the remainder of that time window without binding or
-    burning out the motor -- e.g. a slip clutch, a slightly undersized
-    VENT_MOVE_TIME_S, or a mechanical stop the motor can stall against
-    safely for a second or two (TT gear motors -- unlike the NEMA 23 +
-    chopper-driver setup this replaced -- have no current limiting at
-    all here, so "stall safely" matters more, not less: an L298N just
-    applies raw supply voltage across the motor, so a stall pulls
-    whatever current the motor's winding resistance allows, for as
-    long as VENT_MOVE_TIME_S keeps running).
+    Two enclosure vents are each driven open/closed by an SG90 micro
+    servo. Unlike the DC-motor/L298N setup this replaced, a servo has
+    its own internal closed-loop position control (a potentiometer
+    feeding its own little control board) -- you command an angle, not
+    a run time, and it holds that angle on its own. That's a genuinely
+    more reliable way to reach a repeatable position than timing a
+    motor, but it comes with a real limitation worth flagging plainly:
+    an SG90 is a MICRO servo (~1.8kg.cm / ~25oz.in torque at 4.8V) --
+    quite weak. This class still can't verify the vent flap actually
+    reached the commanded angle (no external feedback on the vent
+    itself, only on the servo's own internal shaft), so if your flap
+    has any real resistance -- weight, a spring-loaded catch, binding
+    hinges, wind load -- confirm the SG90 can actually move it before
+    relying on this in production. A stalled servo won't damage itself
+    the way a stalled DC motor might, but it also just won't move the
+    vent, silently.
 
     Both vents are driven together, in lockstep, off the SAME condition
     -- see _update_ventilation(): OPEN if temperature is too LOW, or
@@ -140,50 +138,35 @@ class Control:
     air when the enclosure's running cold, alongside the Peltier's own
     heating response), not a mistake to "fix" into matching the fans.
 
-    L298N wiring (BCM numbering):
-      VENT1 motor IN1 -> GPIO20 (physical pin 38)
-      VENT1 motor IN2 -> GPIO21 (physical pin 40)
-      VENT2 motor IN3 -> GPIO19 (physical pin 35)
-      VENT2 motor IN4 -> GPIO25 (physical pin 22)
-      ENA / ENB jumpers -> left ON (installed) on the module, not wired
-        to a Pi GPIO -- this ties each channel's PWM-enable input
-        permanently high (always enabled, full speed) instead of
-        spending two more GPIOs on speed control we don't need for a
-        simple open/close vent. If your specific board doesn't have
-        these as jumpers, tie ENA/ENB directly to 5V instead.
-      IN1-IN4 logic level -> straight from the Pi's 3.3V GPIOs. L298N's
-        logic inputs are comfortably within spec driven at 3.3V (this
-        is standard practice, not a workaround, unlike the TB6600
-        opto-isolated inputs this replaced).
-      Pi GND -> L298N GND -- shared reference between logic and motor
-        sides is required, same as every other actuator in this class.
-      12V (or whatever your TT motors are rated for) -> L298N's motor
-        supply input; OUT1/OUT2 -> vent 1 motor terminals; OUT3/OUT4 ->
-        vent 2 motor terminals.
+    SG90 wiring (BCM numbering):
+      VENT1 servo signal -> GPIO20 (physical pin 38)
+      VENT2 servo signal -> GPIO19 (physical pin 35)
+      (GPIO21 and GPIO25, used for direction on the old L298N setup,
+      are now free -- a servo only needs one signal wire, not two.)
+      Servo GND -> Pi GND -- shared reference is required, same as
+        every other actuator in this class.
+      Servo V+ (red) -> a separate 5V supply, NOT the Pi's own 5V rail.
+        Two SG90s moving together can pull close to 1A combined under
+        load (stall current per unit is ~650mA); drawing that through
+        the Pi's own 5V rail risks a brownout/reset, especially with
+        everything else in this class also active. A single external
+        5V supply (2A+) feeding both servos, with its GND tied to the
+        Pi's GND, is the standard fix. A ~470-1000uF capacitor across
+        that 5V supply's rails, close to the servos, is cheap insurance
+        against the current spikes a servo draws when it starts moving.
+      Signal wire (orange/yellow) -> straight to the GPIO pin above. A
+        small series resistor (~200-500 ohm) on the signal line is
+        common practice for a bit of protection but not strictly
+        required.
 
-      Direction truth table per channel (IN1/IN2 for vent 1, IN3/IN4
-      for vent 2) -- see _drive_vent_motor():
-        HIGH, LOW -> spin one way ("open", as wired here)
-        LOW, HIGH -> spin the other way ("close")
-        LOW, LOW  -> stop (coast) -- used after each timed move
-      If a vent runs backwards on your hardware, swap that vent's two
-      OUT wires at the motor, or its two IN wires at the Pi -- either
-      fixes it without touching code.
-
-      L298N has a real voltage drop across its internal transistors
-      (commonly ~2V total, well above what a MOSFET-based driver would
-      cost you) -- for TT motors, which are commonly rated as low as
-      3-6V, that drop eats a large fraction of your supply. If motion
-      seems weak/slow, that's often why; supplying a bit above the
-      motor's rated voltage (within its safe maximum) is the usual fix,
-      or swap to a MOSFET-based driver if this matters a lot for your
-      specific motors.
-
-      Sizing the motor PSU: rate it for BOTH vents' motors drawing
-      current at once, not just one -- open_vents()/close_vents() drive
-      both together, so peak current draw is roughly double a single
-      motor's stall current, not one motor's rating with headroom to
-      spare.
+    Servo position is a standard 50Hz PWM signal, pulse width 0.5-2.5ms
+    mapping to 0-180 degrees -- see _servo_angle_to_duty_cycle() for the
+    conversion this class uses. VENT_SERVO_CLOSED_ANGLE_DEG and
+    VENT_SERVO_OPEN_ANGLE_DEG are tunable to whatever your mechanical
+    linkage actually needs; cheap SG90 clones can be inaccurate or bind
+    near the very ends of their range, so it's worth keeping both
+    angles a little inside 0/180 (say, 10-170) rather than defaulting
+    to the extremes.
 
     Each vent also has its own small fan mounted just outside it,
     facing outward, to actively pull air through that vent while it's
@@ -244,21 +227,19 @@ class Control:
 
     WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay
 
-    VENT1_MOTOR_IN1_PIN = 20   # GPIO20 (pin 38) -> vent 1 L298N IN1
-    VENT1_MOTOR_IN2_PIN = 21   # GPIO21 (pin 40) -> vent 1 L298N IN2
-    VENT2_MOTOR_IN1_PIN = 19   # GPIO19 (pin 35) -> vent 2 L298N IN3
-    VENT2_MOTOR_IN2_PIN = 25   # GPIO25 (pin 22) -> vent 2 L298N IN4
+    VENT1_SERVO_PIN = 20   # GPIO20 (pin 38) -> vent 1 SG90 signal
+    VENT2_SERVO_PIN = 19   # GPIO19 (pin 35) -> vent 2 SG90 signal
+    # GPIO21 and GPIO25 (pins 40, 22) are free -- used for direction on
+    # the old L298N/DC-motor setup, but a servo only needs one signal
+    # wire, not two.
 
     VENT1_FAN_PWM_PIN = 8   # GPIO8  (pin 24) -> vent 1 fan IRLZ44N gate (via series resistor)
     VENT2_FAN_PWM_PIN = 7   # GPIO7  (pin 26) -> vent 2 fan IRLZ44N gate (via series resistor)
 
     # Paired so _update_ventilation()/open_vents()/close_vents() can
-    # drive both motors (and their fans) identically with a single
-    # zip() loop -- one (IN1, IN2) pin pair per vent's L298N channel.
-    VENT_MOTOR_PINS = (
-        (VENT1_MOTOR_IN1_PIN, VENT1_MOTOR_IN2_PIN),
-        (VENT2_MOTOR_IN1_PIN, VENT2_MOTOR_IN2_PIN),
-    )
+    # drive both servos (and their fans) identically with a single
+    # zip() loop.
+    VENT_SERVO_PINS = (VENT1_SERVO_PIN, VENT2_SERVO_PIN)
     VENT_FAN_PWM_PINS = (VENT1_FAN_PWM_PIN, VENT2_FAN_PWM_PIN)
 
     # IN1/IN2 sit on the Peltier's own heatsinks and mirror its drive
@@ -334,18 +315,26 @@ class Control:
     # on the same stale low reading.
     HUMIDITY_VALVE_COOLDOWN_S = 30.0
 
-    # How long to run a vent's motor to drive it fully open (same
-    # duration used for fully closed, in the opposite direction). This
-    # is the DC-motor equivalent of the old stepper's step count: tune
-    # it to your actual mechanism -- gear ratio, linkage travel, motor
-    # RPM at your supply voltage -- with enough margin to reliably
-    # reach the physical end stop and stall against it briefly, since
-    # there's no feedback to verify position against. Too short leaves
-    # the vent partway open/closed; too long just means a longer stall
-    # against the end stop each time (see class docstring re: TT motors
-    # having no current limiting, unlike the driver this replaced).
-    # Get it right on the bench first.
-    VENT_MOVE_TIME_S = 2.0
+    # Servo angle (degrees) for each vent's fully closed / fully open
+    # position. Tune to your actual mechanical linkage -- what angle
+    # actually seats the flap closed vs. fully open. Keep both a little
+    # inside the servo's 0-180 range (see class docstring) rather than
+    # defaulting to the extremes; cheap SG90 clones can be inaccurate
+    # or bind right at the ends of their travel.
+    VENT_SERVO_CLOSED_ANGLE_DEG = 10
+    VENT_SERVO_OPEN_ANGLE_DEG = 90
+
+    # PWM frequency for servo control. 50Hz (20ms period) is the
+    # standard hobby-servo signal rate -- SG90 expects this, not
+    # something to tune.
+    VENT_SERVO_PWM_FREQUENCY_HZ = 50
+
+    # How long to hold the PWM signal at a new angle before considering
+    # the move "done". An SG90 is fast (roughly 0.1s per 60 degrees), so
+    # even a full 0-180 sweep finishes well within this; the margin is
+    # for whatever mechanical linkage is actually attached, not the
+    # servo itself.
+    VENT_SERVO_MOVE_TIME_S = 0.5
 
     # PWM frequency for the two IRLZ44N-switched vent fans. Modest on
     # purpose -- see class docstring.
@@ -378,9 +367,8 @@ class Control:
         for pin in self.FAN_RELAY_PINS:
             GPIO.setup(pin, GPIO.OUT)
         GPIO.setup(self.WATER_VALVE_PIN, GPIO.OUT)
-        for in1, in2 in self.VENT_MOTOR_PINS:
-            GPIO.setup(in1, GPIO.OUT, initial=GPIO.LOW)
-            GPIO.setup(in2, GPIO.OUT, initial=GPIO.LOW)
+        for pin in self.VENT_SERVO_PINS:
+            GPIO.setup(pin, GPIO.OUT)
         for pin in self.VENT_FAN_PWM_PINS:
             GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
 
@@ -397,6 +385,20 @@ class Control:
         )
         for fan_pwm in self._vent_fan_pwms:
             fan_pwm.start(0)
+
+        # One PWM channel per vent servo. Started at the CLOSED angle's
+        # duty cycle immediately (not 0) -- unlike the fans, "no PWM
+        # signal" doesn't mean "off" for a servo, it means "floppy,
+        # holding nothing," which would fight the __init__ assumption
+        # that the vents start out manually closed (see class
+        # docstring). Actively commanding the closed angle from boot
+        # reinforces that assumption instead of leaving it to chance
+        # until the first _update_ventilation() call.
+        self._vent_servo_pwms = tuple(
+            GPIO.PWM(pin, self.VENT_SERVO_PWM_FREQUENCY_HZ) for pin in self.VENT_SERVO_PINS
+        )
+        for servo_pwm in self._vent_servo_pwms:
+            servo_pwm.start(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
 
         # Both H-bridge halves enabled up front -- direction/power is
         # controlled entirely by which PWM channel is driven (see
@@ -614,7 +616,7 @@ class Control:
             OR current humidity exceeds humidity_max, OR current CO2
             exceeds co2_max (each check only applied when its limit is
             set), OFF otherwise.
-          - Vents (VENT1/VENT2 TT gear motors via L298N, see
+          - Vents (VENT1/VENT2 SG90 servos, see
             open_vents()/close_vents()) -- OPEN if current temperature
             is BELOW temp_min, OR current humidity exceeds
             humidity_max, OR current CO2 exceeds co2_max, CLOSED
@@ -906,23 +908,16 @@ class Control:
             self._set_relay(pin, True)
         self._exhaust_fans_on = False
 
-    def _drive_vent_motor(self, in1_pin, in2_pin, opening):
+    def _servo_angle_to_duty_cycle(self, angle_deg):
         """
-        Runs one vent's TT motor for VENT_MOVE_TIME_S in the direction
-        given by `opening` (True = "open" as wired here, False =
-        "close" -- swap OUT wires at the motor, or IN wires at the Pi,
-        if a given vent runs backwards on your hardware), then stops it
-        (both pins LOW -> coast).
-
-        Blocks for VENT_MOVE_TIME_S. That's fine here: this only ever
-        runs on the control loop's own background thread, same as
-        every other actuator call in this class.
+        Converts a servo angle (0-180 degrees) to the PWM duty cycle
+        percentage that produces it, using the standard 0.5-2.5ms pulse
+        width convention hobby servos -- including the SG90 -- expect.
         """
-        GPIO.output(in1_pin, GPIO.HIGH if opening else GPIO.LOW)
-        GPIO.output(in2_pin, GPIO.LOW if opening else GPIO.HIGH)
-        time.sleep(self.VENT_MOVE_TIME_S)
-        GPIO.output(in1_pin, GPIO.LOW)
-        GPIO.output(in2_pin, GPIO.LOW)
+        angle_deg = max(0, min(180, angle_deg))
+        pulse_ms = 0.5 + (angle_deg / 180.0) * 2.0
+        period_ms = 1000.0 / self.VENT_SERVO_PWM_FREQUENCY_HZ
+        return (pulse_ms / period_ms) * 100.0
 
     def vent_fans_on(self):
         """
@@ -946,37 +941,38 @@ class Control:
 
     def open_vents(self):
         """
-        Opens both vents by running their TT motors for VENT_MOVE_TIME_S
-        in the "open" direction, and switches their paired fans on so
+        Opens both vents by commanding their servos to
+        VENT_SERVO_OPEN_ANGLE_DEG, and switches their paired fans on so
         each starts pulling air through its vent right as that vent
-        begins opening. No-op if the vents are already open -- unlike
-        the relay-driven fans/valve, which can safely re-confirm their
-        state every call, these motors are open-loop with no limit
-        switch: blindly re-issuing the same move on every check would
-        just keep re-stalling the motor against its end stop instead of
-        doing nothing harmlessly.
+        begins opening. No-op if the vents are already open -- a servo
+        holding its current angle costs nothing to re-command, but
+        skipping the redundant call (and its VENT_SERVO_MOVE_TIME_S
+        wait) avoids blocking the control loop for no reason.
         """
         if self._vents_open:
             return
         logger.info("Vents OPENING")
         self.vent_fans_on()
-        for in1, in2 in self.VENT_MOTOR_PINS:
-            self._drive_vent_motor(in1, in2, opening=True)
+        for servo_pwm in self._vent_servo_pwms:
+            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG))
+        time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self._vents_open = True
         logger.info("Vents OPEN")
 
     def close_vents(self):
         """
-        Closes both vents -- see open_vents() for why this is a no-op
-        if already closed. Fans are switched off only after both
-        motors finish closing, so airflow doesn't stop before the
+        Closes both vents by commanding their servos to
+        VENT_SERVO_CLOSED_ANGLE_DEG -- see open_vents() for why this is
+        a no-op if already closed. Fans are switched off only after
+        both servos finish moving, so airflow doesn't stop before the
         vent's actually sealed.
         """
         if not self._vents_open:
             return
         logger.info("Vents CLOSING")
-        for in1, in2 in self.VENT_MOTOR_PINS:
-            self._drive_vent_motor(in1, in2, opening=False)
+        for servo_pwm in self._vent_servo_pwms:
+            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
+        time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self.vent_fans_off()
         self._vents_open = False
         logger.info("Vents CLOSED")
@@ -1015,8 +1011,9 @@ class Control:
             logger.exception("Error turning off fans/water valve/vents")
         try:
             # Stopped only after the shutdown calls above, since
-            # close_vents()/vent_fans_off() still need a live PWM
-            # channel to zero the vent fans' duty cycle through.
+            # close_vents()/vent_fans_off() still need live PWM
+            # channels -- both the vent fans' and the servos' -- to
+            # actually command anything through.
             self.rpwm.ChangeDutyCycle(0)
             self.lpwm.ChangeDutyCycle(0)
             self.rpwm.stop()
@@ -1024,6 +1021,8 @@ class Control:
             for fan_pwm in self._vent_fan_pwms:
                 fan_pwm.ChangeDutyCycle(0)
                 fan_pwm.stop()
+            for servo_pwm in self._vent_servo_pwms:
+                servo_pwm.stop()
         except Exception:
             logger.exception("Error stopping PWM")
         try:
@@ -1040,8 +1039,7 @@ class Control:
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
             *self.FAN_RELAY_PINS, self.WATER_VALVE_PIN,
-            *[pin for pair in self.VENT_MOTOR_PINS for pin in pair],
-            *self.VENT_FAN_PWM_PINS,
+            *self.VENT_SERVO_PINS, *self.VENT_FAN_PWM_PINS,
         ])
 
     def __enter__(self):
