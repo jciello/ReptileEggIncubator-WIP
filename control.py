@@ -343,7 +343,7 @@ class Control:
     # Duty cycle applied to a vent's paired fan while that vent is
     # open (0 while closed). Tune down from 100 for a quieter/gentler
     # airflow if full speed is more than the vent actually needs.
-    VENT_FAN_DUTY_CYCLE = 100.0
+    VENT_FAN_DUTY_CYCLE = 50.0
 
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
@@ -651,6 +651,22 @@ class Control:
             and current_co2 > self.co2_max
         )
 
+        # Logged every time this actually runs (i.e. past the throttle
+        # above) so "the vent didn't open/close when I expected" can be
+        # checked against what the loop actually saw and decided, rather
+        # than guessed at. humidity_max/co2_max showing as None means
+        # that check is disabled (never set via Settings) -- a common
+        # reason a vent doesn't react to something is a limit that was
+        # never actually configured, not a bug in the vent itself.
+        logger.info(
+            "Ventilation check: temp=%s (min=%.1f max=%.1f) humidity=%s "
+            "(max=%s) co2=%s (max=%s) -> too_hot=%s too_cold=%s "
+            "too_humid=%s too_much_co2=%s",
+            current_temp, self.temp_min, self.temp_max, current_humidity,
+            self.humidity_max, current_co2, self.co2_max,
+            too_hot, too_cold, too_humid, too_much_co2,
+        )
+
         if too_hot or too_humid or too_much_co2:
             self.exhaust_fans_on()
         else:
@@ -953,8 +969,18 @@ class Control:
             return
         logger.info("Vents OPENING")
         self.vent_fans_on()
+        target_duty_cycle = self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG)
+        # Logged so a servo that still doesn't move can be told apart
+        # from this code path never being reached at all -- if this line
+        # shows up but nothing physically moves, the problem is
+        # downstream of Python (signal quality, power, or mechanical
+        # load), not the control logic.
+        logger.info(
+            "Vents: commanding servos on pins %s to OPEN angle=%d deg (duty=%.2f%%)",
+            self.VENT_SERVO_PINS, self.VENT_SERVO_OPEN_ANGLE_DEG, target_duty_cycle,
+        )
         for servo_pwm in self._vent_servo_pwms:
-            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG))
+            servo_pwm.ChangeDutyCycle(target_duty_cycle)
         time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self._vents_open = True
         logger.info("Vents OPEN")
@@ -970,8 +996,13 @@ class Control:
         if not self._vents_open:
             return
         logger.info("Vents CLOSING")
+        target_duty_cycle = self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG)
+        logger.info(
+            "Vents: commanding servos on pins %s to CLOSE angle=%d deg (duty=%.2f%%)",
+            self.VENT_SERVO_PINS, self.VENT_SERVO_CLOSED_ANGLE_DEG, target_duty_cycle,
+        )
         for servo_pwm in self._vent_servo_pwms:
-            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
+            servo_pwm.ChangeDutyCycle(target_duty_cycle)
         time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self.vent_fans_off()
         self._vents_open = False
