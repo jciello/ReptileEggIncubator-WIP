@@ -130,13 +130,11 @@ class Control:
     vent, silently.
 
     Both vents are driven together, in lockstep, off the SAME condition
-    -- see _update_ventilation(): OPEN if temperature is too LOW, or
-    humidity or CO2 exceed their configured max, CLOSED otherwise. Note
-    this is the opposite temperature condition from the exhaust fans
-    (which trip on too HOT) -- that's intentional, per how this
-    incubator is designed to use the vents (open them to admit outside
-    air when the enclosure's running cold, alongside the Peltier's own
-    heating response), not a mistake to "fix" into matching the fans.
+    -- see _update_ventilation(): OPEN if humidity or CO2 exceed their
+    configured max, CLOSED otherwise. Vents are deliberately independent
+    of temperature -- unlike the exhaust fans below (which do trip on
+    too HOT), the vents only respond to humidity/CO2; temperature
+    regulation is left entirely to the Peltier.
 
     SG90 wiring (BCM numbering):
       VENT1 servo signal -> GPIO20 (physical pin 38)
@@ -343,7 +341,7 @@ class Control:
     # Duty cycle applied to a vent's paired fan while that vent is
     # open (0 while closed). Tune down from 100 for a quieter/gentler
     # airflow if full speed is more than the vent actually needs.
-    VENT_FAN_DUTY_CYCLE = 50.0
+    VENT_FAN_DUTY_CYCLE = 100.0
 
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
@@ -617,12 +615,10 @@ class Control:
             exceeds co2_max (each check only applied when its limit is
             set), OFF otherwise.
           - Vents (VENT1/VENT2 SG90 servos, see
-            open_vents()/close_vents()) -- OPEN if current temperature
-            is BELOW temp_min, OR current humidity exceeds
-            humidity_max, OR current CO2 exceeds co2_max, CLOSED
-            otherwise. The temperature condition is deliberately the
-            opposite of the fans' (cold, not hot) -- see the class
-            docstring.
+            open_vents()/close_vents()) -- OPEN if current humidity
+            exceeds humidity_max, OR current CO2 exceeds co2_max,
+            CLOSED otherwise. Deliberately not temperature-gated at
+            all, unlike the fans above -- see the class docstring.
 
         Throttled to EXHAUST_CHECK_INTERVAL_S rather than running every
         regulate_temp() cycle, since it needs humidity/CO2 readings and
@@ -639,7 +635,6 @@ class Control:
         current_co2 = self.sensor.get_co2()
 
         too_hot = current_temp is not None and current_temp > self.temp_max
-        too_cold = current_temp is not None and current_temp < self.temp_min
         too_humid = (
             self.humidity_max is not None
             and current_humidity is not None
@@ -651,12 +646,31 @@ class Control:
             and current_co2 > self.co2_max
         )
 
+        # Logged every time this actually runs (i.e. past the throttle
+        # above) so "the vent didn't open/close when I expected" can be
+        # checked against what the loop actually saw and decided, rather
+        # than guessed at. humidity_max/co2_max showing as None means
+        # that check is disabled (never set via Settings) -- a common
+        # reason a vent doesn't react to something is a limit that was
+        # never actually configured, not a bug in the vent itself. temp
+        # is reported here only because it still drives the exhaust
+        # fans below -- the vents no longer look at it at all.
+        logger.info(
+            "Ventilation check: temp=%s (max=%.1f) humidity=%s (max=%s) "
+            "co2=%s (max=%s) -> too_hot=%s too_humid=%s too_much_co2=%s",
+            current_temp, self.temp_max, current_humidity,
+            self.humidity_max, current_co2, self.co2_max,
+            too_hot, too_humid, too_much_co2,
+        )
+
         if too_hot or too_humid or too_much_co2:
             self.exhaust_fans_on()
         else:
             self.exhaust_fans_off()
 
-        if too_cold or too_humid or too_much_co2:
+        # Vents respond only to humidity/CO2 -- temperature no longer
+        # factors into whether they open or close (see class docstring).
+        if too_humid or too_much_co2:
             self.open_vents()
         else:
             self.close_vents()
@@ -953,8 +967,18 @@ class Control:
             return
         logger.info("Vents OPENING")
         self.vent_fans_on()
+        target_duty_cycle = self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG)
+        # Logged so a servo that still doesn't move can be told apart
+        # from this code path never being reached at all -- if this line
+        # shows up but nothing physically moves, the problem is
+        # downstream of Python (signal quality, power, or mechanical
+        # load), not the control logic.
+        logger.info(
+            "Vents: commanding servos on pins %s to OPEN angle=%d deg (duty=%.2f%%)",
+            self.VENT_SERVO_PINS, self.VENT_SERVO_OPEN_ANGLE_DEG, target_duty_cycle,
+        )
         for servo_pwm in self._vent_servo_pwms:
-            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG))
+            servo_pwm.ChangeDutyCycle(target_duty_cycle)
         time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self._vents_open = True
         logger.info("Vents OPEN")
@@ -970,8 +994,13 @@ class Control:
         if not self._vents_open:
             return
         logger.info("Vents CLOSING")
+        target_duty_cycle = self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG)
+        logger.info(
+            "Vents: commanding servos on pins %s to CLOSE angle=%d deg (duty=%.2f%%)",
+            self.VENT_SERVO_PINS, self.VENT_SERVO_CLOSED_ANGLE_DEG, target_duty_cycle,
+        )
         for servo_pwm in self._vent_servo_pwms:
-            servo_pwm.ChangeDutyCycle(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
+            servo_pwm.ChangeDutyCycle(target_duty_cycle)
         time.sleep(self.VENT_SERVO_MOVE_TIME_S)
         self.vent_fans_off()
         self._vents_open = False
