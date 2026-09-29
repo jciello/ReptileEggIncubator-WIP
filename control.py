@@ -33,41 +33,60 @@ class Control:
       B+/B- -> Peltier supply rail (separate, higher-current PSU)
       M+/M- -> Peltier terminals
 
-    Four fans are switched through a 4-relay module (all 4 channels
-    used) rather than driven from the Pi directly, since the Pi's GPIOs
-    can't source enough current for fans. The relays are powered by
-    their own 12V 5A adapter -- entirely separate from the Pi and from
-    the Peltier's own supply rail.
+    Four fans in two groups. The two Peltier heatsink fans are switched
+    through channels IN1/IN2 of a 4-relay module (IN3/IN4 are now unused
+    and free), and the two enclosure exhaust fans share ONE logic-level
+    N-channel MOSFET (IRLZ44N) driven straight from a Pi GPIO -- neither
+    is driven from the Pi's pins directly since a GPIO can't source
+    enough current for fans. The relays and fans are powered by their
+    own 12V 5A adapter -- entirely separate from the Pi and from the
+    Peltier's own supply rail.
 
     The 4 fans split into two independently-controlled groups:
       - IN1/IN2: mounted on the Peltier's own heatsinks. Mirror its
         drive state -- on whenever it's actively heating or cooling,
         off when idle (see regulate_temp()).
-      - IN3/IN4: enclosure exhaust fans. Controlled independently based
-        on temperature/humidity/CO2 thresholds (see
-        _update_ventilation()), NOT tied to whatever the Peltier
-        happens to be doing at that instant -- e.g. they can run to
-        vent excess humidity or CO2 even while the Peltier itself is
-        idle. They trip whenever temperature, humidity, or CO2 goes
-        ABOVE its configured max.
+      - Exhaust fans (one shared MOSFET): enclosure exhaust fans.
+        Controlled independently based on temperature/humidity/CO2
+        thresholds (see _update_ventilation()), NOT tied to whatever
+        the Peltier happens to be doing at that instant -- e.g. they
+        can run to vent excess humidity or CO2 even while the Peltier
+        itself is idle. They trip whenever temperature, humidity, or
+        CO2 goes ABOVE its configured max. Both fans always switch
+        together (one MOSFET = one on/off).
 
-    4-relay module wiring (BCM numbering):
+    2 of the 4 relay-module channels used (BCM numbering):
       VCC  -> Pi 5V           (logic side -- powers the relay coils/optos)
       GND  -> Pi GND          (shared reference; required for INx to work)
       IN1  -> GPIO5  (pin 29) (Peltier fan 1)
       IN2  -> GPIO6  (pin 31) (Peltier fan 2)
-      IN3  -> GPIO22 (pin 15) (exhaust fan 1)
-      IN4  -> GPIO27 (pin 13) (exhaust fan 2)
 
-    High-current side, per fan channel:
+    High-current side, per Peltier fan channel:
       12V adapter (+) -> relay COM
       relay NC        -> fan (+)   (NC, not NO -- fans are powered when
                                      the relay is DE-energized; energizing
                                      it breaks the connection and cuts
                                      fan power. See peltier_fans_on()/
-                                     peltier_fans_off()/exhaust_fans_on()/
-                                     exhaust_fans_off().)
-      fan (-)         -> 12V adapter GND (common return, shared by all 4 fans)
+                                     peltier_fans_off().)
+      fan (-)         -> 12V adapter GND (common return)
+
+    Exhaust fan MOSFET wiring (low-side switching, both fans in parallel):
+      IRLZ44N Gate   -> GPIO22 (pin 15), through a ~220 ohm series
+                        resistor, plus a ~10k pull-down from Gate to GND
+                        so the fans stay OFF while the Pi is booting
+                        and the pin is still floating.
+      IRLZ44N Source -> GND, common with the 12V adapter's GND and the
+                        Pi's GND.
+      IRLZ44N Drain  -> exhaust fan 1 (-) AND exhaust fan 2 (-), tied
+                        together.
+      fan 1 (+) and fan 2 (+) -> 12V adapter (+) (matching your fans'
+                        rating).
+      A flyback diode across each fan's leads (cathode to fan +) is
+      cheap insurance if they're bare 2-wire DC fans. Add up both
+      fans' running current -- the MOSFET only sees the total, and it
+      also comes out of the same 12V adapter as the relay side.
+      Drive is plain on/off: GPIO HIGH = both fans on, LOW = both off
+      (see exhaust_fans_on()/exhaust_fans_off()).
 
     Most cheap opto-isolated relay boards are active-LOW (a LOW signal on
     INx closes/energizes that relay); see RELAY_ACTIVE_LOW below if yours
@@ -173,7 +192,7 @@ class Control:
     close_vents() so each fan tracks its own vent's motion exactly
     (fan switches on right as that vent starts opening, off once it's
     fully closed again). These are separate from, and independent of,
-    the enclosure exhaust fans (IN3/IN4) described above -- both are
+    the enclosure exhaust fans (shared MOSFET) described above -- both are
     colloquially "exhaust fans" but this file calls the vent-mounted
     pair "vent fans" specifically to keep the two apart in code/logs.
 
@@ -220,8 +239,9 @@ class Control:
 
     FAN1_RELAY_PIN = 5    # GPIO5  (pin 29) -> 4-relay module IN1 (Peltier fan 1)
     FAN2_RELAY_PIN = 6    # GPIO6  (pin 31) -> 4-relay module IN2 (Peltier fan 2)
-    FAN3_RELAY_PIN = 22   # GPIO22 (pin 15) -> 4-relay module IN3 (exhaust fan 1)
-    FAN4_RELAY_PIN = 27   # GPIO27 (pin 13) -> 4-relay module IN4 (exhaust fan 2)
+    # Both exhaust fans share ONE IRLZ44N gate (GPIO22, previously relay
+    # IN3). GPIO27 (pin 13), previously relay IN4, is now free.
+    EXHAUST_FAN_MOSFET_PIN = 22   # GPIO22 (pin 15) -> exhaust fans' shared IRLZ44N gate (via series resistor)
 
     WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay
 
@@ -241,13 +261,13 @@ class Control:
     VENT_FAN_PWM_PINS = (VENT1_FAN_PWM_PIN, VENT2_FAN_PWM_PIN)
 
     # IN1/IN2 sit on the Peltier's own heatsinks and mirror its drive
-    # state (see regulate_temp()). IN3/IN4 are enclosure exhaust fans,
-    # controlled independently based on temp/humidity thresholds (see
-    # _update_ventilation()) -- they're NOT tied to whether the Peltier
-    # happens to be actively driving at that instant.
+    # state (see regulate_temp()). The exhaust fans are enclosure fans
+    # on a single shared MOSFET, controlled independently based on
+    # temp/humidity thresholds (see _update_ventilation()) -- they're
+    # NOT tied to whether the Peltier happens to be actively driving at
+    # that instant.
     PELTIER_FAN_PINS = (FAN1_RELAY_PIN, FAN2_RELAY_PIN)
-    EXHAUST_FAN_PINS = (FAN3_RELAY_PIN, FAN4_RELAY_PIN)
-    FAN_RELAY_PINS = PELTIER_FAN_PINS + EXHAUST_FAN_PINS  # all 4, for setup/cleanup
+    FAN_RELAY_PINS = PELTIER_FAN_PINS  # relay-switched fans only, for setup/cleanup
 
     # Flip to False if your specific relay board is active-HIGH instead
     # (closes the relay on a HIGH signal rather than LOW).
@@ -275,7 +295,7 @@ class Control:
     # are always logged immediately regardless of this.
     STATUS_LOG_INTERVAL_S = 30.0
 
-    # Exhaust fans (IN3/IN4) are re-evaluated on this cadence rather than
+    # Exhaust fans (shared MOSFET) are re-evaluated on this cadence rather than
     # every single regulate_temp() cycle. DHT22 reads are slow and not
     # meant to be polled faster than ~1-2s, and app.py's own background
     # loop is already reading the same shared Sensor instance every 5s --
@@ -364,6 +384,9 @@ class Control:
         GPIO.setup(self.L_EN_PIN, GPIO.OUT)
         for pin in self.FAN_RELAY_PINS:
             GPIO.setup(pin, GPIO.OUT)
+        # Exhaust fan MOSFET gate: start LOW so the fans can't blip on
+        # before exhaust_fans_off() runs below.
+        GPIO.setup(self.EXHAUST_FAN_MOSFET_PIN, GPIO.OUT, initial=GPIO.LOW)
         GPIO.setup(self.WATER_VALVE_PIN, GPIO.OUT)
         for pin in self.VENT_SERVO_PINS:
             GPIO.setup(pin, GPIO.OUT)
@@ -508,7 +531,7 @@ class Control:
         """
         Updates the allowed humidity range -- e.g. from the
         humidity_min/humidity_max Settings fields. humidity_max drives
-        the exhaust fans (IN3/IN4, see _update_ventilation());
+        the exhaust fans (see _update_ventilation());
         humidity_min drives the water valve's humidity-burst logic (see
         _update_water_valve()) -- dropping below it means the air's too
         dry, and the fix is adding water for evaporation, not venting.
@@ -526,7 +549,7 @@ class Control:
     def set_co2_limits(self, co2_max):
         """
         Updates the CO2 ceiling used to trigger the exhaust fans
-        (IN3/IN4) -- e.g. from the co2_max Settings field. Pass None to
+        -- e.g. from the co2_max Settings field. Pass None to
         disable CO2-based exhaust triggering entirely.
         """
         with self._lock:
@@ -608,7 +631,7 @@ class Control:
         both need the same humidity/CO2 reads and there's no reason to
         poll the slow DHT22/SCD40 twice for two different actuators:
 
-          - Enclosure exhaust fans (IN3/IN4) -- independent of the
+          - Enclosure exhaust fans (shared MOSFET) -- independent of the
             Peltier heatsink fans and of whatever state the Peltier
             itself is in. ON if current temperature exceeds temp_max,
             OR current humidity exceeds humidity_max, OR current CO2
@@ -790,7 +813,7 @@ class Control:
         self._last_status_log_time = now
 
     def regulate_humidity(self, min_humidity, max_humidity):
-        # The exhaust fans (IN3/IN4) are now actually wired up -- see
+        # The exhaust fans (shared MOSFET) are now actually wired up -- see
         # _update_ventilation(), called automatically from
         # regulate_temp() on every control loop tick. This method is
         # kept as a simple manual/external read; set_humidity_limits()
@@ -799,7 +822,7 @@ class Control:
         return current_humidity
 
     def regulate_co2(self, max_co2):
-        # Also wired into the exhaust fans (IN3/IN4) now -- see
+        # Also wired into the exhaust fans (shared MOSFET) now -- see
         # _update_ventilation(), called automatically from
         # regulate_temp() on every control loop tick. This method is
         # kept as a simple manual/external read; set_co2_limits() is
@@ -904,22 +927,21 @@ class Control:
 
     def exhaust_fans_on(self):
         """
-        Turns the enclosure exhaust fans (IN3/IN4) on. Same NC wiring as
-        the Peltier fans -- de-energizing opens the relay and powers
-        the fan.
+        Turns both enclosure exhaust fans on by driving their single
+        shared IRLZ44N gate HIGH. This is a MOSFET, not a relay, so it
+        does NOT go through _set_relay()/RELAY_ACTIVE_LOW -- HIGH is
+        always "on" here.
         """
         if not self._exhaust_fans_on:
             logger.info("Exhaust fans ON")
-        for pin in self.EXHAUST_FAN_PINS:
-            self._set_relay(pin, False)
+        GPIO.output(self.EXHAUST_FAN_MOSFET_PIN, GPIO.HIGH)
         self._exhaust_fans_on = True
 
     def exhaust_fans_off(self):
-        """Turns the enclosure exhaust fans (IN3/IN4) off."""
+        """Turns both enclosure exhaust fans off (MOSFET gate LOW)."""
         if self._exhaust_fans_on:
             logger.info("Exhaust fans OFF")
-        for pin in self.EXHAUST_FAN_PINS:
-            self._set_relay(pin, True)
+        GPIO.output(self.EXHAUST_FAN_MOSFET_PIN, GPIO.LOW)
         self._exhaust_fans_on = False
 
     def _servo_angle_to_duty_cycle(self, angle_deg):
@@ -936,7 +958,7 @@ class Control:
     def vent_fans_on(self):
         """
         Turns both vent-mounted fans on (see class docstring -- these
-        are separate from the enclosure exhaust fans, IN3/IN4), by
+        are separate from the enclosure exhaust fans, shared MOSFET), by
         setting each fan's IRLZ44N gate PWM to VENT_FAN_DUTY_CYCLE.
         """
         if not self._vent_fans_on:
@@ -1067,7 +1089,7 @@ class Control:
                 logger.exception("Error cleaning up sensor")
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
-            *self.FAN_RELAY_PINS, self.WATER_VALVE_PIN,
+            *self.FAN_RELAY_PINS, self.EXHAUST_FAN_MOSFET_PIN, self.WATER_VALVE_PIN,
             *self.VENT_SERVO_PINS, *self.VENT_FAN_PWM_PINS,
         ])
 
