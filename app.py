@@ -313,6 +313,11 @@ def index():
     return send_from_directory(".", "code.html")
 
 
+@app.route("/log")
+def data_log_page():
+    return send_from_directory(".", "datalog.html")
+
+
 @app.route("/api/data")
 def api_data():
     with _state_lock:
@@ -406,6 +411,78 @@ def api_history():
         {"ts": r["bucket_ts"], "temp": r["temp"], "humidity": r["humidity"],
          "co2": r["co2"]} for r in rows
     ]})
+
+
+LOG_MAX_HOURS = 24 * RETENTION_DAYS   # matches how long rows are kept
+LOG_MAX_ROWS  = 20000                 # cap per request so the page/PDF stay usable
+LOG_BUCKETS   = {0, 60, 300, 3600}    # 0 = raw rows, otherwise averaged per N seconds
+
+
+@app.route("/api/log")
+def api_log():
+    """
+    Raw (or bucket-averaged) rows for the Data Log page.
+
+    Query params:
+      table   "env" (readings) or "pulse" (pulse_readings)   default "env"
+      hours   look-back window, capped at LOG_MAX_HOURS       default 1
+      bucket  0 (raw) | 60 | 300 | 3600 seconds                default 0
+      channel optional egg id filter (pulse table only)
+
+    Returns newest-first: { "rows": [...], "truncated": bool }
+    """
+    table = request.args.get("table", "env")
+    try:
+        hours = max(1, min(int(request.args.get("hours", 1)), LOG_MAX_HOURS))
+        bucket = int(request.args.get("bucket", 0))
+    except ValueError:
+        return jsonify({"error": "invalid parameters"}), 400
+    if bucket not in LOG_BUCKETS or table not in ("env", "pulse"):
+        return jsonify({"error": "invalid parameters"}), 400
+
+    channel = request.args.get("channel", "")
+    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    bucket_expr = (
+        "strftime('%Y-%m-%dT%H:%M:%S', (CAST(strftime('%s', ts) AS INTEGER) / ?) * ?, 'unixepoch')"
+    )
+
+    try:
+        with get_db() as conn:
+            if table == "env" and bucket == 0:
+                sql = ("SELECT ts, temp, humidity, co2, water FROM readings "
+                       "WHERE ts >= ? ORDER BY ts DESC LIMIT ?")
+                args = (cutoff, LOG_MAX_ROWS + 1)
+            elif table == "env":
+                # MAX(id) makes SQLite take the bare `water` column from the
+                # newest row in the bucket (water is a label, not averageable).
+                sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
+                       "AVG(humidity) AS humidity, AVG(co2) AS co2, water, MAX(id) AS _last "
+                       "FROM readings WHERE ts >= ? GROUP BY 1 ORDER BY 1 DESC LIMIT ?")
+                args = (bucket, bucket, cutoff, LOG_MAX_ROWS + 1)
+            else:
+                chan_sql, chan_args = "", ()
+                if channel != "":
+                    chan_sql, chan_args = " AND channel = ?", (int(channel),)
+                if bucket == 0:
+                    sql = ("SELECT ts, channel, bpm, ir_raw, finger_on FROM pulse_readings "
+                           "WHERE ts >= ?" + chan_sql + " ORDER BY ts DESC, channel ASC LIMIT ?")
+                    args = (cutoff,) + chan_args + (LOG_MAX_ROWS + 1,)
+                else:
+                    sql = ("SELECT " + bucket_expr + " AS ts, channel, AVG(bpm) AS bpm, "
+                           "AVG(ir_raw) AS ir_raw, MAX(finger_on) AS finger_on "
+                           "FROM pulse_readings WHERE ts >= ?" + chan_sql +
+                           " GROUP BY 1, channel ORDER BY 1 DESC, channel ASC LIMIT ?")
+                    args = (bucket, bucket, cutoff) + chan_args + (LOG_MAX_ROWS + 1,)
+            rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+    except (ValueError, sqlite3.Error) as exc:
+        log.error("DB log error: %s", exc)
+        return jsonify({"rows": [], "truncated": False, "error": str(exc)}), 500
+
+    truncated = len(rows) > LOG_MAX_ROWS
+    rows = rows[:LOG_MAX_ROWS]
+    for r in rows:
+        r.pop("_last", None)
+    return jsonify({"rows": rows, "truncated": truncated})
 
 
 @app.route("/api/settings", methods=["GET"])

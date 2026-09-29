@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html class="light" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Incubator Data Log</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&amp;family=Hanken+Grotesk:wght@400;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script>
+  tailwind.config = {
+    darkMode: "class",
+    theme: { extend: {
+      colors: {
+        "primary": "#0d6016", "primary-container": "#2d7a2d", "on-primary-container": "#b6ffaa",
+        "secondary-container": "#c6edbe", "on-surface": "#191c1d", "on-surface-variant": "#40493d",
+        "outline-variant": "#c0cab9", "surface-container-lowest": "#ffffff",
+        "surface-container-low": "#f3f4f5", "surface-container": "#edeeef", "error": "#ba1a1a"
+      },
+      borderRadius: { DEFAULT: "0.125rem", lg: "0.25rem", xl: "0.5rem", full: "0.75rem" },
+      spacing: { base: "4px", gutter: "12px", md: "16px", lg: "24px", xl: "32px", xs: "8px" },
+      fontFamily: { "data-mono": ["JetBrains Mono"], "label-caps": ["JetBrains Mono"], "body-md": ["Hanken Grotesk"] }
+    } }
+  };
+</script>
+<style>
+  body { background-color: #2d7a2d; color: #191c1d; font-family: 'Hanken Grotesk', sans-serif; margin: 0; }
+  .material-symbols-outlined { font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; }
+  .mono { font-family: 'JetBrains Mono', monospace; }
+  .tool-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 0.5rem;
+    background: #2d7a2d; color: #b6ffaa; font-family: 'JetBrains Mono', monospace; font-size: 13px;
+    letter-spacing: 0.08em; transition: all .15s; cursor: pointer; border: 0; text-decoration: none; }
+  .tool-btn:hover { background: #0d6016; }
+  .tool-btn:active { transform: scale(.96); }
+  .tool-btn.ghost { background: #edeeef; color: #40493d; border: 1px solid #c0cab9; }
+  .tool-btn.ghost:hover { background: #e1e3e4; }
+  .tool-btn:disabled { opacity: .4; cursor: not-allowed; }
+  .tab { padding: 8px 16px; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: .08em;
+    border-radius: 0.5rem; border: 1px solid #c0cab9; background: #f3f4f5; color: #40493d; cursor: pointer; }
+  .tab.active { background: #2d7a2d; color: #b6ffaa; border-color: #2d7a2d; }
+  select { font-family: 'JetBrains Mono', monospace; font-size: 13px; }
+
+  table.log { width: 100%; border-collapse: collapse; font-family: 'JetBrains Mono', monospace; font-size: 14px; }
+  table.log th { position: sticky; top: 0; background: #edeeef; text-align: left; padding: 10px 14px;
+    border-bottom: 2px solid #c0cab9; font-weight: 500; letter-spacing: .06em; font-size: 12px; color: #40493d;
+    white-space: nowrap; }
+  table.log th.sortable { cursor: pointer; user-select: none; }
+  table.log td { padding: 8px 14px; border-bottom: 1px solid #e1e3e4; white-space: nowrap; }
+  table.log tbody tr:nth-child(even) { background: #f8f9fa; }
+  .muted { color: #9aa39a; }
+
+  #print-header { display: none; }
+
+  @media print {
+    @page { margin: 12mm; }
+    body { background: #fff !important; }
+    .no-print { display: none !important; }
+    #print-header { display: block; margin-bottom: 10px; }
+    #shell { padding: 0 !important; }
+    #card { border: 0 !important; box-shadow: none !important; padding: 0 !important; border-radius: 0 !important; }
+    #table-wrap { overflow: visible !important; max-height: none !important; border: 0 !important; }
+    table.log { font-size: 10px; }
+    table.log th { position: static; background: #eee !important; padding: 4px 8px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    table.log td { padding: 3px 8px; }
+    table.log thead { display: table-header-group; }
+    table.log tr { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div id="shell" class="min-h-screen p-gutter md:p-xl">
+  <div id="card" class="bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col gap-md">
+
+    <!-- Header -->
+    <div class="no-print flex flex-wrap justify-between items-center gap-md border-b border-outline-variant/30 pb-md">
+      <div class="flex items-center gap-md">
+        <a href="/" class="tool-btn ghost" title="Back to dashboard"><span class="material-symbols-outlined text-base">arrow_back</span> DASHBOARD</a>
+        <h1 class="font-label-caps text-on-surface-variant tracking-[0.2em] text-lg">DATA LOG</h1>
+      </div>
+      <div class="flex flex-wrap gap-xs">
+        <button id="btn-csv" class="tool-btn" disabled><span class="material-symbols-outlined text-base">download</span> CSV</button>
+        <button id="btn-pdf" class="tool-btn" disabled><span class="material-symbols-outlined text-base">picture_as_pdf</span> SAVE PDF</button>
+        <button id="btn-print" class="tool-btn" disabled><span class="material-symbols-outlined text-base">print</span> PRINT</button>
+      </div>
+    </div>
+
+    <!-- Print-only header -->
+    <div id="print-header">
+      <div class="mono" style="font-size:16px;font-weight:700;">Reptile Incubator — Data Log</div>
+      <div id="print-meta" class="mono" style="font-size:11px;color:#40493d;margin-top:4px;"></div>
+    </div>
+
+    <!-- Controls -->
+    <div class="no-print flex flex-wrap items-end gap-md">
+      <div class="flex gap-xs">
+        <button class="tab active" data-table="env">ENVIRONMENT</button>
+        <button class="tab" data-table="pulse">PULSE SENSORS</button>
+      </div>
+      <label class="flex flex-col gap-1 font-label-caps text-xs text-on-surface-variant tracking-widest">RANGE
+        <select id="sel-hours" class="rounded-xl border-outline-variant py-1">
+          <option value="1" selected>Last 1 hour</option>
+          <option value="6">Last 6 hours</option>
+          <option value="24">Last 24 hours</option>
+          <option value="72">Last 3 days</option>
+          <option value="168">Last 7 days</option>
+          <option value="744">Last 31 days</option>
+        </select>
+      </label>
+      <label class="flex flex-col gap-1 font-label-caps text-xs text-on-surface-variant tracking-widest">RESOLUTION
+        <select id="sel-bucket" class="rounded-xl border-outline-variant py-1">
+          <option value="0" selected>Every reading (raw)</option>
+          <option value="60">1-minute average</option>
+          <option value="300">5-minute average</option>
+          <option value="3600">1-hour average</option>
+        </select>
+      </label>
+      <label id="wrap-channel" class="hidden flex-col gap-1 font-label-caps text-xs text-on-surface-variant tracking-widest">EGG
+        <select id="sel-channel" class="rounded-xl border-outline-variant py-1">
+          <option value="" selected>All eggs</option>
+          <option value="0">Egg 0</option><option value="1">Egg 1</option><option value="2">Egg 2</option><option value="3">Egg 3</option>
+          <option value="4">Egg 4</option><option value="5">Egg 5</option><option value="6">Egg 6</option><option value="7">Egg 7</option>
+        </select>
+      </label>
+      <button id="btn-refresh" class="tool-btn ghost"><span class="material-symbols-outlined text-base">refresh</span> REFRESH</button>
+    </div>
+
+    <div id="status" class="no-print font-label-caps text-sm text-on-surface-variant"></div>
+
+    <!-- Table -->
+    <div id="table-wrap" class="border border-outline-variant/40 rounded-xl overflow-auto" style="max-height: calc(100vh - 340px); min-height: 200px;">
+      <table class="log">
+        <thead id="thead"></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+
+    <!-- Pagination -->
+    <div id="pager" class="no-print flex items-center justify-between font-label-caps text-sm text-on-surface-variant">
+      <button id="pg-prev" class="tool-btn ghost"><span class="material-symbols-outlined text-base">chevron_left</span> PREV</button>
+      <span id="pg-label"></span>
+      <button id="pg-next" class="tool-btn ghost">NEXT <span class="material-symbols-outlined text-base">chevron_right</span></button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var PAGE_SIZE = 100;
+
+  var COLUMNS = {
+    env: [
+      { key: "ts",       label: "TIME",         fmt: fmtTime },
+      { key: "temp",     label: "TEMP (°C)",    fmt: num2 },
+      { key: "humidity", label: "HUMIDITY (%)", fmt: num2 },
+      { key: "co2",      label: "CO₂ (ppm)",    fmt: int0 },
+      { key: "water",    label: "WATER",        fmt: txt }
+    ],
+    pulse: [
+      { key: "ts",        label: "TIME",         fmt: fmtTime },
+      { key: "channel",   label: "EGG",          fmt: int0 },
+      { key: "bpm",       label: "BPM",          fmt: num2 },
+      { key: "ir_raw",    label: "IR (RAW)",     fmt: int0 },
+      { key: "finger_on", label: "EGG DETECTED", fmt: yesNo }
+    ]
+  };
+
+  var state = { table: "env", rows: [], truncated: false, page: 0, newestFirst: true, printing: false,
+                loadedAt: null, meta: null };
+
+  var el = {
+    thead: document.getElementById("thead"), tbody: document.getElementById("tbody"),
+    status: document.getElementById("status"), pager: document.getElementById("pager"),
+    pgLabel: document.getElementById("pg-label"), pgPrev: document.getElementById("pg-prev"),
+    pgNext: document.getElementById("pg-next"), hours: document.getElementById("sel-hours"),
+    bucket: document.getElementById("sel-bucket"), channel: document.getElementById("sel-channel"),
+    wrapChannel: document.getElementById("wrap-channel"), printMeta: document.getElementById("print-meta"),
+    csv: document.getElementById("btn-csv"), pdf: document.getElementById("btn-pdf"), print: document.getElementById("btn-print")
+  };
+
+  // ---- formatting helpers -------------------------------------------------
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function parseUtc(ts) { return new Date(ts + "Z"); }   // DB stores UTC
+  function fmtTime(ts) {
+    var d = parseUtc(ts);
+    if (isNaN(d)) return ts;
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+           pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+  function num2(v)  { return v === null || v === undefined ? "" : String(Number(Number(v).toFixed(2))); }
+  function int0(v)  { return v === null || v === undefined ? "" : String(Math.round(Number(v))); }
+  function txt(v)   { return v === null || v === undefined ? "" : String(v); }
+  function yesNo(v) { return v === null || v === undefined ? "" : (Number(v) ? "Yes" : "No"); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+
+  function stamp() {
+    var d = new Date();
+    return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes());
+  }
+  function baseName() { return "incubator-" + (state.table === "env" ? "environment" : "pulse") + "-log-" + stamp(); }
+
+  // ---- data ---------------------------------------------------------------
+  function sortedRows() {
+    // Server returns newest-first; flip for oldest-first.
+    return state.newestFirst ? state.rows : state.rows.slice().reverse();
+  }
+
+  function load() {
+    var table = state.table;
+    var q = "table=" + table + "&hours=" + el.hours.value + "&bucket=" + el.bucket.value;
+    if (table === "pulse" && el.channel.value !== "") q += "&channel=" + el.channel.value;
+
+    el.status.textContent = "Loading…";
+    setActions(false);
+    fetch("/api/log?" + q)
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (data) {
+        if (table !== state.table) return;   // user switched tabs while loading
+        state.rows = data.rows || [];
+        state.truncated = !!data.truncated;
+        state.page = 0;
+        state.loadedAt = new Date();
+        state.meta = {
+          range: el.hours.options[el.hours.selectedIndex].text,
+          resolution: el.bucket.options[el.bucket.selectedIndex].text,
+          egg: table === "pulse" ? el.channel.options[el.channel.selectedIndex].text : null
+        };
+        render();
+      })
+      .catch(function (err) {
+        console.warn("[incubator] Failed to load log:", err);
+        state.rows = [];
+        render();
+        el.status.textContent = "Could not load data (" + err.message + ").";
+      });
+  }
+
+  // ---- rendering ----------------------------------------------------------
+  function setActions(on) { el.csv.disabled = el.pdf.disabled = el.print.disabled = !on; }
+
+  function renderHead() {
+    var cols = COLUMNS[state.table];
+    el.thead.innerHTML = "<tr>" + cols.map(function (c) {
+      if (c.key === "ts") {
+        return '<th class="sortable" id="th-ts" title="Click to reverse order">' + c.label +
+               (state.newestFirst ? " ▼" : " ▲") + "</th>";
+      }
+      return "<th>" + c.label + "</th>";
+    }).join("") + "</tr>";
+    document.getElementById("th-ts").addEventListener("click", function () {
+      state.newestFirst = !state.newestFirst; state.page = 0; render();
+    });
+  }
+
+  function render() {
+    renderHead();
+    var cols = COLUMNS[state.table];
+    var rows = sortedRows();
+    var total = rows.length;
+    var showAll = state.printing;
+    var start = showAll ? 0 : state.page * PAGE_SIZE;
+    var end = showAll ? total : Math.min(total, start + PAGE_SIZE);
+
+    var html = "";
+    for (var i = start; i < end; i++) {
+      var r = rows[i];
+      html += "<tr>" + cols.map(function (c) {
+        var v = c.fmt(r[c.key]);
+        return "<td>" + (v === "" ? '<span class="muted">—</span>' : esc(v)) + "</td>";
+      }).join("") + "</tr>";
+    }
+    if (!total) html = '<tr><td colspan="' + cols.length + '" class="muted" style="padding:24px;text-align:center;">No data in this range.</td></tr>';
+    el.tbody.innerHTML = html;
+
+    var pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    el.pgLabel.textContent = total ? "ROWS " + (start + 1) + "–" + end + " OF " + total + "  ·  PAGE " + (state.page + 1) + "/" + pages : "";
+    el.pgPrev.disabled = state.page <= 0;
+    el.pgNext.disabled = state.page >= pages - 1;
+    el.pager.style.display = total > PAGE_SIZE ? "flex" : "none";
+
+    var msg = total + " row" + (total === 1 ? "" : "s");
+    if (state.truncated) msg += " — showing only the newest " + total + "; pick a shorter range or coarser resolution to see everything";
+    if (!showAll) el.status.textContent = msg;
+    if (state.meta) {
+      el.printMeta.textContent = state.meta.range + " · " + state.meta.resolution +
+        (state.meta.egg ? " · " + state.meta.egg : "") + " · " + total + " rows" +
+        (state.truncated ? " (truncated to newest)" : "") + " · Times are local · Generated " + fmtTime(state.loadedAt.toISOString().slice(0, 19));
+    }
+    setActions(total > 0);
+  }
+
+  // ---- CSV ----------------------------------------------------------------
+  function csvCell(v) {
+    v = String(v);
+    return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  }
+  function downloadCsv() {
+    var cols = COLUMNS[state.table];
+    var header = ["timestamp_local", "timestamp_utc"].concat(cols.slice(1).map(function (c) { return c.key; }));
+    var lines = [header.join(",")];
+    sortedRows().forEach(function (r) {
+      var cells = [fmtTime(r.ts), r.ts + "Z"];
+      cols.slice(1).forEach(function (c) {
+        var v = r[c.key];
+        // Raw values in the file (not the rounded display text), yes/no as 1/0.
+        cells.push(v === null || v === undefined ? "" : v);
+      });
+      lines.push(cells.map(csvCell).join(","));
+    });
+    var blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = baseName() + ".csv";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+
+  // ---- print / save as PDF ------------------------------------------------
+  // "Save PDF" opens the browser's print dialog; choose "Save as PDF" as the
+  // destination there. The document title becomes the suggested filename.
+  var originalTitle = document.title;
+  window.addEventListener("beforeprint", function () {
+    state.printing = true; document.title = baseName(); render();
+  });
+  window.addEventListener("afterprint", function () {
+    state.printing = false; document.title = originalTitle; render();
+  });
+
+  // ---- events -------------------------------------------------------------
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
+    t.addEventListener("click", function () {
+      if (state.table === t.dataset.table) return;
+      document.querySelector(".tab.active").classList.remove("active");
+      t.classList.add("active");
+      state.table = t.dataset.table;
+      state.rows = [];
+      el.wrapChannel.classList.toggle("hidden", state.table !== "pulse");
+      el.wrapChannel.classList.toggle("flex", state.table === "pulse");
+      load();
+    });
+  });
+  [el.hours, el.bucket, el.channel].forEach(function (s) { s.addEventListener("change", load); });
+  document.getElementById("btn-refresh").addEventListener("click", load);
+  el.pgPrev.addEventListener("click", function () { state.page--; render(); });
+  el.pgNext.addEventListener("click", function () { state.page++; render(); });
+  el.csv.addEventListener("click", downloadCsv);
+  el.pdf.addEventListener("click", function () { window.print(); });
+  el.print.addEventListener("click", function () { window.print(); });
+
+  load();
+})();
+</script>
+</body>
+</html>
