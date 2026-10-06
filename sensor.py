@@ -234,6 +234,10 @@ class Sensor:
         self._water_lock    = threading.Lock()
 
         self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
+        # Last good DHT22 reading, so one bad read doesn't look like a
+        # disconnected sensor (see get_humidity()).
+        self._last_humidity     = None
+        self._last_humidity_ts  = 0.0
 
         self._load_onewire_kernel_modules()
         self._check_onewire_devices()
@@ -530,22 +534,34 @@ class Sensor:
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
+    DHT_MAX_STALE_S = 30  # keep serving the last good humidity for this long
+
     def get_humidity(self):
-        """Reads DHT22 humidity sensor. Returns None if no reading is available."""
+        """
+        Reads DHT22 humidity. Returns None if no reading is available.
+
+        DHT22 reads on a bit-banged GPIO pin fail now and then (checksum
+        errors, missed reads) -- that's normal. Instead of returning None
+        on every miss, fall back to the last good value for up to
+        DHT_MAX_STALE_S seconds. If the sensor is really gone, this still
+        goes back to None after that.
+        """
         try:
             with self._dht_lock:
                 humidity = self.dht_sensor.humidity
-            return humidity if humidity is not None else None
+            if humidity is not None:
+                self._last_humidity    = humidity
+                self._last_humidity_ts = time.time()
+                return humidity
         except RuntimeError as exc:
-            # DHT22 misses reads fairly often -- this is expected/normal,
-            # not necessarily "no sensor connected". The frontend only
-            # treats it as disconnected if no good reading arrives for a
-            # while (see SENSOR_TIMEOUT_MS in code.html).
-            logger.warning("DHT22 read error: %s", exc)
-            return None
+            logger.debug("DHT22 read error: %s", exc)
         except Exception:
             logger.exception("Failed to read humidity")
-            return None
+
+        if (self._last_humidity is not None
+                and time.time() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
+            return self._last_humidity
+        return None
 
     def get_temperature(self):
         """Reads DS18B20 1-Wire temperature sensor. Returns None if no reading is available."""

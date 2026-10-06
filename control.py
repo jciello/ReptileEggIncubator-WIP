@@ -68,12 +68,18 @@ class Control:
       exhaust_fans_on()/exhaust_fans_off()).
 
     The only relay in the whole system is the one for the water solenoid
-    valve (below).
+    linear actuator (below).
 
-    Water top-up is handled by a single normally-closed solenoid valve on
-    the reservoir supply line, switched through its own separate
-    single-channel relay module (the only relay in the system) -- its own
-    board, its own GPIO pin:
+    Water top-up is handled by a single push-pull solenoid linear
+    actuator on the reservoir supply line, switched through its own
+    separate single-channel relay module (the only relay in the system)
+    -- its own board, its own GPIO pin. EXTENDED = open (water flows),
+    RETRACTED = closed (no flow). A spring-return solenoid extends while
+    its coil is energized and retracts on its own spring when the coil
+    is de-energized, so energizing the relay opens it and de-energizing
+    closes it (and a power loss leaves it closed). If yours is the
+    opposite type (energizing retracts it), set
+    ACTUATOR_EXTENDED_WHEN_ENERGIZED = False below.
 
       NOTE: most cheap opto-isolated relay boards are active-LOW (a LOW
       signal on IN closes/energizes the relay); see RELAY_ACTIVE_LOW
@@ -81,33 +87,32 @@ class Control:
 
       VCC  -> Pi 5V   (relay logic/opto side)
       GND  -> Pi GND  (shared reference)
-      IN   -> GPIO26 (pin 37) (water solenoid valve -- picked because it's
-                                otherwise unused: not I2C, not the DHT22/
-                                HC-SR04/IBT-2/relay pins above)
+      IN   -> GPIO26 (pin 37) (water solenoid actuator -- picked because
+                                it's otherwise unused: not I2C, not the
+                                DHT22/HC-SR04/IBT-2/relay pins above)
 
-    High-current side: 12V supply -> relay COM -> valve coil -> 12V
-    supply GND. Solenoid coils are inductive loads -- make sure the
-    valve or relay board has a flyback diode across the coil, or add
-    one yourself, to protect the relay contacts from the switching
-    spike. The valve is normally-closed (no flow when de-energized), so
-    energizing the relay opens it and lets water flow into the
-    reservoir -- see water_valve_open()/water_valve_close() and
-    _update_water_valve().
+    High-current side: actuator supply (use the voltage the actuator is
+    rated for) -> relay COM -> actuator coil -> supply GND. Also check
+    the actuator's duty-cycle rating: push-pull solenoids heat up when
+    held energized for long, and a reservoir refill holds it extended
+    (open) until the level is back to OK -- see
+    water_actuator_open()/water_actuator_close() and
+    _update_water_actuator().
 
-    The same valve serves two independent jobs, both handled in
-    _update_water_valve():
+    The same actuator serves two independent jobs, both handled in
+    _update_water_actuator():
       - Reservoir safety refill: water level (HC-SR04) reads LOW ->
-        valve opens and stays open until the reservoir is back to OK or
-        FULL. This runs regardless of humidity -- an empty reservoir has
+        actuator extends (opens) and stays extended until the reservoir is
+        back to OK or FULL. This runs regardless of humidity -- an empty reservoir has
         nothing left to evaporate from.
       - Humidity floor: humidity_min is the real trigger for "is there
         enough moisture in the air" -- when current humidity drops below
-        it, the valve opens in a short HUMIDITY_VALVE_BURST_S burst (to
+        it, the actuator extends (opens) in a short HUMIDITY_ACTUATOR_BURST_S burst (to
         top up the reservoir a bit, giving it more surface area to
         evaporate from) rather than staying open, since neither the
         DHT22 reading nor the resulting evaporation react instantly --
-        holding the valve open until humidity_min is satisfied would
-        badly overshoot. After a burst it waits HUMIDITY_VALVE_COOLDOWN_S
+        holding the actuator extended until humidity_min is satisfied would
+        badly overshoot. After a burst it waits HUMIDITY_ACTUATOR_COOLDOWN_S
         before re-checking humidity and possibly opening again.
       Either job is skipped once the reservoir reads FULL, so neither
       one can overflow it.
@@ -224,7 +229,7 @@ class Control:
     # now free.
     EXHAUST_FAN_MOSFET_PIN = 22   # GPIO22 (pin 15) -> exhaust fans' shared IRLZ44N gate (via series resistor)
 
-    WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay (the only relay left)
+    WATER_ACTUATOR_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid actuator relay (the only relay left)
 
     VENT1_SERVO_PIN = 20   # GPIO20 (pin 38) -> vent 1 SG90 signal
     VENT2_SERVO_PIN = 19   # GPIO19 (pin 35) -> vent 2 SG90 signal
@@ -247,10 +252,16 @@ class Control:
     # that instant. Both share one MOSFET gate (no relay). The Peltier's
     # own heatsink fans aren't controlled by this class.
 
-    # Only the water valve's relay uses this. Flip to False if your
+    # Only the water actuator's relay uses this. Flip to False if your
     # relay board is active-HIGH instead (closes the relay on a HIGH
     # signal rather than LOW).
     RELAY_ACTIVE_LOW = True
+
+    # True for a typical spring-return push solenoid: energized = extended
+    # = OPEN, de-energized = spring retracts = CLOSED. Set to False for a
+    # pull-type solenoid that retracts when energized (then energized =
+    # retracted, so open means de-energized).
+    ACTUATOR_EXTENDED_WHEN_ENERGIZED = True
 
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
@@ -286,7 +297,7 @@ class Control:
     # No humidity floor/ceiling or CO2 ceiling until set_humidity_limits() /
     # set_co2_limits() are called with real values from Settings --
     # None means exhaust fans only ever trigger off temp_max, and the
-    # water valve's humidity burst logic never fires, until those are
+    # water actuator's humidity burst logic never fires, until those are
     # wired up.
     DEFAULT_HUMIDITY_MIN = None
     DEFAULT_HUMIDITY_MAX = None
@@ -298,19 +309,19 @@ class Control:
     # already polling on the same shared Sensor instance.
     WATER_CHECK_INTERVAL_S = 5.0
 
-    # How long each humidity-triggered valve burst stays open. Short on
+    # How long each humidity-triggered actuator burst stays extended (open). Short on
     # purpose -- this is a "nudge the reservoir up a bit" pulse, not a
     # fill-to-target action, so a stuck-low humidity reading can't hold
-    # the valve open indefinitely and flood things.
-    HUMIDITY_VALVE_BURST_S = 2.0
+    # the actuator extended indefinitely and flood things.
+    HUMIDITY_ACTUATOR_BURST_S = 2.0
 
     # How long to wait after a humidity burst closes before checking
     # humidity again and possibly opening another one. Needs to be long
     # enough for the DHT22 reading to settle AND for the added water to
     # actually start raising humidity through evaporation -- both lag
-    # well behind the valve itself, so checking too soon just re-triggers
+    # well behind the actuator itself, so checking too soon just re-triggers
     # on the same stale low reading.
-    HUMIDITY_VALVE_COOLDOWN_S = 30.0
+    HUMIDITY_ACTUATOR_COOLDOWN_S = 30.0
 
     # Servo angle (degrees) for each vent's fully closed / fully open
     # position. Tune to your actual mechanical linkage -- what angle
@@ -364,7 +375,7 @@ class Control:
         # Exhaust fan MOSFET gate: start LOW so the fans can't blip on
         # before exhaust_fans_off() runs below.
         GPIO.setup(self.EXHAUST_FAN_MOSFET_PIN, GPIO.OUT, initial=GPIO.LOW)
-        GPIO.setup(self.WATER_VALVE_PIN, GPIO.OUT)
+        GPIO.setup(self.WATER_ACTUATOR_PIN, GPIO.OUT)
         for pin in self.VENT_SERVO_PINS:
             GPIO.setup(pin, GPIO.OUT)
         for pin in self.VENT_FAN_PWM_PINS:
@@ -408,9 +419,9 @@ class Control:
 
         self._outputs_off()
         self._exhaust_fans_on = False
-        self._water_valve_open = False
+        self._water_actuator_open = False
         self.exhaust_fans_off()
-        self.water_valve_close()  # valve starts de-energized (closed, per NC wiring)
+        self.water_actuator_close()  # actuator starts retracted (closed)
         # Vents are open-loop (no limit-switch feedback) -- this assumes
         # they're already manually positioned fully closed before the
         # script starts, per the class docstring. There's no safe way to
@@ -420,9 +431,9 @@ class Control:
         self._last_exhaust_check_time = 0.0
         self._last_water_check_time = 0.0
         self._last_water_level = None
-        self._humidity_valve_burst_active = False
-        self._humidity_valve_burst_started_at = 0.0
-        self._last_humidity_valve_check_time = 0.0
+        self._humidity_actuator_burst_active = False
+        self._humidity_actuator_burst_started_at = 0.0
+        self._last_humidity_actuator_check_time = 0.0
 
         # Only clean up the sensor in cleanup() if Control created it
         # itself -- if it was handed a shared instance, whoever created
@@ -507,8 +518,8 @@ class Control:
         Updates the allowed humidity range -- e.g. from the
         humidity_min/humidity_max Settings fields. humidity_max drives
         the exhaust fans (see _update_ventilation());
-        humidity_min drives the water valve's humidity-burst logic (see
-        _update_water_valve()) -- dropping below it means the air's too
+        humidity_min drives the water actuator's humidity-burst logic (see
+        _update_water_actuator()) -- dropping below it means the air's too
         dry, and the fix is adding water for evaporation, not venting.
         Pass None for either bound to disable that side of the check.
         """
@@ -556,7 +567,7 @@ class Control:
             # Fail safe instead: everything off, and say so loudly.
             self._outputs_off()
             self._log_drive_status("IDLE", 0.0, None, self.target_temperature)
-            # Exhaust fans and the water valve don't actually depend on a
+            # Exhaust fans and the water actuator don't actually depend on a
             # successful temperature read -- they key off humidity/CO2/
             # water level (both already handle current_temp=None safely).
             # Skipping them here used to mean a dead/disconnected DS18B20
@@ -565,7 +576,7 @@ class Control:
             # the temperature control -- three unrelated systems held
             # hostage by one sensor.
             self._update_ventilation(current_temp)
-            self._update_water_valve()
+            self._update_water_actuator()
             return
 
         with self._lock:
@@ -585,7 +596,7 @@ class Control:
             state = "IDLE"
 
         self._update_ventilation(current_temp)
-        self._update_water_valve()
+        self._update_water_actuator()
         self._log_drive_status(state, duty_cycle, current_temp, target)
 
     def _update_ventilation(self, current_temp):
@@ -661,10 +672,10 @@ class Control:
         else:
             self.close_vents()
 
-    def _update_water_valve(self):
+    def _update_water_actuator(self):
         """
-        Water top-up solenoid valve -- one physical valve, two
-        independent reasons to open it:
+        Water top-up solenoid linear actuator -- one physical actuator,
+        two independent reasons to extend (open) it:
 
           1. Reservoir safety refill: water level (HC-SR04, via
              sensor.get_water()) reads LOW (0) -> open and stay open
@@ -673,11 +684,11 @@ class Control:
              evaporate from, so this always wins.
           2. Humidity floor: humidity_min is what actually says "the air
              is too dry" -- when current humidity reads below it, open
-             the valve for a short HUMIDITY_VALVE_BURST_S burst (topping
+             the actuator for a short HUMIDITY_ACTUATOR_BURST_S burst (topping
              up the reservoir a bit gives it more surface area to
              evaporate from), then close and wait
-             HUMIDITY_VALVE_COOLDOWN_S before checking humidity again.
-             Bursting instead of holding the valve open matters here --
+             HUMIDITY_ACTUATOR_COOLDOWN_S before checking humidity again.
+             Bursting instead of holding the actuator extended matters here --
              neither the DHT22 reading nor the resulting evaporation
              react anywhere near instantly, so leaving it open until
              humidity_min is satisfied would badly overshoot.
@@ -701,37 +712,37 @@ class Control:
         water_level = self._last_water_level
 
         if water_level == 2:  # FULL -- hard stop, overrides everything below
-            self.water_valve_close()
-            self._humidity_valve_burst_active = False
+            self.water_actuator_close()
+            self._humidity_actuator_burst_active = False
             return
 
         if water_level == 0:  # LOW -- safety refill, independent of humidity
-            self.water_valve_open()
-            self._humidity_valve_burst_active = False
+            self.water_actuator_open()
+            self._humidity_actuator_burst_active = False
             return
 
         # water_level is 1 (OK) or None (no reading): no safety refill
         # needed/possible right now -- fall through to the humidity-burst
-        # logic below, which uses the same valve.
+        # logic below, which uses the same actuator.
 
-        if self._humidity_valve_burst_active:
-            if now - self._humidity_valve_burst_started_at >= self.HUMIDITY_VALVE_BURST_S:
-                self.water_valve_close()
-                self._humidity_valve_burst_active = False
-                self._last_humidity_valve_check_time = now
+        if self._humidity_actuator_burst_active:
+            if now - self._humidity_actuator_burst_started_at >= self.HUMIDITY_ACTUATOR_BURST_S:
+                self.water_actuator_close()
+                self._humidity_actuator_burst_active = False
+                self._last_humidity_actuator_check_time = now
             return
 
         if self.humidity_min is None:
             return
-        if now - self._last_humidity_valve_check_time < self.HUMIDITY_VALVE_COOLDOWN_S:
+        if now - self._last_humidity_actuator_check_time < self.HUMIDITY_ACTUATOR_COOLDOWN_S:
             return
-        self._last_humidity_valve_check_time = now
+        self._last_humidity_actuator_check_time = now
 
         current_humidity = self.sensor.get_humidity()
         if current_humidity is not None and current_humidity < self.humidity_min:
-            self.water_valve_open()
-            self._humidity_valve_burst_active = True
-            self._humidity_valve_burst_started_at = now
+            self.water_actuator_open()
+            self._humidity_actuator_burst_active = True
+            self._humidity_actuator_burst_started_at = now
 
     def _log_drive_status(self, state, duty_cycle, current_temp, target):
         """
@@ -848,7 +859,7 @@ class Control:
 
     def _set_relay(self, pin, energized):
         """
-        Drives a relay coil -- currently only the water valve's relay
+        Drives a relay coil -- currently only the water actuator's relay
         (the fans are MOSFET-driven and don't use this). energized=True
         energizes the coil (switches COM from NC to NO); False
         de-energizes it (COM rests on NC). Respects RELAY_ACTIVE_LOW so
@@ -963,23 +974,28 @@ class Control:
         self._vents_open = False
         logger.info("Vents CLOSED")
 
-    def water_valve_open(self):
+    def water_actuator_open(self):
         """
-        Opens the water top-up solenoid valve. The valve is
-        normally-closed, so it takes an energized relay coil to let
-        water flow.
+        Opens the water top-up line by EXTENDING the solenoid linear
+        actuator (extended = open). For the usual spring-return push
+        solenoid that means energizing the relay coil; see
+        ACTUATOR_EXTENDED_WHEN_ENERGIZED if yours is the pull type.
         """
-        if not self._water_valve_open:
-            logger.info("Water valve OPEN")
-        self._set_relay(self.WATER_VALVE_PIN, True)  # energize -> valve opens
-        self._water_valve_open = True
+        if not self._water_actuator_open:
+            logger.info("Water actuator EXTENDED (open)")
+        self._set_relay(self.WATER_ACTUATOR_PIN, self.ACTUATOR_EXTENDED_WHEN_ENERGIZED)
+        self._water_actuator_open = True
 
-    def water_valve_close(self):
-        """Closes the water top-up solenoid valve (relay de-energized)."""
-        if self._water_valve_open:
-            logger.info("Water valve CLOSED")
-        self._set_relay(self.WATER_VALVE_PIN, False)  # de-energize -> valve closes
-        self._water_valve_open = False
+    def water_actuator_close(self):
+        """
+        Closes the water top-up line by RETRACTING the solenoid linear
+        actuator (retracted = closed). For the usual spring-return push
+        solenoid that means de-energizing the relay coil.
+        """
+        if self._water_actuator_open:
+            logger.info("Water actuator RETRACTED (closed)")
+        self._set_relay(self.WATER_ACTUATOR_PIN, not self.ACTUATOR_EXTENDED_WHEN_ENERGIZED)
+        self._water_actuator_open = False
 
     # --- Lifecycle -------------------------------------------------------------
 
@@ -988,11 +1004,11 @@ class Control:
         self.stop()
         try:
             self.exhaust_fans_off()
-            self.water_valve_close()  # fail safe: don't leave the reservoir filling unattended
+            self.water_actuator_close()  # fail safe: retract (close) so the reservoir isn't left filling unattended
             self.close_vents()  # fail safe: don't leave the enclosure open to outside air unattended
             self.vent_fans_off()  # belt and braces on top of close_vents()'s own fan-off
         except Exception:
-            logger.exception("Error turning off fans/water valve/vents")
+            logger.exception("Error turning off fans/water actuator/vents")
         try:
             # Stopped only after the shutdown calls above, since
             # close_vents()/vent_fans_off() still need live PWM
@@ -1022,7 +1038,7 @@ class Control:
                 logger.exception("Error cleaning up sensor")
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
-            self.EXHAUST_FAN_MOSFET_PIN, self.WATER_VALVE_PIN,
+            self.EXHAUST_FAN_MOSFET_PIN, self.WATER_ACTUATOR_PIN,
             *self.VENT_SERVO_PINS, *self.VENT_FAN_PWM_PINS,
         ])
 
