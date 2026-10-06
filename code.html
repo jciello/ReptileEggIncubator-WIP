@@ -1184,15 +1184,26 @@
   }
 
   function plotHistory(points) {
+    hideTooltip();
     elGraphPoints.innerHTML = "";
     if (!points || points.length === 0) return;
-    var total = points.length;
+
+    // X position comes from each point's real timestamp across a rolling
+    // 24h window ending "now", instead of its index in the array. That way
+    // a new 5-minute point lands at the right edge and older points slide
+    // left on every refresh, rather than every dot being re-spread evenly.
+    var windowEnd   = Date.now();
+    var windowStart = windowEnd - HISTORY_HOURS * 60 * 60 * 1000;
+    function xPct(p) {
+      var t = new Date(p.ts + "Z").getTime();
+      return Math.min(Math.max((t - windowStart) / (windowEnd - windowStart) * 100, 0), 100);
+    }
 
     // Collect valid coordinates first so we can draw a connecting line beneath the dots
     var linePoints = [];
     points.forEach(function (p, i) {
       if (p.temp === null || p.temp === undefined) return;
-      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
+      var leftPct   = xPct(p);
       var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
       linePoints.push({ x: leftPct, y: 100 - bottomPct });
     });
@@ -1225,7 +1236,7 @@
 
     points.forEach(function (p, i) {
       if (p.temp === null || p.temp === undefined) return;
-      var leftPct   = (i / Math.max(total - 1, 1)) * 100;
+      var leftPct   = xPct(p);
       var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
 
       var dot = document.createElement("div");
@@ -1278,21 +1289,51 @@
   // point every 5 minutes -- see HISTORY_BUCKET_SECONDS in app.py) and
   // redraws the graph. Called once on load, then re-run on a timer so new
   // 5-minute buckets show up without needing a page refresh.
-  var HISTORY_HOURS = 24; // rolling 24h window
+  var HISTORY_HOURS = 24; // rolling 24h window (declared before plotHistory runs)
+  var historyReqId = 0;
   function loadHistory() {
-    fetch("/api/history?hours=" + HISTORY_HOURS)
-      .then(function (r) { return r.json(); })
-      .then(function (data) { plotHistory(data.points); })
+    var myId = ++historyReqId;
+    fetch("/api/history?hours=" + HISTORY_HOURS + "&_=" + Date.now(), { cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        if (myId !== historyReqId) return; // a newer request already won
+        plotHistory(data.points);
+      })
       .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
+  }
+
+  // Refresh right after each 5-minute bucket boundary (server buckets are
+  // aligned to unix-epoch multiples of 300 s) instead of 5 min after
+  // whenever the page happened to load, so each new point shows up as soon
+  // as its bucket starts. The small delay lets the first reading in the new
+  // bucket reach the DB (readings are written every 5 s).
+  var HISTORY_BUCKET_MS   = 5 * 60 * 1000;
+  var HISTORY_SETTLE_MS   = 10 * 1000;
+  function scheduleHistoryRefresh() {
+    var now  = Date.now();
+    var next = Math.floor(now / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS + HISTORY_BUCKET_MS + HISTORY_SETTLE_MS;
+    setTimeout(function () {
+      updateGraphAxisLabels();
+      loadHistory();
+      scheduleHistoryRefresh();
+    }, next - now);
   }
 
   updateGraphAxisLabels();
   loadHistory();
-  var HISTORY_REFRESH_MS = 5 * 60 * 1000; // 5 minutes -- matches the bucket size
-  setInterval(function () {
-    updateGraphAxisLabels(); // cheap; keeps the hour labels aligned with "now"
-    loadHistory();
-  }, HISTORY_REFRESH_MS);
+  scheduleHistoryRefresh();
+
+  // Browsers throttle/pause timers in background tabs, so catch up
+  // immediately when the user comes back to the page.
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      updateGraphAxisLabels();
+      loadHistory();
+    }
+  });
 
   var elIconPlay    = document.getElementById("icon-play");
   var graphCard     = document.getElementById("btn-play").closest("section");
