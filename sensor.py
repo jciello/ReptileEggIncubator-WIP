@@ -69,6 +69,10 @@ SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
 # requiring the whole app to be restarted.
 SCD40_REINIT_INTERVAL_S = 60.0
 
+# The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
+# keep serving the last good value for this long before reporting None.
+SCD40_MAX_STALE_S = 30.0
+
 # --- Debugging ---------------------------------------------------------
 # When True, prints a running diagnostic line per egg (raw IR, DC baseline,
 # signal amplitude, present/quality flags, current LED power) plus an
@@ -259,6 +263,10 @@ class Sensor:
 
         self.i2c = None
         self.scd40 = None
+        # Last good SCD40 reading, served between the sensor's ~5 s samples
+        # and through brief read hiccups (see get_co2()).
+        self._last_co2    = None
+        self._last_co2_ts = 0.0
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -640,26 +648,40 @@ class Sensor:
             logger.info("SCD40 recovered and reinitialized")
 
     def get_co2(self):
-        """Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no reading is available."""
+        """
+        Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no
+        reading is available.
+
+        The SCD40 only produces a new sample every ~5 s, and the driver's
+        .CO2 property already handles that: it pulls a fresh sample when
+        one is ready and otherwise returns the cached previous one. The
+        old code gated on .data_ready first, which is only True once per
+        sample and is consumed by whoever reads first -- so with app.py's
+        loop and control.py's loop both polling on ~5 s timers, most calls
+        landed between samples and returned None (CO2 "cut off", then
+        "CO2 sensor offline" on the dashboard). Reading .CO2 directly
+        avoids that, and a short last-good-value fallback covers one-off
+        I2C hiccups.
+        """
         if self.scd40 is None:
             self._maybe_reinit_scd40()
             if self.scd40 is None:
                 return None
         try:
             with self._i2c_lock:
-                if self.scd40.data_ready:
-                    return self.scd40.CO2
+                co2 = self.scd40.CO2  # None until the first sample arrives
+            if co2 is not None:
+                self._last_co2    = co2
+                self._last_co2_ts = time.time()
+                return co2
         except Exception:
+            # NOT setting self.scd40 = None here -- a one-off read hiccup
+            # on a noisy bus is common and clears on the next poll.
             logger.exception("Failed to read CO2")
-            # NOT setting self.scd40 = None here (unlike a startup/init
-            # failure) -- a one-off read hiccup on a noisy bus is common
-            # and usually clears itself on the very next poll. Treating it
-            # as "fully dead" forced a full reinit cycle (which sends the
-            # sensor a stop_periodic_measurement() it didn't need) before
-            # CO2 could read again, throttled to once every
-            # SCD40_REINIT_INTERVAL_S -- turning one missed reading into
-            # up to a minute of no CO2 data at all. Let it just try again
-            # next poll instead.
+
+        if (self._last_co2 is not None
+                and time.time() - self._last_co2_ts < SCD40_MAX_STALE_S):
+            return self._last_co2
         return None
 
     def get_heartbeat(self, egg_id):
