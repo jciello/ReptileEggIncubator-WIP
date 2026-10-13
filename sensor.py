@@ -54,6 +54,16 @@ AGC_INTERVAL_SEC = 1.0
 
 HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
+# Heartbeat sensors are hot-pluggable: the poll loop keeps looking for ones
+# that aren't mounted (never found at startup, unplugged, or dropped) and
+# mounts them as soon as they answer on their mux channel.
+HEARTBEAT_RESCAN_INTERVAL_S = 10.0  # how often to look for unmounted sensors
+# A mounted sensor that hasn't completed a single successful read for this
+# long is treated as gone: it is unmounted (so it disappears from the
+# dashboard / data log and stops counting as an egg) and then picked up by
+# the rescan again once it responds. Short I2C hiccups are ridden out.
+HEARTBEAT_DROP_AFTER_S      = 5.0
+
 # SCD40 sometimes isn't ready the instant the I2C bus comes up (needs a
 # brief settle time after power-on, and the Pi's I2C block has a known
 # clock-stretching weak spot that this sensor leans on) -- a couple of
@@ -251,7 +261,7 @@ class Sensor:
         # physical bus, and three different threads end up touching it:
         # this class's own heartbeat thread (~50Hz), app.py's background
         # poll thread (get_co2(), every 5s), and control.py's control
-        # loop (get_co2()/get_humidity() via _update_exhaust_fans(),
+        # loop (get_co2()/get_humidity() via _update_ventilation(),
         # also roughly every 5s on its own independent clock). The
         # individual Adafruit drivers each lock around their own
         # transactions internally, but nothing previously stopped e.g. a
@@ -279,6 +289,7 @@ class Sensor:
 
         # 8 individual heartbeat sensors, one per egg
         self.heartbeat_sensors = [None] * self.NUM_EGGS
+        self._mux = None  # created lazily by _get_mux(); kept so rescans reuse it
         if self.i2c is not None:
             self._setup_multiplexed_heartbeats()
         else:
@@ -301,6 +312,11 @@ class Sensor:
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
         self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
         self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
+
+        # Hot-plug bookkeeping (see _rescan_heartbeat_sensors / the poll loop)
+        self._hb_last_ok     = [time.time() for _ in range(self.NUM_EGGS)]
+        self._hb_fail_logged = [False for _ in range(self.NUM_EGGS)]
+        self._last_hb_rescan = time.time()
 
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread = threading.Thread(
@@ -357,31 +373,103 @@ class Sensor:
                 self.ONE_WIRE_BASE_DIR,
             )
 
+    def _get_mux(self, quiet=False):
+        """
+        Returns the shared PCA9548A/TCA9548A mux object, creating it on first
+        use (and again later if it was missing). None if it isn't answering.
+        Caller must hold self._i2c_lock.
+        """
+        if self._mux is not None:
+            return self._mux
+        try:
+            self._mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
+        except Exception as exc:
+            if quiet:
+                logger.debug("Multiplexer not available: %s", exc)
+            else:
+                logger.exception("Multiplexer initialization failed")
+            self._mux = None
+        return self._mux
+
+    def _try_mount_heartbeat(self, egg_id, quiet=False):
+        """
+        Tries to bring up the MAX30105 on this egg's mux channel. Returns the
+        ready driver instance, or None if nothing answered. quiet=True is
+        for the periodic rescan, so an empty channel doesn't spam the log.
+        Caller must hold self._i2c_lock.
+        """
+        mux = self._get_mux(quiet=quiet)
+        if mux is None:
+            return None
+        try:
+            sensor_instance = package_max30105.MAX30105(mux[egg_id])
+            sensor_instance.setup()
+            sensor_instance.set_led_mode(2)  # Red + IR
+            return sensor_instance
+        except Exception as exc:
+            if quiet:
+                logger.debug("No heartbeat sensor on egg #%d channel: %s", egg_id, exc)
+            else:
+                logger.warning(
+                    "No heartbeat sensor found for egg #%d (%s) -- will keep looking "
+                    "every %.0f s", egg_id, exc, HEARTBEAT_RESCAN_INTERVAL_S,
+                )
+            return None
+
     def _setup_multiplexed_heartbeats(self):
         """
-        Configures a single 8-channel I2C multiplexer (PCA9548A hardware —
-        register-compatible with the TCA9548A this library was written for,
-        same default address 0x70) to spread the 8 MAX30105 sensors across
-        separate channels, avoiding I2C address conflicts.
+        Startup pass: configures a single 8-channel I2C multiplexer (PCA9548A
+        hardware -- register-compatible with the TCA9548A this library was
+        written for, same default address 0x70) to spread the 8 MAX30105
+        sensors across separate channels, avoiding I2C address conflicts.
+        Sensors that aren't found here aren't given up on: the heartbeat
+        loop keeps rescanning (see _rescan_heartbeat_sensors).
         """
         with self._i2c_lock:
-            try:
-                mux = adafruit_tca9548a.TCA9548A(self.i2c, address=0x70)
-            except Exception:
-                logger.exception("Multiplexer initialization failed")
+            if self._get_mux() is None:
                 return
-
             for egg_id in range(self.NUM_EGGS):
-                channel_bus = mux[egg_id]
-                try:
-                    sensor_instance = package_max30105.MAX30105(channel_bus)
-                    sensor_instance.setup()
-                    sensor_instance.set_led_mode(2)  # Red + IR
+                sensor_instance = self._try_mount_heartbeat(egg_id)
+                if sensor_instance is not None:
                     self.heartbeat_sensors[egg_id] = sensor_instance
                     logger.info("Mounted heartbeat sensor for egg #%d", egg_id)
-                except Exception:
-                    logger.exception("Failed to mount heartbeat sensor for egg #%d", egg_id)
-                    self.heartbeat_sensors[egg_id] = None
+
+    def _reset_heartbeat_state(self, egg_id):
+        """Clears one egg's detector / live state / AGC back to power-on defaults."""
+        self._pulse_detectors[egg_id].reset()
+        with self._heartbeat_lock:
+            self._heartbeat_state[egg_id] = {
+                "present": False, "bpm": None, "ir": 0, "quality_ok": False,
+            }
+            self._beat_flags[egg_id] = False
+        self._ir_amps[egg_id]  = IR_LED_AMPLITUDE_DEFAULT
+        self._red_amps[egg_id] = RED_LED_AMPLITUDE_DEFAULT
+        self._last_agc[egg_id] = 0.0
+
+    def _rescan_heartbeat_sensors(self):
+        """
+        Looks for heartbeat sensors on every channel that doesn't currently
+        have one mounted, and mounts any that answer. Runs periodically from
+        the heartbeat loop, so a sensor that was missing at startup, got
+        unplugged, or browned out and was dropped comes back automatically
+        (setup() re-initialises it from scratch each time).
+        """
+        if self.i2c is None:
+            return
+        for egg_id in range(self.NUM_EGGS):
+            if self._heartbeat_stop.is_set():
+                return
+            if self.heartbeat_sensors[egg_id] is not None:
+                continue
+            with self._i2c_lock:
+                sensor_instance = self._try_mount_heartbeat(egg_id, quiet=True)
+            if sensor_instance is None:
+                continue
+            self._reset_heartbeat_state(egg_id)
+            self._hb_last_ok[egg_id]     = time.time()
+            self._hb_fail_logged[egg_id] = False
+            self.heartbeat_sensors[egg_id] = sensor_instance
+            logger.info("Heartbeat sensor for egg #%d connected", egg_id)
 
     def _heartbeat_loop(self):
         """
@@ -396,6 +484,14 @@ class Sensor:
         while not self._heartbeat_stop.is_set():
             now = time.time()
 
+            # Keep looking for sensors that aren't mounted (hot-plug).
+            if now - self._last_hb_rescan >= HEARTBEAT_RESCAN_INTERVAL_S:
+                self._last_hb_rescan = now
+                try:
+                    self._rescan_heartbeat_sensors()
+                except Exception:
+                    logger.exception("Heartbeat rescan failed -- will retry")
+
             for egg_id, sensor_instance in enumerate(self.heartbeat_sensors):
                 if sensor_instance is None:
                     continue
@@ -403,11 +499,31 @@ class Sensor:
                 try:
                     with self._i2c_lock:
                         ir_raw = sensor_instance.ir
-                except Exception:
-                    logger.exception(
-                        "Failed to poll heartbeat sensor for egg #%d", egg_id
-                    )
+                except Exception as exc:
+                    # One short line at the start of a failure streak instead
+                    # of a full traceback on every one of ~50 polls/second.
+                    if not self._hb_fail_logged[egg_id]:
+                        self._hb_fail_logged[egg_id] = True
+                        logger.warning(
+                            "Heartbeat sensor read failed for egg #%d: %s", egg_id, exc
+                        )
+                    if now - self._hb_last_ok[egg_id] >= HEARTBEAT_DROP_AFTER_S:
+                        # Silent too long: treat it as unplugged / dead. Unmount
+                        # so it stops showing up and counting, and let the
+                        # periodic rescan re-mount (and re-setup) it when it
+                        # answers again.
+                        logger.error(
+                            "Heartbeat sensor for egg #%d stopped responding -- "
+                            "unmounting it; will keep scanning for it", egg_id
+                        )
+                        self.heartbeat_sensors[egg_id] = None
+                        self._hb_fail_logged[egg_id] = False
+                        self._reset_heartbeat_state(egg_id)
                     continue
+                self._hb_last_ok[egg_id] = now
+                if self._hb_fail_logged[egg_id]:
+                    self._hb_fail_logged[egg_id] = False
+                    logger.info("Heartbeat sensor for egg #%d is responding again", egg_id)
 
                 # Everything below reads cleanly off ir_raw and pure Python
                 # state, EXCEPT the AGC amplitude write further down, which
