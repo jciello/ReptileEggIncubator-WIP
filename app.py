@@ -59,7 +59,8 @@ def init_db():
                 temp      REAL,
                 humidity  REAL,
                 co2       INTEGER,
-                water     TEXT
+                water     TEXT,
+                eggs_alive INTEGER   -- eggs with a recent heartbeat (NULL = no heartbeat sensors)
             );
             CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings (ts);
 
@@ -87,6 +88,11 @@ def init_db():
                 ('humidity_max','80'),
                 ('co2_max',     '2000');
         """)
+        # Databases created before eggs_alive existed: add the column in
+        # place. Old rows keep NULL (shown as "-" in the data log).
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(readings)")}
+        if "eggs_alive" not in cols:
+            conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
     log.info("Database ready at %s", DB_PATH)
 
 
@@ -94,13 +100,15 @@ def write_reading(state: dict):
     try:
         with get_db() as conn:
             conn.execute(
-                "INSERT INTO readings (ts, temp, humidity, co2, water) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     datetime.utcnow().isoformat(timespec="seconds"),
                     state.get("temp"),
                     state.get("humidity"),
                     state.get("co2"),
                     state.get("water"),
+                    state.get("eggs_alive"),
                 ),
             )
     except Exception as exc:
@@ -166,6 +174,11 @@ control = Control(sensor=sensor)
 POLL_INTERVAL           = 5
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
+# An egg counts as "alive" if its heartbeat sensor confirmed a heartbeat
+# (egg detected AND a BPM value) within the last EGG_ALIVE_HOLD_S seconds.
+# Heartbeat detection through a shell flickers on and off, so judging by a
+# single instant would make the count jump around.
+EGG_ALIVE_HOLD_S        = 60
 
 
 _WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
@@ -211,11 +224,36 @@ def _write_pulse_readings():
         write_pulse_reading(egg_id, status["bpm"], status["ir"], status["present"])
 
 
+_last_heartbeat_seen = {}   # egg_id -> time.time() of its last confirmed heartbeat
+
+
+def _count_eggs_alive():
+    """
+    Number of eggs with a heartbeat seen in the last EGG_ALIVE_HOLD_S
+    seconds, or None when no heartbeat sensor is mounted (so the data log
+    shows "-" instead of a misleading 0).
+    """
+    now = time.time()
+    mounted = 0
+    alive = 0
+    for egg_id in range(Sensor.NUM_EGGS):
+        if sensor.heartbeat_sensors[egg_id] is None:
+            continue
+        mounted += 1
+        status = sensor.get_heartbeat_status(egg_id)
+        if status and status["present"] and status["bpm"]:
+            _last_heartbeat_seen[egg_id] = now
+        if now - _last_heartbeat_seen.get(egg_id, 0.0) <= EGG_ALIVE_HOLD_S:
+            alive += 1
+    return alive if mounted else None
+
+
 def _background_loop():
     last_purge = 0.0
     last_pulse_write = 0.0
     while True:
         snapshot = _read_sensors()
+        snapshot["eggs_alive"] = _count_eggs_alive()
         write_reading(snapshot)
 
         now = time.time()
@@ -449,14 +487,15 @@ def api_log():
     try:
         with get_db() as conn:
             if table == "env" and bucket == 0:
-                sql = ("SELECT ts, temp, humidity, co2, water FROM readings "
+                sql = ("SELECT ts, temp, humidity, co2, water, eggs_alive FROM readings "
                        "WHERE ts >= ? ORDER BY ts DESC LIMIT ?")
                 args = (cutoff, LOG_MAX_ROWS + 1)
             elif table == "env":
                 # MAX(id) makes SQLite take the bare `water` column from the
                 # newest row in the bucket (water is a label, not averageable).
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
-                       "AVG(humidity) AS humidity, AVG(co2) AS co2, water, MAX(id) AS _last "
+                       "AVG(humidity) AS humidity, AVG(co2) AS co2, water, "
+                       "AVG(eggs_alive) AS eggs_alive, MAX(id) AS _last "
                        "FROM readings WHERE ts >= ? GROUP BY 1 ORDER BY 1 DESC LIMIT ?")
                 args = (bucket, bucket, cutoff, LOG_MAX_ROWS + 1)
             else:
