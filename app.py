@@ -7,6 +7,7 @@ Serves live data and history via REST API. Uses SQLite for persistence.
 
 import atexit
 import logging
+import signal
 import sqlite3
 import threading
 import time
@@ -335,6 +336,19 @@ except (TypeError, ValueError):
 
 control.start()
 atexit.register(control.cleanup)  # de-energize the Peltier + release GPIO on shutdown
+
+# atexit does NOT run on SIGTERM/SIGHUP (systemctl stop, kill, closing the
+# SSH session) -- Python just dies. Turn those signals into a normal exit so
+# control.cleanup() runs and the vent servo gets closed.
+def _handle_exit_signal(signum, frame):
+    log.info("Received signal %s -- shutting down", signum)
+    raise SystemExit(0)
+
+for _sig in (signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sig, _handle_exit_signal)
+    except ValueError:  # not in the main thread (e.g. some WSGI servers)
+        pass
 
 _env_thread = threading.Thread(target=_background_loop, daemon=True)
 _env_thread.start()

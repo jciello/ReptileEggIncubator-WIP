@@ -166,48 +166,11 @@ class Control:
     angles a little inside 0/180 (say, 10-170) rather than defaulting
     to the extremes.
 
-    The vent also has its own small fan mounted just outside it,
-    facing outward, to actively pull air through the vent while it's
-    open rather than relying on passive airflow alone -- see
-    vent_fan_on()/vent_fan_off(), driven from inside open_vent()/
-    close_vent() so the fan tracks the vent's motion exactly (fan
-    switches on right as the vent starts opening, off once it's fully
-    closed again). It is separate from, and independent of, the
-    enclosure exhaust fan (plain on/off MOSFET) described above -- both
-    are colloquially "exhaust fans" but this file calls the
-    vent-mounted one the "vent fan" specifically to keep the two apart
-    in code/logs.
-
-    Unlike the plain on/off exhaust fan, the vent fan is driven
-    directly by the Pi over PWM through its own IRLZ44N logic-level
-    N-channel MOSFET (low-side switching) -- this gives variable fan
-    speed (VENT_FAN_DUTY_CYCLE):
-
-      Pi GPIO      -> 100-220 ohm gate resistor -> IRLZ44N Gate
-      IRLZ44N Gate -> 10k ohm resistor -> GND (pulldown -- holds the
-                       MOSFET off during boot, before the GPIO is
-                       configured as an output, so the fan can't
-                       glitch on before Control.__init__ runs)
-      IRLZ44N Source -> GND, common with the fan supply's GND and the
-                         Pi's GND (shared reference across all three)
-      IRLZ44N Drain  -> fan (-)
-      fan (+)        -> fan supply positive, matching your fan's rated
-                         voltage (does not need to be the Pi's 5V rail)
-      A flyback diode across the fan's two leads (cathode to fan +) is
-      cheap insurance if it's a bare 2-wire DC fan rather than a
-      3/4-wire fan with its own internal driver -- most 3/4-wire PC-
-      style fans already include this internally.
-
-      Vent fan MOSFET Gate -> GPIO8  (pin 24) -- this is normally SPI0
-                              CE0; fine to repurpose as a plain GPIO
-                              as long as nothing else on the board
-                              needs SPI0. (GPIO7, pin 26, is free now.)
-
-    PWM frequency (VENT_FAN_PWM_FREQUENCY_HZ) is deliberately modest
-    (not the 25kHz used for the Peltier) -- a simple 2-wire fan being
-    chopped by a MOSFET doesn't need anything close to that, and a very
-    high software-PWM frequency on the Pi risks jitter/CPU overhead for
-    no benefit here.
+    There is only ONE physical fan: the enclosure exhaust fan on
+    GPIO22 (see wiring above). It also serves as the vent's airflow --
+    it runs whenever temperature, humidity or CO2 trips its limit, which
+    includes every time the vent is opened for humidity/CO2, so air is
+    always being pulled out while the vent is open.
     """
 
     RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
@@ -227,8 +190,6 @@ class Control:
     # GPIO19, GPIO21 and GPIO25 (pins 35, 40, 22) are free -- a servo
     # only needs one signal wire, and there is only one vent.
 
-    VENT_FAN_PWM_PIN = 8   # GPIO8  (pin 24) -> vent fan IRLZ44N gate (via series resistor)
-    # GPIO7 (pin 26) is free.
 
     # The exhaust fan is an enclosure fan, controlled independently based
     # on temp/humidity thresholds (see _update_ventilation()) -- it's
@@ -328,14 +289,11 @@ class Control:
     # servo itself.
     VENT_SERVO_MOVE_TIME_S = 0.5
 
-    # PWM frequency for the IRLZ44N-switched vent fan. Modest on
-    # purpose -- see class docstring.
-    VENT_FAN_PWM_FREQUENCY_HZ = 1000
+    # How long cleanup() holds the PWM signal at the CLOSED angle before
+    # releasing the pin. Longer than a normal move so a weak SG90 pushing
+    # against a stiff flap still gets there before the signal disappears.
+    VENT_SERVO_SHUTDOWN_HOLD_S = 1.0
 
-    # Duty cycle applied to the vent's paired fan while the vent is
-    # open (0 while closed). Tune down from 100 for a quieter/gentler
-    # airflow if full speed is more than the vent actually needs.
-    VENT_FAN_DUTY_CYCLE = 100.0
 
     def __init__(self, target_temperature=22.0, control_interval_s=1.0,
                  temp_min=DEFAULT_TEMP_MIN, temp_max=DEFAULT_TEMP_MAX,
@@ -361,18 +319,11 @@ class Control:
         GPIO.setup(self.EXHAUST_FAN_MOSFET_PIN, GPIO.OUT, initial=GPIO.LOW)
         GPIO.setup(self.WATER_ACTUATOR_PIN, GPIO.OUT)
         GPIO.setup(self.VENT_SERVO_PIN, GPIO.OUT)
-        GPIO.setup(self.VENT_FAN_PWM_PIN, GPIO.OUT, initial=GPIO.LOW)
 
         self.rpwm = GPIO.PWM(self.RPWM_PIN, self.PWM_FREQUENCY_HZ)
         self.lpwm = GPIO.PWM(self.LPWM_PIN, self.PWM_FREQUENCY_HZ)
         self.rpwm.start(0)
         self.lpwm.start(0)
-
-        # PWM channel for the vent fan, driving its IRLZ44N gate directly
-        # (software PWM works on any GPIO via RPi.GPIO, same as rpwm/lpwm
-        # above -- no dedicated hardware PWM pin needed).
-        self._vent_fan_pwm = GPIO.PWM(self.VENT_FAN_PWM_PIN, self.VENT_FAN_PWM_FREQUENCY_HZ)
-        self._vent_fan_pwm.start(0)
 
         # PWM channel for the vent servo. Started at the CLOSED angle's
         # duty cycle immediately (not 0) -- unlike the fans, "no PWM
@@ -403,7 +354,10 @@ class Control:
         # script starts, per the class docstring. There's no safe way to
         # "home" it automatically without knowing its real position.
         self._vent_open = False
-        self._vent_fan_on = False
+        # Set at the start of cleanup() so the background loop can't
+        # re-open the vent after shutdown has closed it.
+        self._shutting_down = False
+        self._cleaned_up = False
         self._last_exhaust_check_time = 0.0
         self._last_water_check_time = 0.0
         self._last_water_level = None
@@ -752,11 +706,10 @@ class Control:
         )
         log_fn(
             "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% "
-            "exhaust_fan=%s vent=%s vent_fan=%s",
+            "fan=%s vent=%s",
             prefix, current_temp, target, target - current_temp, duty_cycle,
             "ON" if self._exhaust_fan_on else "OFF",
             "OPEN" if self._vent_open else "CLOSED",
-            "ON" if self._vent_fan_on else "OFF",
         )
         self._last_drive_state = state
         self._last_status_log_time = now
@@ -876,38 +829,19 @@ class Control:
         period_ms = 1000.0 / self.VENT_SERVO_PWM_FREQUENCY_HZ
         return (pulse_ms / period_ms) * 100.0
 
-    def vent_fan_on(self):
-        """
-        Turns the vent-mounted fan on (see class docstring -- this is
-        separate from the enclosure exhaust fan), by setting its IRLZ44N
-        gate PWM to VENT_FAN_DUTY_CYCLE.
-        """
-        if not self._vent_fan_on:
-            logger.info("Vent fan ON")
-        self._vent_fan_pwm.ChangeDutyCycle(self.VENT_FAN_DUTY_CYCLE)
-        self._vent_fan_on = True
-
-    def vent_fan_off(self):
-        """Turns the vent-mounted fan off (PWM duty cycle to 0)."""
-        if self._vent_fan_on:
-            logger.info("Vent fan OFF")
-        self._vent_fan_pwm.ChangeDutyCycle(0)
-        self._vent_fan_on = False
-
     def open_vent(self):
         """
-        Opens the vent by commanding its servo to VENT_SERVO_OPEN_ANGLE_DEG,
-        and switches its paired fan on so it starts pulling air through
-        the vent right as the vent begins opening. No-op if the vent is
+        Opens the vent by commanding its servo to VENT_SERVO_OPEN_ANGLE_DEG.
+        (The single exhaust fan is controlled separately by
+        _update_ventilation().) No-op if the vent is
         already open -- a servo holding its current angle costs nothing
         to re-command, but skipping the redundant call (and its
         VENT_SERVO_MOVE_TIME_S wait) avoids blocking the control loop
         for no reason.
         """
-        if self._vent_open:
+        if self._vent_open or self._shutting_down:
             return
         logger.info("Vent OPENING")
-        self.vent_fan_on()
         target_duty_cycle = self._servo_angle_to_duty_cycle(self.VENT_SERVO_OPEN_ANGLE_DEG)
         # Logged so a servo that still doesn't move can be told apart
         # from this code path never being reached at all -- if this line
@@ -927,9 +861,7 @@ class Control:
         """
         Closes the vent by commanding its servo to
         VENT_SERVO_CLOSED_ANGLE_DEG -- see open_vent() for why this is
-        a no-op if already closed. The fan is switched off only after
-        the servo finishes moving, so airflow doesn't stop before the
-        vent's actually sealed.
+        a no-op if already closed.
         """
         if not self._vent_open:
             return
@@ -941,9 +873,25 @@ class Control:
         )
         self._vent_servo_pwm.ChangeDutyCycle(target_duty_cycle)
         time.sleep(self.VENT_SERVO_MOVE_TIME_S)
-        self.vent_fan_off()
         self._vent_open = False
         logger.info("Vent CLOSED")
+
+    def _force_close_vent(self):
+        """
+        Shutdown-only close. Unlike close_vent(), this ignores the
+        _vent_open flag (which is just an assumption -- the vent is
+        open-loop) and always commands the CLOSED angle, then holds it
+        VENT_SERVO_SHUTDOWN_HOLD_S so the SG90 actually gets there before
+        the PWM signal is torn down.
+        """
+        try:
+            duty = self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG)
+            logger.info("Shutdown: forcing vent servo to CLOSED (duty=%.2f%%)", duty)
+            self._vent_servo_pwm.ChangeDutyCycle(duty)
+            time.sleep(self.VENT_SERVO_SHUTDOWN_HOLD_S)
+            self._vent_open = False
+        except Exception:
+            logger.exception("Error force-closing vent on shutdown")
 
     def water_actuator_open(self):
         """
@@ -972,25 +920,25 @@ class Control:
 
     def cleanup(self):
         """Stop the loop, kill the PWM channels, disable the H-bridge, turn off the exhaust fan, and release GPIO + sensors."""
+        if self._cleaned_up:
+            return  # atexit and a signal handler can both call this
+        self._cleaned_up = True
+        self._shutting_down = True  # before stop(): loop must not re-open the vent
         self.stop()
         try:
             self.exhaust_fan_off()
             self.water_actuator_close()  # fail safe: retract (close) so the reservoir isn't left filling unattended
-            self.close_vent()  # fail safe: don't leave the enclosure open to outside air unattended
-            self.vent_fan_off()  # belt and braces on top of close_vent()'s own fan-off
+            self._force_close_vent()  # fail safe: always close, even if _vent_open thinks it's closed
         except Exception:
             logger.exception("Error turning off fans/water actuator/vent")
         try:
             # Stopped only after the shutdown calls above, since
-            # close_vent()/vent_fan_off() still need live PWM
-            # channels -- both the vent fan's and the servo's -- to
-            # actually command anything through.
+            # _force_close_vent() still needs the live servo PWM
+            # channel to actually command anything through.
             self.rpwm.ChangeDutyCycle(0)
             self.lpwm.ChangeDutyCycle(0)
             self.rpwm.stop()
             self.lpwm.stop()
-            self._vent_fan_pwm.ChangeDutyCycle(0)
-            self._vent_fan_pwm.stop()
             self._vent_servo_pwm.stop()
         except Exception:
             logger.exception("Error stopping PWM")
@@ -1008,7 +956,7 @@ class Control:
         GPIO.cleanup([
             self.RPWM_PIN, self.LPWM_PIN, self.R_EN_PIN, self.L_EN_PIN,
             self.EXHAUST_FAN_MOSFET_PIN, self.WATER_ACTUATOR_PIN,
-            self.VENT_SERVO_PIN, self.VENT_FAN_PWM_PIN,
+            self.VENT_SERVO_PIN,
         ])
 
     def __enter__(self):
