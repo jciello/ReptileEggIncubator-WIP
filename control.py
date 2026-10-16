@@ -217,7 +217,7 @@ class Control:
     # sizing and thermal behavior at reduced power first, then raise this
     # once you're confident driving the Peltier at full duty won't cook
     # anything. 50% is a reasonable starting ceiling -- tune to taste.
-    MAX_DUTY_CYCLE = 50.0
+    MAX_DUTY_CYCLE = 100.0
 
     # Fallback bounds used until set_temperature_limits() is called with the
     # real values from Settings (temp_min/temp_max). Deliberately wide so a
@@ -274,7 +274,7 @@ class Control:
     # inside the servo's 0-180 range (see class docstring) rather than
     # defaulting to the extremes; cheap SG90 clones can be inaccurate
     # or bind right at the ends of their travel.
-    VENT_SERVO_CLOSED_ANGLE_DEG = 10
+    VENT_SERVO_CLOSED_ANGLE_DEG = 0
     VENT_SERVO_OPEN_ANGLE_DEG = 90
 
     # PWM frequency for servo control. 50Hz (20ms period) is the
