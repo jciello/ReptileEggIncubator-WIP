@@ -269,11 +269,11 @@ class Control:
     HUMIDITY_ACTUATOR_COOLDOWN_S = 30.0
 
     # Servo angle (degrees) for the vent's fully closed / fully open
-    # position. Tune to your actual mechanical linkage -- what angle
-    # actually seats the flap closed vs. fully open. Keep both a little
-    # inside the servo's 0-180 range (see class docstring) rather than
-    # defaulting to the extremes; cheap SG90 clones can be inaccurate
-    # or bind right at the ends of their travel.
+    # position. The vent swings a full 90 degrees: it closes exactly as
+    # far as it opens. CLOSED sits at the servo's 0 degree end (0.5ms
+    # pulse) and OPEN at 90. If the SG90 buzzes or strains at CLOSED
+    # because the flap hits its stop first, nudge CLOSED up 2-3 degrees
+    # (the open travel then shrinks by the same amount unless you raise OPEN too).
     VENT_SERVO_CLOSED_ANGLE_DEG = 0
     VENT_SERVO_OPEN_ANGLE_DEG = 90
 
@@ -287,7 +287,31 @@ class Control:
     # even a full 0-180 sweep finishes well within this; the margin is
     # for whatever mechanical linkage is actually attached, not the
     # servo itself.
-    VENT_SERVO_MOVE_TIME_S = 0.5
+    VENT_SERVO_MOVE_TIME_S = 0.8
+
+    # Direction. With the servo viewed from the horn side, angle 0 is the
+    # LEFT-most position and angle 90 is a quarter turn to the RIGHT
+    # (clockwise). So CLOSED = 0 (left-most, the default/home position) and
+    # OPEN = 90 (twists 90 degrees right). If your linkage ends up the
+    # other way round, set this True instead of rewiring: it mirrors every
+    # angle (0 <-> 180) so "closed" becomes the right-most position.
+    VENT_SERVO_REVERSED = False
+
+    # Pulse-width range that maps to 0 and 180 degrees. 0.5-2.5ms is the
+    # textbook range, but many SG90s/clones only span ~0.6-2.4ms or
+    # 1.0-2.0ms -- outside their real range they stall at the end stop
+    # and never reach the angle you asked for (so 'open' and 'close'
+    # don't travel the same distance). Calibrate these if the swing isn't
+    # a clean 90 degrees.
+    VENT_SERVO_MIN_PULSE_MS = 0.5
+    VENT_SERVO_MAX_PULSE_MS = 2.5
+
+    # Stop sending PWM once a move finishes. RPi.GPIO's PWM is software
+    # timed, so the pulse jitters under CPU load and a servo that keeps
+    # receiving it twitches and drifts instead of holding still. The cost
+    # is no holding torque while idle -- fine for a light vent flap that
+    # sits on its stop; set False if airflow/the linkage pushes it off.
+    VENT_SERVO_DETACH_AFTER_MOVE = True
 
     # How long cleanup() holds the PWM signal at the CLOSED angle before
     # releasing the pin. Longer than a normal move so a weak SG90 pushing
@@ -335,6 +359,9 @@ class Control:
         # until the first _update_ventilation() call.
         self._vent_servo_pwm = GPIO.PWM(self.VENT_SERVO_PIN, self.VENT_SERVO_PWM_FREQUENCY_HZ)
         self._vent_servo_pwm.start(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
+        time.sleep(self.VENT_SERVO_MOVE_TIME_S)  # let it reach the left-most home position
+        if self.VENT_SERVO_DETACH_AFTER_MOVE:
+            self._vent_servo_pwm.ChangeDutyCycle(0)
 
         # Both H-bridge halves enabled up front -- direction/power is
         # controlled entirely by which PWM channel is driven (see
@@ -821,13 +848,28 @@ class Control:
     def _servo_angle_to_duty_cycle(self, angle_deg):
         """
         Converts a servo angle (0-180 degrees) to the PWM duty cycle
-        percentage that produces it, using the standard 0.5-2.5ms pulse
-        width convention hobby servos -- including the SG90 -- expect.
+        percentage that produces it, using the pulse range set by
+        VENT_SERVO_MIN/MAX_PULSE_MS (standard hobby-servo convention).
         """
         angle_deg = max(0, min(180, angle_deg))
-        pulse_ms = 0.5 + (angle_deg / 180.0) * 2.0
+        if self.VENT_SERVO_REVERSED:
+            angle_deg = 180 - angle_deg
+        span_ms = self.VENT_SERVO_MAX_PULSE_MS - self.VENT_SERVO_MIN_PULSE_MS
+        pulse_ms = self.VENT_SERVO_MIN_PULSE_MS + (angle_deg / 180.0) * span_ms
         period_ms = 1000.0 / self.VENT_SERVO_PWM_FREQUENCY_HZ
         return (pulse_ms / period_ms) * 100.0
+
+    def _move_vent_servo(self, angle_deg, hold_s):
+        """
+        Single place that actually moves the servo: send the angle's
+        pulse, wait hold_s for it to arrive, then (optionally) stop the
+        signal so the servo doesn't jitter while idle.
+        """
+        duty = self._servo_angle_to_duty_cycle(angle_deg)
+        self._vent_servo_pwm.ChangeDutyCycle(duty)
+        time.sleep(hold_s)
+        if self.VENT_SERVO_DETACH_AFTER_MOVE:
+            self._vent_servo_pwm.ChangeDutyCycle(0)
 
     def open_vent(self):
         """
@@ -852,8 +894,7 @@ class Control:
             "Vent: commanding servo on pin %s to OPEN angle=%d deg (duty=%.2f%%)",
             self.VENT_SERVO_PIN, self.VENT_SERVO_OPEN_ANGLE_DEG, target_duty_cycle,
         )
-        self._vent_servo_pwm.ChangeDutyCycle(target_duty_cycle)
-        time.sleep(self.VENT_SERVO_MOVE_TIME_S)
+        self._move_vent_servo(self.VENT_SERVO_OPEN_ANGLE_DEG, self.VENT_SERVO_MOVE_TIME_S)
         self._vent_open = True
         logger.info("Vent OPEN")
 
@@ -871,8 +912,7 @@ class Control:
             "Vent: commanding servo on pin %s to CLOSE angle=%d deg (duty=%.2f%%)",
             self.VENT_SERVO_PIN, self.VENT_SERVO_CLOSED_ANGLE_DEG, target_duty_cycle,
         )
-        self._vent_servo_pwm.ChangeDutyCycle(target_duty_cycle)
-        time.sleep(self.VENT_SERVO_MOVE_TIME_S)
+        self._move_vent_servo(self.VENT_SERVO_CLOSED_ANGLE_DEG, self.VENT_SERVO_MOVE_TIME_S)
         self._vent_open = False
         logger.info("Vent CLOSED")
 
@@ -887,8 +927,7 @@ class Control:
         try:
             duty = self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG)
             logger.info("Shutdown: forcing vent servo to CLOSED (duty=%.2f%%)", duty)
-            self._vent_servo_pwm.ChangeDutyCycle(duty)
-            time.sleep(self.VENT_SERVO_SHUTDOWN_HOLD_S)
+            self._move_vent_servo(self.VENT_SERVO_CLOSED_ANGLE_DEG, self.VENT_SERVO_SHUTDOWN_HOLD_S)
             self._vent_open = False
         except Exception:
             logger.exception("Error force-closing vent on shutdown")
