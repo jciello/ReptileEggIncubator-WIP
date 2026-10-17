@@ -43,6 +43,12 @@ MIN_BEATS_FOR_BPM   = 3
 TARGET_DC_THRESHOLD = 20000    # was FINGER_DC_THRESHOLD; repurposed as "egg present"
 MIN_PERFUSION_INDEX = 0.05
 
+# After a target (finger/egg) has been gone this long, put the LEDs back to
+# their power-on amplitude. Without this, the AGC leaves them wherever it
+# last ramped them (often near max) and an EMPTY sensor then sees enough
+# reflected IR off its own cover/surroundings to look "present".
+LED_RESET_AFTER_ABSENT_S = 1.0
+
 RED_LED_AMPLITUDE_DEFAULT = 0x1F
 IR_LED_AMPLITUDE_DEFAULT  = 0x1F
 LED_AMPLITUDE_MIN         = 0x04
@@ -145,7 +151,7 @@ class PulseDetector:
         if self.dc:
             self.last_perfusion_index = (amplitude / self.dc) * 100.0
         beat = False
-        if amplitude >= MIN_AMPLITUDE:
+        if amplitude >= MIN_AMPLITUDE and self.signal_quality_ok():
             threshold = self.env_min + amplitude * THRESHOLD_RATIO
             slope = filtered - self.prev_filtered
             if slope > 0:
@@ -311,6 +317,7 @@ class Sensor:
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
         self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
+        self._hb_absent_since = [None for _ in range(self.NUM_EGGS)]
         self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
 
         # Hot-plug bookkeeping (see _rescan_heartbeat_sensors / the poll loop)
@@ -445,6 +452,7 @@ class Sensor:
         self._ir_amps[egg_id]  = IR_LED_AMPLITUDE_DEFAULT
         self._red_amps[egg_id] = RED_LED_AMPLITUDE_DEFAULT
         self._last_agc[egg_id] = 0.0
+        self._hb_absent_since[egg_id] = None
 
     def _rescan_heartbeat_sensors(self):
         """
@@ -554,6 +562,34 @@ class Sensor:
                     beat = detector.update(ir_raw, now)
                     bpm = detector.bpm()
                     present = detector.target_present(ir_raw)
+
+                    # Target gone: after a short debounce, restore the LEDs
+                    # to their default power so the AGC's high setting from
+                    # the last finger/egg doesn't make an empty sensor read
+                    # as "present" and report noise as a heartbeat.
+                    if present:
+                        self._hb_absent_since[egg_id] = None
+                    else:
+                        if self._hb_absent_since[egg_id] is None:
+                            self._hb_absent_since[egg_id] = now
+                        elif (
+                            now - self._hb_absent_since[egg_id] >= LED_RESET_AFTER_ABSENT_S
+                            and (
+                                self._ir_amps[egg_id]  != IR_LED_AMPLITUDE_DEFAULT
+                                or self._red_amps[egg_id] != RED_LED_AMPLITUDE_DEFAULT
+                            )
+                        ):
+                            self._ir_amps[egg_id]  = IR_LED_AMPLITUDE_DEFAULT
+                            self._red_amps[egg_id] = RED_LED_AMPLITUDE_DEFAULT
+                            try:
+                                with self._i2c_lock:
+                                    sensor_instance.set_pulse_amplitude_red(self._red_amps[egg_id])
+                                    sensor_instance.set_pulse_amplitude_ir(self._ir_amps[egg_id])
+                                logger.info("Egg #%d: target removed -- LED power reset to default", egg_id)
+                            except AttributeError:
+                                pass
+                            except Exception:
+                                logger.exception("Failed to reset LED amplitude for egg #%d", egg_id)
 
                     with self._heartbeat_lock:
                         self._heartbeat_state[egg_id] = {
