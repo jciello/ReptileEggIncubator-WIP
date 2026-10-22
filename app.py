@@ -172,7 +172,8 @@ control = Control(sensor=sensor)
 # ---------------------------------------------------------------------------
 # Background thread — env + pulse polling
 # ---------------------------------------------------------------------------
-POLL_INTERVAL           = 5
+ENV_POLL_INTERVAL       = 60  # temp / humidity / CO2 / water: read + log once a minute
+LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
 # An egg counts as "alive" if its heartbeat sensor confirmed a heartbeat
@@ -250,14 +251,20 @@ def _count_eggs_alive():
 
 
 def _background_loop():
+    last_env = 0.0
     last_purge = 0.0
     last_pulse_write = 0.0
     while True:
-        snapshot = _read_sensors()
-        snapshot["eggs_alive"] = _count_eggs_alive()
-        write_reading(snapshot)
-
         now = time.time()
+
+        # Everything except the heartbeat sensors: one reading per minute.
+        if now - last_env >= ENV_POLL_INTERVAL:
+            last_env = now
+            snapshot = _read_sensors()
+            snapshot["eggs_alive"] = _count_eggs_alive()
+            write_reading(snapshot)
+
+        # Heartbeat sensors keep their own, faster cadence.
         if now - last_pulse_write >= PULSE_DB_WRITE_INTERVAL:
             last_pulse_write = now
             _write_pulse_readings()
@@ -266,7 +273,7 @@ def _background_loop():
             purge_old_readings()
             last_purge = now
 
-        time.sleep(POLL_INTERVAL)
+        time.sleep(LOOP_TICK)
 
 
 # ---------------------------------------------------------------------------
@@ -429,12 +436,11 @@ def api_history():
     cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
     try:
         with get_db() as conn:
-            # Raw readings land in the DB every POLL_INTERVAL (5s), so even
-            # a 24-hour window is ~17k rows -- too dense/heavy to hand the
-            # frontend directly. Bucket them into fixed 5-minute windows
-            # and average each bucket instead: one real point every 5
-            # minutes, over the last 24 hours by default, regardless of
-            # how many raw rows exist.
+            # Readings land in the DB once a minute (ENV_POLL_INTERVAL), or
+            # every 5s in older rows from before that change. Bucket them
+            # into fixed 5-minute windows and average each bucket: one point
+            # every 5 minutes, over the last 24 hours by default, regardless
+            # of how many rows exist.
             # `water` is a categorical string ("OK"/"LOW"/"FULL"), not
             # something you can average, and the graph doesn't currently
             # plot it, so it's left out of the aggregated response.
@@ -467,18 +473,18 @@ def api_history():
 
 LOG_MAX_HOURS = 24 * RETENTION_DAYS   # matches how long rows are kept
 LOG_MAX_ROWS  = 20000                 # cap per request so the page/PDF stay usable
-LOG_BUCKETS   = {0, 60, 300, 3600}    # 0 = raw rows, otherwise averaged per N seconds
+LOG_BUCKETS   = {60, 300, 3600}       # averaged per N seconds -- no raw (un-bucketed) rows
 
 
 @app.route("/api/log")
 def api_log():
     """
-    Raw (or bucket-averaged) rows for the Data Log page.
+    Bucket-averaged rows for the Data Log page (there is no raw/un-bucketed mode).
 
     Query params:
       table   "env" (readings) or "pulse" (pulse_readings)   default "env"
       hours   look-back window, capped at LOG_MAX_HOURS       default 1
-      bucket  0 (raw) | 60 | 300 | 3600 seconds                default 0
+      bucket  60 | 300 | 3600 seconds                          default 60
       channel optional egg id filter (pulse table only)
 
     Returns newest-first: { "rows": [...], "truncated": bool }
@@ -486,7 +492,7 @@ def api_log():
     table = request.args.get("table", "env")
     try:
         hours = max(1, min(int(request.args.get("hours", 1)), LOG_MAX_HOURS))
-        bucket = int(request.args.get("bucket", 0))
+        bucket = int(request.args.get("bucket", 60))
     except ValueError:
         return jsonify({"error": "invalid parameters"}), 400
     if bucket not in LOG_BUCKETS or table not in ("env", "pulse"):
@@ -500,11 +506,7 @@ def api_log():
 
     try:
         with get_db() as conn:
-            if table == "env" and bucket == 0:
-                sql = ("SELECT ts, temp, humidity, co2, water, eggs_alive FROM readings "
-                       "WHERE ts >= ? ORDER BY ts DESC LIMIT ?")
-                args = (cutoff, LOG_MAX_ROWS + 1)
-            elif table == "env":
+            if table == "env":
                 # MAX(id) makes SQLite take the bare `water` column from the
                 # newest row in the bucket (water is a label, not averageable).
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
@@ -516,16 +518,11 @@ def api_log():
                 chan_sql, chan_args = "", ()
                 if channel != "":
                     chan_sql, chan_args = " AND channel = ?", (int(channel),)
-                if bucket == 0:
-                    sql = ("SELECT ts, channel, bpm, ir_raw, finger_on FROM pulse_readings "
-                           "WHERE ts >= ?" + chan_sql + " ORDER BY ts DESC, channel ASC LIMIT ?")
-                    args = (cutoff,) + chan_args + (LOG_MAX_ROWS + 1,)
-                else:
-                    sql = ("SELECT " + bucket_expr + " AS ts, channel, AVG(bpm) AS bpm, "
-                           "AVG(ir_raw) AS ir_raw, MAX(finger_on) AS finger_on "
-                           "FROM pulse_readings WHERE ts >= ?" + chan_sql +
-                           " GROUP BY 1, channel ORDER BY 1 DESC, channel ASC LIMIT ?")
-                    args = (bucket, bucket, cutoff) + chan_args + (LOG_MAX_ROWS + 1,)
+                sql = ("SELECT " + bucket_expr + " AS ts, channel, AVG(bpm) AS bpm, "
+                       "AVG(ir_raw) AS ir_raw, MAX(finger_on) AS finger_on "
+                       "FROM pulse_readings WHERE ts >= ?" + chan_sql +
+                       " GROUP BY 1, channel ORDER BY 1 DESC, channel ASC LIMIT ?")
+                args = (bucket, bucket, cutoff) + chan_args + (LOG_MAX_ROWS + 1,)
             rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
     except (ValueError, sqlite3.Error) as exc:
         log.error("DB log error: %s", exc)

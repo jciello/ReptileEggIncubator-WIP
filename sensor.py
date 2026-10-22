@@ -258,6 +258,9 @@ class Sensor:
         # disconnected sensor (see get_humidity()).
         self._last_humidity     = None
         self._last_humidity_ts  = 0.0
+        # Auto-recovery bookkeeping (see _maybe_reinit_dht()).
+        self._last_dht_ok_ts           = time.time()
+        self._last_dht_reinit_attempt  = 0.0
 
         self._load_onewire_kernel_modules()
         self._check_onewire_devices()
@@ -695,6 +698,43 @@ class Sensor:
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
     DHT_MAX_STALE_S = 30  # keep serving the last good humidity for this long
+    # If no good DHT22 reading for this long, tear the sensor object down and
+    # build a fresh one (e.g. after a PSU power-on glitch left it wedged)...
+    DHT_REINIT_AFTER_S = 20
+    # ...but never try more often than this -- re-creating it takes the DHT
+    # lock and touches the GPIO line, so don't thrash.
+    DHT_REINIT_INTERVAL_S = 30
+
+    def _maybe_reinit_dht(self):
+        """
+        Called from get_humidity() on a failed read. If the DHT22 has gone
+        DHT_REINIT_AFTER_S without a good reading, releases the old
+        adafruit_dht object and creates a new one on the same pin, at most
+        once every DHT_REINIT_INTERVAL_S. Lets the sensor self-heal after
+        electrical noise / a brownout without restarting the app.
+        """
+        now = time.time()
+        if now - self._last_dht_ok_ts < self.DHT_REINIT_AFTER_S:
+            return
+        if now - self._last_dht_reinit_attempt < self.DHT_REINIT_INTERVAL_S:
+            return
+        self._last_dht_reinit_attempt = now
+        logger.warning(
+            "DHT22 has had no good reading for %.0fs -- reinitializing it",
+            now - self._last_dht_ok_ts,
+        )
+        with self._dht_lock:
+            if self.dht_sensor is not None:
+                try:
+                    self.dht_sensor.exit()
+                except Exception:
+                    logger.debug("DHT22 exit() during reinit failed", exc_info=True)
+                self.dht_sensor = None
+            try:
+                self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
+                logger.info("DHT22 reinitialized -- waiting for a good read")
+            except Exception:
+                logger.exception("DHT22 reinitialization failed -- will retry")
 
     def get_humidity(self):
         """
@@ -708,15 +748,22 @@ class Sensor:
         """
         try:
             with self._dht_lock:
-                humidity = self.dht_sensor.humidity
+                humidity = (
+                    self.dht_sensor.humidity if self.dht_sensor is not None else None
+                )
             if humidity is not None:
                 self._last_humidity    = humidity
                 self._last_humidity_ts = time.time()
+                if time.time() - self._last_dht_ok_ts >= self.DHT_REINIT_AFTER_S:
+                    logger.info("DHT22 is reading again")
+                self._last_dht_ok_ts   = time.time()
                 return humidity
         except RuntimeError as exc:
             logger.debug("DHT22 read error: %s", exc)
         except Exception:
             logger.exception("Failed to read humidity")
+
+        self._maybe_reinit_dht()
 
         if (self._last_humidity is not None
                 and time.time() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
@@ -956,7 +1003,8 @@ class Sensor:
         self._heartbeat_thread.join(timeout=2)
 
         try:
-            self.dht_sensor.exit()
+            if self.dht_sensor is not None:
+                self.dht_sensor.exit()
         except Exception:
             logger.exception("Failed to release DHT22")
 
