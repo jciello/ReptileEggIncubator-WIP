@@ -87,7 +87,7 @@ SCD40_REINIT_INTERVAL_S = 60.0
 
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
-SCD40_MAX_STALE_S = 30.0
+SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interval
 
 # --- Debugging ---------------------------------------------------------
 # When True, prints a running diagnostic line per egg (raw IR, DC baseline,
@@ -697,13 +697,13 @@ class Sensor:
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
-    DHT_MAX_STALE_S = 30  # keep serving the last good humidity for this long
+    DHT_MAX_STALE_S = 150  # keep serving the last good humidity this long (must exceed app.py's 60 s poll)
     # If no good DHT22 reading for this long, tear the sensor object down and
     # build a fresh one (e.g. after a PSU power-on glitch left it wedged)...
-    DHT_REINIT_AFTER_S = 20
+    DHT_REINIT_AFTER_S = 180   # several polls' worth, so one flaky read doesn't trigger it
     # ...but never try more often than this -- re-creating it takes the DHT
     # lock and touches the GPIO line, so don't thrash.
-    DHT_REINIT_INTERVAL_S = 30
+    DHT_REINIT_INTERVAL_S = 60
 
     def _maybe_reinit_dht(self):
         """

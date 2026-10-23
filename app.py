@@ -186,6 +186,18 @@ EGG_ALIVE_HOLD_S        = 60
 _WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
 
 
+def _read_with_retries(getter, attempts, delay_s):
+    """Calls getter() until it returns a non-None value, up to `attempts` times."""
+    value = None
+    for i in range(attempts):
+        value = getter()
+        if value is not None:
+            return value
+        if i < attempts - 1:
+            time.sleep(delay_s)
+    return value
+
+
 def _read_sensors():
     """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor.
 
@@ -203,10 +215,13 @@ def _read_sensors():
     # sensor").
     water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
+    # With only one poll a minute there's no "try again in 5 s" any more, and
+    # the DHT22 (checksum errors) and SCD40 (sample not ready yet) both fail
+    # an occasional single read. Retry a few times within this poll.
     new = {
         "temp":     sensor.get_temperature(),
-        "humidity": sensor.get_humidity(),
-        "co2":      sensor.get_co2(),
+        "humidity": _read_with_retries(sensor.get_humidity, attempts=4, delay_s=2.5),
+        "co2":      _read_with_retries(sensor.get_co2,      attempts=6, delay_s=1.0),
         "water":    water_status,
     }
     with _state_lock:
