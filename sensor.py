@@ -96,7 +96,7 @@ SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interva
 # or egg actually being detected in real time from the console/log instead
 # of only seeing the end result on the dashboard. Flip to False once things
 # are working to quiet the logs back down.
-DEBUG_HEARTBEAT        = True
+DEBUG_HEARTBEAT        = False
 DEBUG_LOG_INTERVAL_SEC = 1.0   # how often to print the snapshot line, per egg
 
 
@@ -260,6 +260,7 @@ class Sensor:
         self._last_humidity_ts  = 0.0
         # Auto-recovery bookkeeping (see _maybe_reinit_dht()).
         self._last_dht_ok_ts           = time.time()
+        self._last_dht_err_log_ts      = 0.0
         self._last_dht_reinit_attempt  = 0.0
 
         self._load_onewire_kernel_modules()
@@ -759,7 +760,12 @@ class Sensor:
                 self._last_dht_ok_ts   = time.time()
                 return humidity
         except RuntimeError as exc:
-            logger.debug("DHT22 read error: %s", exc)
+            # Visible (but rate-limited to once every 30 s) so you can see
+            # WHY the DHT22 is failing: "check wiring" = no response at all,
+            # checksum / "full buffer" = timing or noise.
+            if time.time() - self._last_dht_err_log_ts >= 30:
+                self._last_dht_err_log_ts = time.time()
+                logger.warning("DHT22 read error: %s", exc)
         except Exception:
             logger.exception("Failed to read humidity")
 
