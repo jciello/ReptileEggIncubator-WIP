@@ -253,7 +253,7 @@ class Sensor:
         self._onewire_lock  = threading.Lock()
         self._water_lock    = threading.Lock()
 
-        self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
+        self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
         # Last good DHT22 reading, so one bad read doesn't look like a
         # disconnected sensor (see get_humidity()).
         self._last_humidity     = None
@@ -698,6 +698,11 @@ class Sensor:
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
+    # DHT22 data pin: GPIO5 (header pin 29), moved off GPIO16 which sat
+    # between the Peltier PWM pins and the servo signal pin. Free per
+    # control.py's pin map. Change here (and the wire) to move it again.
+    DHT22_PIN = board.D5
+
     DHT_MAX_STALE_S = 150  # keep serving the last good humidity this long (must exceed app.py's 60 s poll)
     # If no good DHT22 reading for this long, tear the sensor object down and
     # build a fresh one (e.g. after a PSU power-on glitch left it wedged)...
@@ -732,7 +737,7 @@ class Sensor:
                     logger.debug("DHT22 exit() during reinit failed", exc_info=True)
                 self.dht_sensor = None
             try:
-                self.dht_sensor = adafruit_dht.DHT22(board.D16, use_pulseio=False)
+                self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
                 logger.info("DHT22 reinitialized -- waiting for a good read")
             except Exception:
                 logger.exception("DHT22 reinitialization failed -- will retry")
