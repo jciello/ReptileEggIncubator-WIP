@@ -211,11 +211,14 @@ class Sensor:
     NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
-    # HC-SR04 ultrasonic distance sensor, mounted above the reservoir
-    # facing straight down at the water surface. TRIG is a normal 3.3V
-    # output; ECHO outputs 5V and MUST be stepped down before reaching
-    # the Pi (e.g. a 1kOhm/2kOhm resistor voltage divider) -- Pi GPIOs
-    # are not 5V tolerant and will be damaged by a direct connection.
+    # HC-SR04 ultrasonic distance sensor. The tank is a 900 ml Pocari Sweat
+    # bottle mounted UPSIDE DOWN: the sensor sits on the bottle's base (now
+    # the top) facing straight down at the water surface, and the bottle's
+    # opening (now the bottom) is screwed into the pipes. So a SHORT
+    # distance = a FULL tank and a LONG distance = an EMPTY one. TRIG is a
+    # normal 3.3V output; ECHO outputs 5V and MUST be stepped down before
+    # reaching the Pi (e.g. a 1kOhm/2kOhm resistor voltage divider) -- Pi
+    # GPIOs are not 5V tolerant and will be damaged by a direct connection.
     TRIG_PIN = 23
     ECHO_PIN = 24
 
@@ -223,16 +226,42 @@ class Sensor:
     ECHO_TIMEOUT_S       = 0.03     # ~4m round trip is HC-SR04's rated max range
     TRIGGER_PULSE_S      = 0.00001  # 10us trigger pulse per datasheet
 
-    # Distance (cm) from the sensor down to the water surface beyond
-    # which the level is considered "LOW". Tune this to your tank/mount
-    # height -- shorter measured distance = higher water level.
-    WATER_LOW_DISTANCE_CM = 15.0
+    WATER_TANK_CAPACITY_ML = 900.0
 
-    # Distance (cm) at/within which the level is considered "FULL".
-    # PLACEHOLDER -- set this to the actual distance from the sensor down
-    # to the water surface when the reservoir is genuinely full; 3.0 is
-    # just a guess and almost certainly needs tuning for your mount.
-    WATER_FULL_DISTANCE_CM = 3.0
+    # --- Calibration: MEASURE THESE on your bottle -----------------------
+    # Pairs of (distance_cm from the sensor face to the water surface,
+    # volume_ml of water in the bottle at that distance), any order.
+    # The bottle is not a straight tube -- the neck and shoulder near the
+    # opening hold little water per cm, the body holds a lot -- so a table
+    # is far more accurate than one straight line. Fill it in by pouring
+    # in known amounts (e.g. 0, 100, 300, 500, 700, 900 ml) and noting the
+    # distance printed each time. The two end points below are PLACEHOLDERS:
+    #   * 3 cm  = full (keep the surface >= ~2.5 cm from the sensor: the
+    #             HC-SR04 can't measure closer than ~2 cm)
+    #   * 20 cm = empty (a guess -- use the distance with the bottle empty
+    #             and the pipe fitting in place)
+    WATER_CALIBRATION = [
+        (3.0,  900.0),
+        (20.0,   0.0),
+    ]
+
+    # Level thresholds, in ml, for the 3-state reading get_water() returns
+    # (0 = LOW, 1 = OK, 2 = FULL). Hysteresis is not applied here --
+    # control.py's own throttling/burst logic handles repeat triggers.
+    WATER_LOW_ML  = 150.0
+    WATER_FULL_ML = 850.0
+
+    # One HC-SR04 ping is noisy inside a narrow bottle (the 15-degree beam
+    # clips the walls and shoulder and gives stray short echoes). Each
+    # reading fires this many pings and takes the MEDIAN. The HC-SR04
+    # needs ~60 ms between pings, so a reading takes about
+    # WATER_SAMPLES * WATER_PING_GAP_S seconds.
+    WATER_SAMPLES    = 5
+    WATER_PING_GAP_S = 0.07
+
+    # Echoes closer than this are inside the HC-SR04's blind zone: treated
+    # as "water is right at the sensor" (FULL) rather than discarded.
+    WATER_MIN_VALID_CM = 2.0
 
     def __init__(self):
         GPIO.setmode(GPIO.BCM)
@@ -977,34 +1006,77 @@ class Sensor:
         pulse_duration = pulse_end - pulse_start
         return (pulse_duration * self.SPEED_OF_SOUND_CM_S) / 2.0
 
-    def get_water(self):
+    def _read_water_distance_cm(self):
         """
-        Reads water level via the HC-SR04 (mounted above the reservoir,
-        facing down at the water surface). No caching, same pattern as
-        the other sensor getters:
-          - Measured distance >= WATER_LOW_DISTANCE_CM  -> water has
-            dropped too far from the sensor -> returns 0 ("LOW")
-          - Measured distance <= WATER_FULL_DISTANCE_CM -> water is right
-            up near the sensor -> returns 2 ("FULL")
-          - Anything in between                          -> returns 1 ("OK")
-          - Returns None if the pins were never set up, or no echo came
-            back (out of range / not wired up / timing glitch) --
-            matching the "no sensor" convention used by
-            get_temperature()/get_humidity()/get_co2().
+        Median of WATER_SAMPLES pings, in cm from the sensor to the water
+        surface. Returns None if no ping got an echo at all. Caller holds
+        _water_lock.
+        """
+        readings = []
+        for i in range(self.WATER_SAMPLES):
+            d = self._measure_water_distance_cm()
+            if d is not None:
+                readings.append(d)
+            if i < self.WATER_SAMPLES - 1:
+                time.sleep(self.WATER_PING_GAP_S)
+        if not readings:
+            return None
+        readings.sort()
+        return readings[len(readings) // 2]
+
+    def _water_distance_to_ml(self, distance_cm):
+        """
+        Piecewise-linear interpolation through WATER_CALIBRATION. Distances
+        past either end of the table clamp to that end's volume.
+        """
+        pts = sorted(self.WATER_CALIBRATION)  # ascending distance
+        if distance_cm <= pts[0][0]:
+            return pts[0][1]
+        if distance_cm >= pts[-1][0]:
+            return pts[-1][1]
+        for (d0, v0), (d1, v1) in zip(pts, pts[1:]):
+            if d0 <= distance_cm <= d1:
+                frac = (distance_cm - d0) / (d1 - d0)
+                return v0 + frac * (v1 - v0)
+        return pts[-1][1]
+
+    def get_water_ml(self):
+        """
+        Estimated water in the bottle in millilitres (0 to ~900), or None
+        if the sensor isn't set up or got no echo. Distances inside the
+        HC-SR04's blind zone read as a full bottle.
         """
         if not self._water_sensor_ready:
             return None
         try:
             with self._water_lock:
-                distance_cm = self._measure_water_distance_cm()
+                distance_cm = self._read_water_distance_cm()
         except Exception:
             logger.exception("Failed to read HC-SR04 water level sensor")
             return None
         if distance_cm is None:
             return None
-        if distance_cm >= self.WATER_LOW_DISTANCE_CM:
+        if distance_cm < self.WATER_MIN_VALID_CM:
+            return self.WATER_TANK_CAPACITY_ML
+        return self._water_distance_to_ml(distance_cm)
+
+    def get_water(self):
+        """
+        Reads the water level of the inverted 900 ml bottle (HC-SR04 on the
+        bottle's base, looking down at the surface). Returns:
+          - 0 ("LOW")  -> estimated volume <= WATER_LOW_ML
+          - 2 ("FULL") -> estimated volume >= WATER_FULL_ML
+          - 1 ("OK")   -> anything in between
+          - None       -> pins never set up, or no echo came back (out of
+                          range / not wired up / timing glitch), matching the
+                          "no sensor" convention of get_temperature() etc.
+        """
+        ml = self.get_water_ml()
+        if ml is None:
+            return None
+        if ml <= self.WATER_LOW_ML:
             return 0
-        if distance_cm <= self.WATER_FULL_DISTANCE_CM:
+        if ml >= self.WATER_FULL_ML:
             return 2
         return 1
 
