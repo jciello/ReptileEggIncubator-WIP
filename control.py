@@ -70,12 +70,15 @@ class Control:
     Water top-up is handled by a single push-pull solenoid linear
     actuator on the reservoir supply line, switched through its own
     separate single-channel relay module (the only relay in the system)
-    -- its own board, its own GPIO pin. EXTENDED = open (water flows),
-    RETRACTED = closed (no flow). A spring-return solenoid extends while
-    its coil is energized and retracts on its own spring when the coil
-    is de-energized, so energizing the relay opens it and de-energizing
-    closes it (and a power loss leaves it closed). If yours is the
-    opposite type (energizing retracts it), set
+    -- its own board, its own GPIO pin. The valve is arranged so that
+    RETRACTED = open (water flows) and EXTENDED = closed (no flow); see
+    ACTUATOR_OPEN_WHEN_EXTENDED below. A spring-return push solenoid
+    extends while its coil is energized and retracts on its own spring
+    when the coil is de-energized, so here energizing the relay CLOSES the
+    line and de-energizing OPENS it. NOTE the consequence: the line is
+    held closed by keeping the coil energized (watch the solenoid's duty
+    rating/heat), and a power loss or crash leaves it OPEN. If yours is
+    the opposite type (energizing retracts it), set
     ACTUATOR_EXTENDED_WHEN_ENERGIZED = False below.
 
       NOTE: most cheap opto-isolated relay boards are active-LOW (a LOW
@@ -207,6 +210,13 @@ class Control:
     # pull-type solenoid that retracts when energized (then energized =
     # retracted, so open means de-energized).
     ACTUATOR_EXTENDED_WHEN_ENERGIZED = True
+
+    # Which actuator position lets water through. False = the valve is OPEN
+    # when the actuator is RETRACTED and CLOSED when it is EXTENDED (the
+    # current plumbing). Set True for the original arrangement (extended =
+    # open, retracted = closed). With a spring-return push solenoid and
+    # False, the coil is energized to hold the line CLOSED.
+    ACTUATOR_OPEN_WHEN_EXTENDED = False
 
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
@@ -341,7 +351,16 @@ class Control:
         # Exhaust fan MOSFET gate: start LOW so the fan can't blip on
         # before exhaust_fan_off() runs below.
         GPIO.setup(self.EXHAUST_FAN_MOSFET_PIN, GPIO.OUT, initial=GPIO.LOW)
-        GPIO.setup(self.WATER_ACTUATOR_PIN, GPIO.OUT)
+        # Water relay: come up in the CLOSED-line state straight away rather
+        # than whatever the pin floats to. A bare GPIO.setup() leaves it LOW,
+        # which on an active-LOW relay board energizes the coil.
+        _energize_to_close = not self._coil_energized_when_open()
+        _active_level = GPIO.LOW if self.RELAY_ACTIVE_LOW else GPIO.HIGH
+        _inactive_level = GPIO.HIGH if self.RELAY_ACTIVE_LOW else GPIO.LOW
+        GPIO.setup(
+            self.WATER_ACTUATOR_PIN, GPIO.OUT,
+            initial=_active_level if _energize_to_close else _inactive_level,
+        )
         GPIO.setup(self.VENT_SERVO_PIN, GPIO.OUT)
 
         self.rpwm = GPIO.PWM(self.RPWM_PIN, self.PWM_FREQUENCY_HZ)
@@ -375,7 +394,7 @@ class Control:
         self._exhaust_fan_on = False
         self._water_actuator_open = False
         self.exhaust_fan_off()
-        self.water_actuator_close()  # actuator starts retracted (closed)
+        self.water_actuator_close()  # line starts closed
         # The vent is open-loop (no limit-switch feedback) -- this assumes
         # it's already manually positioned fully closed before the
         # script starts, per the class docstring. There's no safe way to
@@ -932,27 +951,43 @@ class Control:
         except Exception:
             logger.exception("Error force-closing vent on shutdown")
 
+    def _coil_energized_when_open(self):
+        """
+        True if the relay coil must be energized for the line to be OPEN.
+        Open means extended when ACTUATOR_OPEN_WHEN_EXTENDED, else
+        retracted; the coil extends the actuator iff
+        ACTUATOR_EXTENDED_WHEN_ENERGIZED.
+        """
+        return self.ACTUATOR_EXTENDED_WHEN_ENERGIZED == self.ACTUATOR_OPEN_WHEN_EXTENDED
+
     def water_actuator_open(self):
         """
-        Opens the water top-up line by EXTENDING the solenoid linear
-        actuator (extended = open). For the usual spring-return push
-        solenoid that means energizing the relay coil; see
-        ACTUATOR_EXTENDED_WHEN_ENERGIZED if yours is the pull type.
+        Opens the water top-up line. With the current plumbing
+        (ACTUATOR_OPEN_WHEN_EXTENDED = False) open means the actuator is
+        RETRACTED, which for a spring-return push solenoid means
+        de-energizing the relay coil.
         """
         if not self._water_actuator_open:
-            logger.info("Water actuator EXTENDED (open)")
-        self._set_relay(self.WATER_ACTUATOR_PIN, self.ACTUATOR_EXTENDED_WHEN_ENERGIZED)
+            logger.info(
+                "Water actuator %s (open)",
+                "EXTENDED" if self.ACTUATOR_OPEN_WHEN_EXTENDED else "RETRACTED",
+            )
+        self._set_relay(self.WATER_ACTUATOR_PIN, self._coil_energized_when_open())
         self._water_actuator_open = True
 
     def water_actuator_close(self):
         """
-        Closes the water top-up line by RETRACTING the solenoid linear
-        actuator (retracted = closed). For the usual spring-return push
-        solenoid that means de-energizing the relay coil.
+        Closes the water top-up line. With the current plumbing
+        (ACTUATOR_OPEN_WHEN_EXTENDED = False) closed means the actuator is
+        EXTENDED, which for a spring-return push solenoid means energizing
+        the relay coil (held for as long as the line stays closed).
         """
         if self._water_actuator_open:
-            logger.info("Water actuator RETRACTED (closed)")
-        self._set_relay(self.WATER_ACTUATOR_PIN, not self.ACTUATOR_EXTENDED_WHEN_ENERGIZED)
+            logger.info(
+                "Water actuator %s (closed)",
+                "RETRACTED" if self.ACTUATOR_OPEN_WHEN_EXTENDED else "EXTENDED",
+            )
+        self._set_relay(self.WATER_ACTUATOR_PIN, not self._coil_energized_when_open())
         self._water_actuator_open = False
 
     # --- Lifecycle -------------------------------------------------------------
@@ -966,7 +1001,7 @@ class Control:
         self.stop()
         try:
             self.exhaust_fan_off()
-            self.water_actuator_close()  # fail safe: retract (close) so the reservoir isn't left filling unattended
+            self.water_actuator_close()  # fail safe: close the line (note: the GPIO release right after this de-energizes the coil, which re-OPENS it with this plumbing)
             self._force_close_vent()  # fail safe: always close, even if _vent_open thinks it's closed
         except Exception:
             logger.exception("Error turning off fans/water actuator/vent")
