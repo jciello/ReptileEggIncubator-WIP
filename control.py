@@ -221,7 +221,7 @@ class Control:
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
     MIN_DUTY_CYCLE = 0.0
-    MAX_DUTY_CYCLE = 75.0
+    MAX_DUTY_CYCLE = 90.0
 
     # Heating boost: while the temperature is more than this many degC BELOW
     # the target, heat at MAX_DUTY_CYCLE (full power) instead of whatever the
