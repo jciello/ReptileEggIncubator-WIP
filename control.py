@@ -221,13 +221,7 @@ class Control:
     PWM_FREQUENCY_HZ = 25000  # 25 kHz is a common Peltier drive frequency
 
     MIN_DUTY_CYCLE = 0.0
-    # Safety cap while this is still being validated on real hardware --
-    # neither PWM channel is allowed above this, no matter what the PID
-    # output calls for. Deliberately NOT 100 yet: verify heatsink/fan
-    # sizing and thermal behavior at reduced power first, then raise this
-    # once you're confident driving the Peltier at full duty won't cook
-    # anything. 50% is a reasonable starting ceiling -- tune to taste.
-    MAX_DUTY_CYCLE = 100.0
+    MAX_DUTY_CYCLE = 90.0
 
     # Heating boost: while the temperature is more than this many degC BELOW
     # the target, heat at MAX_DUTY_CYCLE (full power) instead of whatever the
