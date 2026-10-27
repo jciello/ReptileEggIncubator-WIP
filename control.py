@@ -432,7 +432,14 @@ class Control:
         self.target_temperature = min(max(target_temperature, temp_min), temp_max)
 
         # Tune P, I, D to your physical setup.
-        self.pid = PID(P=2.0, I=0.1, D=0.05)
+        # Output is used directly as Peltier duty cycle in %, so the gains are
+        # in %-duty per degC. P=20 -> 1 degC of error = 20% duty. The I term can
+        # contribute up to Ki * windup_guard = 0.3 * 100 = 30% duty, enough to
+        # hold the setpoint against heat loss. (The old P=2/I=0.1/guard=20 capped
+        # total drive at ~5% near the setpoint, so heating stalled short of target.)
+        # D is off: the DS18B20 is noisy and it adds nothing here.
+        self.pid = PID(P=20.0, I=0.3, D=0.0)
+        self.pid.setWindup(100.0)
         self.pid.SetPoint = self.target_temperature
 
         self.control_interval_s = control_interval_s
