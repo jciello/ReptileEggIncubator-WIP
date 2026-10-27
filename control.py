@@ -229,6 +229,12 @@ class Control:
     # anything. 50% is a reasonable starting ceiling -- tune to taste.
     MAX_DUTY_CYCLE = 100.0
 
+    # Heating boost: while the temperature is more than this many degC BELOW
+    # the target, heat at MAX_DUTY_CYCLE (full power) instead of whatever the
+    # PID asks for. Once within this band, the PID takes over for the final
+    # approach so it doesn't overshoot. Set to None to disable the boost.
+    HEAT_BOOST_BAND_C = 0.5
+
     # Fallback bounds used until set_temperature_limits() is called with the
     # real values from Settings (temp_min/temp_max). Deliberately wide so a
     # forgotten wiring-up doesn't silently clamp someone to a narrow range.
@@ -566,6 +572,13 @@ class Control:
             self.pid.update(current_temp)
             output = self.pid.output
             target = self.target_temperature
+
+        # Full-power heating until we're within HEAT_BOOST_BAND_C of the target.
+        # (The PID keeps updating in the background, so its integral term is
+        # already primed when it takes over at the edge of the band.)
+        if (self.HEAT_BOOST_BAND_C is not None
+                and target - current_temp > self.HEAT_BOOST_BAND_C):
+            output = self.MAX_DUTY_CYCLE
 
         if output > 0:
             duty_cycle = self._drive_heating(output)
