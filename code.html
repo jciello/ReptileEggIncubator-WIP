@@ -883,6 +883,10 @@
   // SETTINGS — load from DB on open, save to DB on Save button
   // =========================================================================
   var setpoint     = 20;
+  // Time of this page's last settings save. loadSettings() waits a few seconds
+  // after one so a poll can't briefly put the old value back before the
+  // server has finished saving the new one.
+  var lastLocalSaveAt = 0;
   var elSetpoint   = document.getElementById("val-setpoint");
   var optimalBand  = document.querySelector(".absolute.inset-x-0");
 
@@ -909,6 +913,7 @@
   }
 
   function updateSetpointAPI() {
+    lastLocalSaveAt = Date.now();
     fetch("/api/settings", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
@@ -937,51 +942,76 @@
     });
   });
 
-  // Fetch baseline parameters on app startup
-  fetch("/api/settings")
-    .then(function (r) { return r.json(); })
-    .then(function (s) {
-      if (s.species) {
-        document.getElementById("species-select").value = s.species;
-      }
-      if (s.temp_min) {
-        tempRangeMin = parseFloat(s.temp_min);
-        tempRangeMin = tempRangeMin;
-        document.getElementById("temp-min").value = s.temp_min;
-      }
-      if (s.temp_max) {
-        tempRangeMax = parseFloat(s.temp_max);
-        tempRangeMax = tempRangeMax;
-        document.getElementById("temp-max").value = s.temp_max;
-      }
-      if (s.humidity_min) {
-        document.getElementById("hum-min").value = s.humidity_min;
-        humidityMin = parseFloat(s.humidity_min);
-      }
-      if (s.humidity_max) {
-        document.getElementById("hum-max").value = s.humidity_max;
-        humidityMax = parseFloat(s.humidity_max);
-      }
-      if (s.co2_max) {
-        document.getElementById("co2-max").value = s.co2_max;
-        co2Max = parseFloat(s.co2_max);
-      }
-      if (s.setpoint) {
-        setpoint = parseInt(s.setpoint, 10);
-      }
-      
-      // Enforce bounds on initial load
-      if (setpoint < tempRangeMin) setpoint = tempRangeMin;
-      if (setpoint > tempRangeMax) setpoint = tempRangeMax;
-      elSetpoint.textContent = setpoint;
+  // Applies a settings object from /api/settings to the UI + local state.
+  // Used for the first load AND for every later poll, so a change made on
+  // another device (laptop <-> the Pi screen) shows up without a refresh.
+  function applySettings(s) {
+    if (s.species) {
+      document.getElementById("species-select").value = s.species;
+    }
+    if (s.temp_min) {
+      tempRangeMin = parseFloat(s.temp_min);
+      tempRangeMin = tempRangeMin;
+      document.getElementById("temp-min").value = s.temp_min;
+    }
+    if (s.temp_max) {
+      tempRangeMax = parseFloat(s.temp_max);
+      tempRangeMax = tempRangeMax;
+      document.getElementById("temp-max").value = s.temp_max;
+    }
+    if (s.humidity_min) {
+      document.getElementById("hum-min").value = s.humidity_min;
+      humidityMin = parseFloat(s.humidity_min);
+    }
+    if (s.humidity_max) {
+      document.getElementById("hum-max").value = s.humidity_max;
+      humidityMax = parseFloat(s.humidity_max);
+    }
+    if (s.co2_max) {
+      document.getElementById("co2-max").value = s.co2_max;
+      co2Max = parseFloat(s.co2_max);
+    }
+    if (s.setpoint) {
+      setpoint = parseInt(s.setpoint, 10);
+    }
+    
+    // Enforce bounds on initial load
+    if (setpoint < tempRangeMin) setpoint = tempRangeMin;
+    if (setpoint > tempRangeMax) setpoint = tempRangeMax;
+    elSetpoint.textContent = setpoint;
 
-      if (s.temp_min && s.temp_max) {
-        applyOptimalBand(parseFloat(s.temp_min), parseFloat(s.temp_max));
-      }
-    })
-    .catch(function (err) {
-      console.warn("[incubator] Failed to load settings:", err);
-    });
+    if (s.temp_min && s.temp_max) {
+      applyOptimalBand(parseFloat(s.temp_min), parseFloat(s.temp_max));
+    }
+  }
+
+  var lastSettingsSig = null;
+  function loadSettings() {
+    // Don't overwrite fields while someone is editing in the settings modal;
+    // lastSettingsSig isn't updated, so any change is applied once it closes.
+    if (!document.getElementById("settings-modal").classList.contains("hidden")) return;
+    // Just saved from this page? Give the server a moment before re-reading.
+    if (Date.now() - lastLocalSaveAt < 4000) return;
+
+    fetch("/api/settings", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        var sig = JSON.stringify(s);
+        if (sig === lastSettingsSig) return;          // nothing changed
+        var firstLoad = (lastSettingsSig === null);
+        lastSettingsSig = sig;
+        applySettings(s);
+        // Re-color the gauges against the new ranges right away instead of
+        // waiting for the next 5 s /api/data tick.
+        if (!firstLoad && typeof poll === "function") poll();
+      })
+      .catch(function (err) {
+        console.warn("[incubator] Failed to load settings:", err);
+      });
+  }
+
+  loadSettings();
+  setInterval(loadSettings, 3000);
 
   document.getElementById("btn-setpoint-up").addEventListener("click", function () {
     if (setpoint < tempRangeMax) {
@@ -1112,6 +1142,7 @@
     applyOptimalBand(tempMin, tempMax);
 
     // Save all inputs including environment presets to database settings context
+    lastLocalSaveAt = Date.now();
     fetch("/api/settings", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
@@ -1399,13 +1430,26 @@
     if (idleEggGrid) idleEggGrid.innerHTML = buildEggHtml(sensors, true);
   }
 
+  // The server sends a running heartbeat count per egg (beat_seq). A beat is
+  // "new" when that count differs from what THIS page saw last poll, so every
+  // open dashboard flashes, not just whichever polled first. The very first
+  // poll only records a baseline (no flash for beats that happened earlier).
+  var lastBeatSeq = {};
+  function markNewBeats(sensors) {
+    sensors.forEach(function (s) {
+      var prev = lastBeatSeq[s.channel];
+      s.beat = (prev !== undefined && s.beat_seq !== prev);
+      lastBeatSeq[s.channel] = s.beat_seq;
+    });
+  }
+
   function pollPulse() {
     fetch("/api/pulse")
       .then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
       })
-      .then(function (data) { renderEggGrid(data.sensors); })
+      .then(function (data) { markNewBeats(data.sensors); renderEggGrid(data.sensors); })
       .catch(function (err) {
         console.warn("[incubator] /api/pulse fetch failed:", err);
       });

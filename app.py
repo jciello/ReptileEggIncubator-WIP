@@ -410,14 +410,14 @@ def api_pulse():
     fingertip-sensor version of this API):
 
     Returns: { "sensors": [ { "channel": 0, "finger_on": bool, "bpm": float|null,
-                               "ir": int, "quality_ok": bool, "beat": bool }, ... ] }
+                               "ir": int, "quality_ok": bool, "beat_seq": int }, ... ] }
 
-    "beat" is a one-shot flag — True only on the single poll right after a
-    heartbeat was confirmed, then it clears. This is what makes the egg
-    icon flash green on the dashboard instead of just changing color once
-    and staying static.
+    "beat_seq" is a running count of confirmed heartbeats for that egg. Each
+    dashboard remembers the last value it saw and flashes the egg icon green
+    whenever it changes. (It used to be a one-shot "beat" flag that was
+    cleared on read, which meant only one open dashboard ever saw the flash.)
     """
-    beat_flags = sensor.get_and_clear_beat_flags()
+    beat_counts = sensor.get_beat_counts()
 
     sensors = []
     for egg_id in range(Sensor.NUM_EGGS):
@@ -432,7 +432,7 @@ def api_pulse():
             "bpm":        status["bpm"],
             "ir":         status["ir"],
             "quality_ok": status["quality_ok"],
-            "beat":       beat_flags[egg_id],
+            "beat_seq":   beat_counts[egg_id],
         })
     return jsonify({"sensors": sensors})
 

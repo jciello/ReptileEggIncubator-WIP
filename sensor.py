@@ -346,6 +346,11 @@ class Sensor:
         # layer can report a one-shot beat event to the frontend without it
         # getting stuck permanently True or missed between polls.
         self._beat_flags = [False] * self.NUM_EGGS
+        # Monotonic per-egg count of confirmed heartbeats. Unlike the one-shot
+        # flags above, reading this does not consume anything, so any number
+        # of dashboards (laptop + the Pi's own screen) can each detect a new
+        # beat by noticing the number changed.
+        self._beat_counts = [0] * self.NUM_EGGS
 
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
@@ -633,6 +638,7 @@ class Sensor:
                         }
                         if beat:
                             self._beat_flags[egg_id] = True
+                            self._beat_counts[egg_id] += 1
 
                     if beat:
                         # Fires exactly once per confirmed heartbeat -- if
@@ -966,6 +972,16 @@ class Sensor:
             return None
         with self._heartbeat_lock:
             return dict(self._heartbeat_state[egg_id])
+
+    def get_beat_counts(self):
+        """
+        Returns a list of length NUM_EGGS with the running total of confirmed
+        heartbeats per egg. Read-only (clears nothing), so it is safe for
+        multiple API clients to poll at once; a client detects a beat by
+        seeing the count differ from the one it saw last time.
+        """
+        with self._heartbeat_lock:
+            return list(self._beat_counts)
 
     def get_and_clear_beat_flags(self):
         """
