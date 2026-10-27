@@ -1096,6 +1096,43 @@ class Sensor:
             return 2
         return 1
 
+    def get_water_debug(self):
+        """
+        Calibration helper: one fresh set of pings with everything visible --
+        each raw ping (None = no echo), the median distance, the estimated ml
+        and the resulting level. Served at /api/water/debug so you can read
+        the real distance for an empty / half / full bottle and fill in
+        WATER_CALIBRATION without a second process fighting over the GPIO pins.
+        """
+        if not self._water_sensor_ready:
+            return {"ready": False}
+        raw = []
+        with self._water_lock:
+            for i in range(self.WATER_SAMPLES):
+                d = self._measure_water_distance_cm()
+                raw.append(None if d is None else round(d, 2))
+                if i < self.WATER_SAMPLES - 1:
+                    time.sleep(self.WATER_PING_GAP_S)
+        valid = sorted(d for d in raw if d is not None)
+        distance = valid[len(valid) // 2] if valid else None
+        ml = level = None
+        if distance is not None:
+            if distance < self.WATER_MIN_VALID_CM:
+                ml = self.WATER_TANK_CAPACITY_ML
+            else:
+                ml = self._water_distance_to_ml(distance)
+            level = "LOW" if ml <= self.WATER_LOW_ML else "FULL" if ml >= self.WATER_FULL_ML else "OK"
+        return {
+            "ready": True,
+            "raw_pings_cm": raw,
+            "distance_cm": distance,
+            "estimated_ml": None if ml is None else round(ml, 1),
+            "level": level,
+            "calibration": self.WATER_CALIBRATION,
+            "low_ml": self.WATER_LOW_ML,
+            "full_ml": self.WATER_FULL_ML,
+        }
+
     def cleanup(self):
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
         self._heartbeat_stop.set()

@@ -437,6 +437,12 @@ def api_pulse():
     return jsonify({"sensors": sensors})
 
 
+@app.route("/api/water/debug")
+def api_water_debug():
+    """Raw HC-SR04 distance + estimated ml, for calibrating Sensor.WATER_CALIBRATION."""
+    return jsonify(sensor.get_water_debug())
+
+
 HISTORY_DEFAULT_HOURS  = 24           # show the last 24 hours by default
 HISTORY_MAX_HOURS      = 24           # graph is capped at 24 hours of retention
 HISTORY_BUCKET_SECONDS = 300          # 5 minutes -- one aggregated point per bucket
