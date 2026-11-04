@@ -126,12 +126,12 @@ def _percentile(values, pct):
     return v[min(len(v) - 1, int(len(v) * pct / 100.0))]
 
 
-HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
+HEARTBEAT_POLL_INTERVAL = 1   # ~50 Hz polling across all 8 sensors
 
 # Heartbeat sensors are hot-pluggable: the poll loop keeps looking for ones
 # that aren't mounted (never found at startup, unplugged, or dropped) and
 # mounts them as soon as they answer on their mux channel.
-HEARTBEAT_RESCAN_INTERVAL_S = 10.0  # how often to look for unmounted sensors
+HEARTBEAT_RESCAN_INTERVAL_S = 50.0  # how often to look for unmounted sensors
 # A mounted sensor that hasn't completed a single successful read for this
 # long is treated as gone: it is unmounted (so it disappears from the
 # dashboard / data log and stops counting as an egg) and then picked up by
