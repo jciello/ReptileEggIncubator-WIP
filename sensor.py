@@ -185,6 +185,7 @@ HB_SNR_THRESHOLD  = 4.5     # peak amplitude / median band amplitude
 HB_LOCK_TOLERANCE = 0.06    # successive peaks must agree within 6%
 HB_CONFIRM_HITS   = 3       # consecutive agreeing windows to report a BPM
 HB_LOSE_AFTER     = 3       # consecutive failed windows before dropping it
+HB_MAX_GAP_SAMPLES = 500    # FIFO-overflow gaps up to 5 s are bridged by interpolation
 
 
 class SpectralHeartbeatDetector:
@@ -202,6 +203,11 @@ class SpectralHeartbeatDetector:
         self.peak_bpm = None     # latest strongest peak (even if unconfirmed)
         self.phase = 0.0
         self.last_t = None
+        self.last_read = None
+        self.poll_dt = None      # smoothed seconds between reads of this sensor
+        self.overflows = 0
+        self.filled = 0          # samples synthesised to bridge overflow gaps
+        self.received = 0
 
     def clear_buffer(self):
         """Sample stream had a gap -- the old window is no longer contiguous."""
@@ -211,6 +217,33 @@ class SpectralHeartbeatDetector:
     def add(self, samples):
         self.buf.extend(samples)
         self.since += len(samples)
+
+    def feed(self, samples, t_read, overflowed):
+        """
+        Adds freshly drained samples. If the sensor's 32-deep FIFO wrapped
+        (we polled slower than ~0.3 s) some samples were lost: estimate how
+        many from the elapsed time and bridge the gap by linear
+        interpolation so the window keeps correct timing, rather than
+        throwing the whole window away on every overflow.
+        """
+        if self.last_read is not None:
+            dt = t_read - self.last_read
+            self.poll_dt = dt if self.poll_dt is None else 0.9 * self.poll_dt + 0.1 * dt
+        if overflowed:
+            self.overflows += 1
+            lost = 0
+            if self.last_read is not None:
+                lost = int(round((t_read - self.last_read) * HB_FS)) - len(samples)
+            if self.buf and 0 < lost <= HB_MAX_GAP_SAMPLES:
+                a, b = self.buf[-1], samples[0]
+                self.buf.extend(a + (b - a) * (k + 1) / (lost + 1) for k in range(lost))
+                self.since += lost
+                self.filled += lost
+            elif self.buf:
+                self.clear_buffer()
+        self.last_read = t_read
+        self.received += len(samples)
+        self.add(samples)
 
     def due(self):
         return (np is not None
@@ -502,7 +535,8 @@ class Sensor:
         self._heartbeat_lock = threading.Lock()
         self._heartbeat_state = {
             egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False,
-                     "snr": 0.0, "peak_bpm": None}
+                     "snr": 0.0, "peak_bpm": None, "buf_s": 0.0,
+                     "poll_hz": None, "overflows": 0, "gap_filled_pct": 0.0}
             for egg_id in range(self.NUM_EGGS)
         }
         # Transient per-egg "a beat happened since this was last read" flags.
@@ -657,7 +691,8 @@ class Sensor:
         with self._heartbeat_lock:
             self._heartbeat_state[egg_id] = {
                 "present": False, "bpm": None, "ir": 0, "quality_ok": False,
-                "snr": 0.0, "peak_bpm": None,
+                "snr": 0.0, "peak_bpm": None, "buf_s": 0.0,
+                "poll_hz": None, "overflows": 0, "gap_filled_pct": 0.0,
             }
             self._beat_flags[egg_id] = False
         self._ir_amps[egg_id]  = IR_LED_AMPLITUDE_DEFAULT
@@ -718,6 +753,7 @@ class Sensor:
                 try:
                     with self._i2c_lock:
                         samples, overflowed = sensor_instance.read_fifo()
+                    t_read = time.time()
                 except Exception as exc:
                     # One short line at the start of a failure streak instead
                     # of a full traceback on every one of ~50 polls/second.
@@ -756,8 +792,6 @@ class Sensor:
                 # blanket guard against that class of bug recurring
                 # somewhere else in here later.
                 try:
-                    if overflowed:
-                        self._spectral[egg_id].clear_buffer()
                     if not samples:
                         continue
                     ir_raw = samples[-1]
@@ -785,7 +819,7 @@ class Sensor:
                     spec = self._spectral[egg_id]
                     beat, bpm = False, None
                     if present:
-                        spec.add(samples)
+                        spec.feed(samples, t_read, overflowed)
                         if spec.due():
                             spec.analyze()
                         n_beats = spec.advance(now)
@@ -831,6 +865,10 @@ class Sensor:
                             "bpm":        round(bpm, 1) if bpm else None,
                             "ir":         ir_raw,
                             "quality_ok": bpm is not None,
+                            "buf_s":      round(len(spec.buf) / HB_FS, 1),
+                            "poll_hz":    round(1.0 / spec.poll_dt, 1) if spec.poll_dt else None,
+                            "overflows":  spec.overflows,
+                            "gap_filled_pct": round(100.0 * spec.filled / max(spec.filled + spec.received, 1), 1),
                             "snr":        round(spec.snr, 2),
                             "peak_bpm":   round(spec.peak_bpm, 1) if spec.peak_bpm else None,
                         }
