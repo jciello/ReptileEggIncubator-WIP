@@ -1392,38 +1392,46 @@
   var idleEggGrid = document.getElementById("idle-egg-grid");
 
   function buildEggHtml(sensors, large) {
-    if (!sensors || sensors.length === 0) {
-      return '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
-    }
-
-    var iconSize     = large ? "w-16 h-20" : "w-12 h-16";
-    var iconTextSize = large ? "text-4xl"  : "text-3xl";
-    var labelTextSize = large ? "text-lg"  : "text-[16px]";
-
-    var html = "";
-    sensors.forEach(function (s) {
-      var active = !!s.finger_on;
-      var color  = active ? "primary" : "error";
-      var label  = active && s.bpm !== null && s.bpm !== undefined ? Math.round(s.bpm) + "" : "—";
-      var fill   = active ? "1" : "0";
-      var beatClass = s.beat ? " egg-beat" : "";
-
-      var rings = active
-        ? '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer opacity-20"></div>'
-        + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
-        : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
-
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
-            + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
-            + rings
-            + '<span class="material-symbols-outlined ' + iconTextSize + '" '
-            + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
-            + '</div>'
-            + '<span class="font-data-mono ' + labelTextSize + ' text-' + color + ' mt-1">' + label + '</span>'
-            + '</div>';
-    });
-    return html;
+  if (!sensors || sensors.length === 0) {
+    return '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
   }
+
+  var iconSize     = large ? "w-16 h-20" : "w-12 h-16";
+  var iconTextSize = large ? "text-4xl"  : "text-3xl";
+  var labelTextSize = large ? "text-lg"  : "text-[16px]";
+
+  var html = "";
+  sensors.forEach(function (s) {
+    var detected = !!s.finger_on;
+    var hasHeartbeat = detected && s.bpm !== null && s.bpm !== undefined && s.bpm > 0;
+
+    // Color logic:
+    // - Green (#0d6016) if present AND heartbeat detected
+    // - Blue (#0566d9) if present BUT NO heartbeat
+    // - Muted/Red (#ba1a1a) if nothing detected
+    var colorHex = hasHeartbeat ? "#0d6016" : (detected ? "#0566d9" : "#ba1a1a");
+    var label    = hasHeartbeat ? Math.round(s.bpm) + "" : (detected ? "NO BEAT" : "—");
+    var fill     = detected ? "1" : "0";
+    var beatClass = s.beat ? " egg-beat" : "";
+
+    var rings = hasHeartbeat
+      ? '<div class="absolute inset-0 border-2 rounded-full pulse-layer opacity-40" style="border-color:' + colorHex + ';"></div>'
+      + '<div class="absolute inset-0 border-2 rounded-full pulse-layer pulse-delay-1 opacity-40" style="border-color:' + colorHex + ';"></div>'
+      : (detected 
+          ? '<div class="absolute inset-0 border-2 rounded-full opacity-60" style="border-color:' + colorHex + ';"></div>'
+          : '<div class="absolute inset-0 border-2 rounded-full opacity-20" style="border-color:' + colorHex + ';"></div>');
+
+    html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
+          + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110' + beatClass + '" style="color:' + colorHex + ';">'
+          + rings
+          + '<span class="material-symbols-outlined ' + iconTextSize + '" '
+          + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
+          + '</div>'
+          + '<span class="font-data-mono ' + labelTextSize + ' mt-1" style="color:' + colorHex + ';">' + label + '</span>'
+          + '</div>';
+  });
+  return html;
+}
 
   function renderEggGrid(sensors) {
     eggGrid.innerHTML = buildEggHtml(sensors, false);

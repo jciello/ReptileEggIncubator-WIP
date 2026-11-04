@@ -40,7 +40,7 @@ MAX_IBI_SEC         = 60.0 / MIN_BPM
 IBI_HISTORY_LEN     = 8
 IBI_OUTLIER_FRAC    = 0.30
 MIN_BEATS_FOR_BPM   = 3
-TARGET_DC_THRESHOLD = 20000    # was FINGER_DC_THRESHOLD; repurposed as "egg present"
+TARGET_DC_THRESHOLD = 8000    # was FINGER_DC_THRESHOLD; repurposed as "egg present"
 MIN_PERFUSION_INDEX = 0.05
 
 # After a target (finger/egg) has been gone this long, put the LEDs back to
@@ -49,11 +49,11 @@ MIN_PERFUSION_INDEX = 0.05
 # reflected IR off its own cover/surroundings to look "present".
 LED_RESET_AFTER_ABSENT_S = 1.0
 
-RED_LED_AMPLITUDE_DEFAULT = 0x1F
-IR_LED_AMPLITUDE_DEFAULT  = 0x1F
+RED_LED_AMPLITUDE_DEFAULT = 0x7F
+IR_LED_AMPLITUDE_DEFAULT  = 0x7F
 LED_AMPLITUDE_MIN         = 0x04
 LED_AMPLITUDE_MAX         = 0xFF
-AGC_TARGET_DC    = 100000
+AGC_TARGET_DC    = 120000
 AGC_DC_DEADBAND  = 15000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
