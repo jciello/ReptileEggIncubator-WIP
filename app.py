@@ -437,6 +437,31 @@ def api_pulse():
     return jsonify({"sensors": sensors})
 
 
+@app.route("/api/heartbeat/reset", methods=["POST"])
+def api_heartbeat_reset():
+    """Reset heartbeat calibration: factory thresholds, LEDs, detectors, beat counts."""
+    sensor.reset_heartbeat_calibration()
+    return jsonify(sensor.calibration_status)
+
+
+@app.route("/api/heartbeat/calibrate", methods=["GET", "POST"])
+def api_heartbeat_calibrate():
+    """
+    POST {"live": [1, 4], "dead": [2, 6]} starts a ~90 s calibration in the
+    background (eggs must be in place). GET returns its progress / result.
+    """
+    if request.method == "POST":
+        if sensor.calibration_status.get("state") in ("settling", "measuring"):
+            return jsonify({"error": "calibration already running"}), 409
+        body = request.get_json(silent=True) or {}
+        live, dead = body.get("live", [1, 4]), body.get("dead", [2, 6])
+        threading.Thread(
+            target=sensor.calibrate_heartbeat, args=(live, dead), daemon=True
+        ).start()
+        return jsonify({"started": True, "live": live, "dead": dead})
+    return jsonify(sensor.calibration_status)
+
+
 @app.route("/api/water/debug")
 def api_water_debug():
     """Raw HC-SR04 distance + estimated ml, for calibrating Sensor.WATER_CALIBRATION."""

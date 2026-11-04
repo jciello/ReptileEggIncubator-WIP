@@ -1,6 +1,8 @@
 import collections
 import glob
+import json
 import logging
+import os
 import statistics
 import subprocess
 import threading
@@ -57,6 +59,64 @@ AGC_TARGET_DC    = 100000
 AGC_DC_DEADBAND  = 15000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
+
+# --- Heartbeat calibration (reset + re-learn) ---------------------------
+# Measured from incubator-pulse-log-20261104-1557.csv (1 h log, 8 mux ch):
+#   * Empty-sensor IR at the default LED current (0x1F) sat between
+#     ~1.7k and ~11.3k counts (ch0 11.0k, ch1 1.9k, ch2 11.3k, ch3 3.0k,
+#     ch4 5.7k, ch5 2.0k, ch6 1.7k), and only reached 14.4k when ch0 was
+#     disturbed. TARGET_DC_THRESHOLD = 20000 therefore clears every idle
+#     reading with margin and needs no change.
+#   * Once something was placed on a sensor the AGC drove IR to the
+#     ~100-113k AGC target for ALL of them -- real egg (ch1, ch4) and
+#     non-living objects (ch2, ch6) alike -- so DC level can NOT tell a
+#     heartbeat from a dead object. Only the pulse amplitude / perfusion
+#     index can, and the log (1-minute averages, no waveform) doesn't
+#     contain those. calibrate_heartbeat() measures them live instead,
+#     using the known live / known dead eggs, and stores the result in
+#     HEARTBEAT_CALIBRATION_FILE (re-loaded at every start).
+HEARTBEAT_CALIBRATION_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "heartbeat_calibration.json"
+)
+CAL_SETTLE_S     = 60.0   # let the AGC ramp LED power before measuring
+CAL_MEASURE_S    = 30.0   # window over which pulse statistics are collected
+CAL_MIN_PRESENT  = 0.80   # each labelled egg must be 'present' this fraction of the window
+CAL_MIN_SEPARATION = 1.25  # weakest live egg must beat the strongest dead one by this factor
+CAL_MAX_SAMPLES  = 20000
+
+# Factory values, kept so reset_heartbeat_calibration() can restore them.
+_DEFAULT_THRESHOLDS = {
+    "MIN_AMPLITUDE": MIN_AMPLITUDE,
+    "MIN_PERFUSION_INDEX": MIN_PERFUSION_INDEX,
+}
+
+
+def _apply_thresholds(min_amplitude, min_perfusion_index):
+    """Updates the module-level gates PulseDetector.update() reads each sample."""
+    global MIN_AMPLITUDE, MIN_PERFUSION_INDEX
+    MIN_AMPLITUDE = float(min_amplitude)
+    MIN_PERFUSION_INDEX = float(min_perfusion_index)
+
+
+def _load_saved_calibration():
+    try:
+        with open(HEARTBEAT_CALIBRATION_FILE, "r") as f:
+            data = json.load(f)
+        _apply_thresholds(data["MIN_AMPLITUDE"], data["MIN_PERFUSION_INDEX"])
+        logger.info(
+            "Loaded heartbeat calibration: MIN_AMPLITUDE=%.1f MIN_PERFUSION_INDEX=%.4f",
+            MIN_AMPLITUDE, MIN_PERFUSION_INDEX,
+        )
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.exception("Ignoring unreadable %s", HEARTBEAT_CALIBRATION_FILE)
+
+
+def _percentile(values, pct):
+    v = sorted(values)
+    return v[min(len(v) - 1, int(len(v) * pct / 100.0))]
+
 
 HEARTBEAT_POLL_INTERVAL = 0.02   # ~50 Hz polling across all 8 sensors
 
@@ -264,6 +324,7 @@ class Sensor:
     WATER_MIN_VALID_CM = 2.0
 
     def __init__(self):
+        _load_saved_calibration()
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
@@ -362,6 +423,13 @@ class Sensor:
         self._hb_last_ok     = [time.time() for _ in range(self.NUM_EGGS)]
         self._hb_fail_logged = [False for _ in range(self.NUM_EGGS)]
         self._last_hb_rescan = time.time()
+
+        # Calibration capture state (see calibrate_heartbeat()).
+        self._cal_active  = False
+        self._cal_samples = {}   # egg_id -> [(amplitude, perfusion_index), ...] while present
+        self._cal_polls   = {}   # egg_id -> total samples seen in the window
+        self._cal_lock    = threading.Lock()
+        self.calibration_status = {"state": "idle"}
 
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread = threading.Thread(
@@ -600,6 +668,9 @@ class Sensor:
                     beat = detector.update(ir_raw, now)
                     bpm = detector.bpm()
                     present = detector.target_present(ir_raw)
+
+                    if self._cal_active:
+                        self._record_calibration_sample(egg_id, present, detector)
 
                     # Target gone: after a short debounce, restore the LEDs
                     # to their default power so the AGC's high setting from
@@ -949,6 +1020,142 @@ class Sensor:
         except Exception:
             logger.exception("Failed to read heartbeat sensor for egg #%d", egg_id)
             return 0
+
+    # ------------------------------------------------------------------
+    # Calibration
+    # ------------------------------------------------------------------
+    def _record_calibration_sample(self, egg_id, present, detector):
+        if egg_id not in self._cal_polls:
+            return
+        self._cal_polls[egg_id] += 1
+        if present:
+            lst = self._cal_samples[egg_id]
+            if len(lst) < CAL_MAX_SAMPLES:
+                lst.append((detector.env_max - detector.env_min, detector.last_perfusion_index))
+
+    def reset_heartbeat_calibration(self):
+        """
+        Throws away any learned calibration and returns every heartbeat
+        sensor to power-on state: factory detection thresholds, saved
+        calibration file deleted, detectors / beat counts / AGC cleared and
+        LED current written back to its default on all mounted sensors.
+        """
+        _apply_thresholds(_DEFAULT_THRESHOLDS["MIN_AMPLITUDE"], _DEFAULT_THRESHOLDS["MIN_PERFUSION_INDEX"])
+        try:
+            os.remove(HEARTBEAT_CALIBRATION_FILE)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.exception("Could not delete %s", HEARTBEAT_CALIBRATION_FILE)
+
+        for egg_id in range(self.NUM_EGGS):
+            self._reset_heartbeat_state(egg_id)
+            with self._heartbeat_lock:
+                self._beat_counts[egg_id] = 0
+            inst = self.heartbeat_sensors[egg_id]
+            if inst is None:
+                continue
+            try:
+                with self._i2c_lock:
+                    inst.set_pulse_amplitude_red(RED_LED_AMPLITUDE_DEFAULT)
+                    inst.set_pulse_amplitude_ir(IR_LED_AMPLITUDE_DEFAULT)
+            except Exception:
+                logger.exception("Failed to reset LED current for egg #%d", egg_id)
+        self.calibration_status = {"state": "idle", "note": "reset to defaults"}
+        logger.info("Heartbeat calibration reset to defaults")
+
+    def calibrate_heartbeat(self, live_eggs, dead_eggs, settle_s=CAL_SETTLE_S,
+                            measure_s=CAL_MEASURE_S):
+        """
+        Reset, then learn the beat-detection gates from eggs whose state is
+        known. Blocking (~settle_s + measure_s); run it in a thread.
+
+          live_eggs: egg ids known to have a heartbeat (e.g. [1, 4])
+          dead_eggs: egg ids holding something with NO heartbeat (e.g. [2, 6])
+
+        Every labelled egg must be physically in place. After the reset the
+        AGC gets settle_s to bring each sensor to its working LED level, then
+        pulse amplitude / perfusion index are sampled for measure_s. The
+        gates are set at the geometric mean between the strongest dead-egg
+        signal (95th percentile) and the weakest live-egg signal (25th
+        percentile). If those overlap, nothing is changed and the reason is
+        returned -- that means amplitude alone can't separate them.
+        """
+        live_eggs, dead_eggs = list(live_eggs), list(dead_eggs)
+        labelled = live_eggs + dead_eggs
+        if not live_eggs or not dead_eggs or len(set(labelled)) != len(labelled):
+            return self._cal_fail("need at least one live and one dead egg, no overlap")
+        for e in labelled:
+            if not (0 <= e < self.NUM_EGGS) or self.heartbeat_sensors[e] is None:
+                return self._cal_fail("egg %s has no mounted sensor" % e)
+
+        self.reset_heartbeat_calibration()
+        self.calibration_status = {"state": "settling", "seconds": settle_s}
+        logger.info("Calibrating heartbeat: live=%s dead=%s", live_eggs, dead_eggs)
+        if self._heartbeat_stop.wait(settle_s):
+            return self._cal_fail("stopped")
+
+        with self._cal_lock:
+            self._cal_samples = {e: [] for e in labelled}
+            self._cal_polls   = {e: 0 for e in labelled}
+            self._cal_active  = True
+        self.calibration_status = {"state": "measuring", "seconds": measure_s}
+        self._heartbeat_stop.wait(measure_s)
+        with self._cal_lock:
+            self._cal_active = False
+        time.sleep(0.1)
+
+        stats = {}
+        for e in labelled:
+            samples, polls = self._cal_samples[e], self._cal_polls[e]
+            if polls == 0 or len(samples) / polls < CAL_MIN_PRESENT:
+                return self._cal_fail(
+                    "egg %d wasn't detected as present for %.0f%% of the window -- "
+                    "is it seated on its sensor?" % (e, 100 * CAL_MIN_PRESENT)
+                )
+            amps = [a for a, _ in samples]
+            pis  = [p for _, p in samples]
+            stats[e] = {
+                "amp_p25": _percentile(amps, 25), "amp_p95": _percentile(amps, 95),
+                "pi_p25":  _percentile(pis, 25),  "pi_p95":  _percentile(pis, 95),
+            }
+
+        live_amp = min(stats[e]["amp_p25"] for e in live_eggs)
+        live_pi  = min(stats[e]["pi_p25"]  for e in live_eggs)
+        dead_amp = max(stats[e]["amp_p95"] for e in dead_eggs)
+        dead_pi  = max(stats[e]["pi_p95"]  for e in dead_eggs)
+        result = {"per_egg": stats, "weakest_live_pi": live_pi, "strongest_dead_pi": dead_pi,
+                  "weakest_live_amp": live_amp, "strongest_dead_amp": dead_amp}
+
+        if live_pi < dead_pi * CAL_MIN_SEPARATION or live_amp < dead_amp * CAL_MIN_SEPARATION:
+            self.calibration_status = {
+                "state": "failed", "applied": False, **result,
+                "reason": "live and dead eggs overlap in pulse amplitude -- thresholds left at defaults",
+            }
+            logger.warning("Heartbeat calibration inconclusive: %s", self.calibration_status)
+            return self.calibration_status
+
+        new_amp = (live_amp * dead_amp) ** 0.5
+        new_pi  = (live_pi * dead_pi) ** 0.5
+        _apply_thresholds(new_amp, new_pi)
+        try:
+            with open(HEARTBEAT_CALIBRATION_FILE, "w") as f:
+                json.dump({"MIN_AMPLITUDE": new_amp, "MIN_PERFUSION_INDEX": new_pi,
+                           "live_eggs": live_eggs, "dead_eggs": dead_eggs,
+                           "calibrated_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
+        except Exception:
+            logger.exception("Could not save heartbeat calibration")
+        self.calibration_status = {"state": "done", "applied": True,
+                                   "MIN_AMPLITUDE": new_amp, "MIN_PERFUSION_INDEX": new_pi, **result}
+        logger.info("Heartbeat calibration applied: MIN_AMPLITUDE=%.1f MIN_PERFUSION_INDEX=%.4f",
+                    new_amp, new_pi)
+        return self.calibration_status
+
+    def _cal_fail(self, reason):
+        self._cal_active = False
+        self.calibration_status = {"state": "failed", "applied": False, "reason": reason}
+        logger.warning("Heartbeat calibration failed: %s", reason)
+        return self.calibration_status
 
     def get_heartbeat_bpm(self, egg_id):
         """
