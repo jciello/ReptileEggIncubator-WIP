@@ -216,11 +216,12 @@ def _read_sensors():
     water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
     # With only one poll a minute there's no "try again in 5 s" any more, and
-    # the DHT22 (checksum errors) and SCD40 (sample not ready yet) both fail
-    # an occasional single read. Retry a few times within this poll.
+    # the SCD40 (sample not ready yet) fails an occasional single read, so
+    # it is retried a few times within this poll. The DHT22 is polled every
+    # 30 s by Sensor itself and get_humidity() just returns its latest value.
     new = {
         "temp":     sensor.get_temperature(),
-        "humidity": _read_with_retries(sensor.get_humidity, attempts=4, delay_s=2.5),
+        "humidity": sensor.get_humidity(),   # cached; Sensor's own thread polls the DHT22 every 30 s
         "co2":      _read_with_retries(sensor.get_co2,      attempts=6, delay_s=1.0),
         "water":    water_status,
     }

@@ -47,6 +47,15 @@ IBI_HISTORY_LEN     = 8
 IBI_OUTLIER_FRAC    = 0.30
 MIN_BEATS_FOR_BPM   = 3
 TARGET_DC_THRESHOLD = 20000    # was FINGER_DC_THRESHOLD; repurposed as "egg present"
+# "Present" must scale with LED power, or an empty sensor left at a high LED
+# setting (the AGC raises it for a target, and only lowers it again once the
+# sensor reports "absent") reads above a fixed threshold and stays stuck as
+# "present" forever. Reflected IR is roughly proportional to LED amplitude,
+# so compare IR counts PER LED STEP. From the 2026-11-04 CSV (default LED
+# 0x1F = 31): empty sensors read ~100-365 counts/step (464 at worst, when
+# disturbed); objects read ~1290-2850 counts/step once the AGC had settled.
+# 700 sits between the two with margin both ways.
+PRESENT_COUNTS_PER_LED_STEP = 700
 MIN_PERFUSION_INDEX = 0.05
 
 # After a target (finger/egg) has been gone this long, put the LEDs back to
@@ -293,6 +302,8 @@ class SpectralHeartbeatDetector:
 
 
 class PulseDetector:
+    present_threshold = TARGET_DC_THRESHOLD   # overridden per sample by the heartbeat loop
+
     """
     AC-coupled peak detector with an adaptive envelope and an
     outlier-rejecting inter-beat-interval (IBI) history. Feed it raw IR
@@ -323,8 +334,10 @@ class PulseDetector:
         self.last_perfusion_index = 0.0
 
     def target_present(self, ir_raw):
-        """True when something (egg) is close/reflective enough to read."""
-        return ir_raw > TARGET_DC_THRESHOLD
+        """True when something (egg) is close/reflective enough to read.
+        present_threshold is set each sample by the heartbeat loop from the
+        current LED power (see PRESENT_COUNTS_PER_LED_STEP)."""
+        return ir_raw > self.present_threshold
 
     def update(self, ir_raw: int, t: float) -> bool:
         if not self.target_present(ir_raw):
@@ -475,15 +488,26 @@ class Sensor:
         self._onewire_lock  = threading.Lock()
         self._water_lock    = threading.Lock()
 
+        # The DHT22 is powered through an IRLZ44N MOSFET (gate = DHT22_POWER_PIN)
+        # so it can be rebooted by cutting its power -- see _power_cycle_dht().
+        # Power it up first and give it a moment to boot before creating the
+        # adafruit_dht object.
+        GPIO.setup(self.DHT22_POWER_PIN, GPIO.OUT, initial=GPIO.HIGH)
+        time.sleep(self.DHT_POWER_ON_SETTLE_S)
         self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
-        # Last good DHT22 reading, so one bad read doesn't look like a
-        # disconnected sensor (see get_humidity()).
+        # Last good DHT22 reading. A background thread (_dht_loop) polls the
+        # sensor every DHT_POLL_INTERVAL_S and get_humidity() just serves
+        # this cache, so it doesn't matter how often app.py / control.py ask.
+        self._dht_cache_lock    = threading.Lock()
         self._last_humidity     = None
         self._last_humidity_ts  = 0.0
-        # Auto-recovery bookkeeping (see _maybe_reinit_dht()).
-        self._last_dht_ok_ts           = time.time()
-        self._last_dht_err_log_ts      = 0.0
-        self._last_dht_reinit_attempt  = 0.0
+        # Auto-recovery bookkeeping (see _power_cycle_dht()).
+        self._dht_consecutive_fails   = 0
+        self._last_dht_err_log_ts     = 0.0
+        self._last_dht_power_cycle_ts = 0.0
+        self._dht_stop   = threading.Event()
+        self._dht_thread = threading.Thread(target=self._dht_loop, daemon=True)
+        self._dht_thread.start()
 
         self._load_onewire_kernel_modules()
         self._check_onewire_devices()
@@ -811,6 +835,10 @@ class Sensor:
                     detector = self._pulse_detectors[egg_id]
                     # The old peak detector still tracks DC level for presence
                     # and the AGC; its beat/BPM output is no longer used.
+                    detector.present_threshold = max(
+                        TARGET_DC_THRESHOLD,
+                        PRESENT_COUNTS_PER_LED_STEP * self._ir_amps[egg_id],
+                    )
                     n_s = len(samples)
                     for j, smp in enumerate(samples):
                         detector.update(smp, now - (n_s - 1 - j) / HB_FS)
@@ -974,82 +1002,106 @@ class Sensor:
     # control.py's pin map. Change here (and the wire) to move it again.
     DHT22_PIN = board.D5
 
-    DHT_MAX_STALE_S = 150  # keep serving the last good humidity this long (must exceed app.py's 60 s poll)
-    # If no good DHT22 reading for this long, tear the sensor object down and
-    # build a fresh one (e.g. after a PSU power-on glitch left it wedged)...
-    DHT_REINIT_AFTER_S = 180   # several polls' worth, so one flaky read doesn't trigger it
-    # ...but never try more often than this -- re-creating it takes the DHT
-    # lock and touches the GPIO line, so don't thrash.
-    DHT_REINIT_INTERVAL_S = 60
+    # DHT22 power switch: GPIO6 (header pin 31) -> 220 ohm -> IRLZ44N gate,
+    # with a 10k pull-down gate->GND so the sensor stays OFF while the Pi
+    # boots/shuts down. Low-side switch (the IRLZ44N is N-channel):
+    #     3.3V -> DHT22 VCC      DHT22 GND -> IRLZ44N Drain
+    #     IRLZ44N Source -> Pi GND      (data pin + 4.7k-10k pull-up unchanged)
+    # GPIO HIGH = DHT22 powered, LOW = unpowered. GPIO6 was free per control.py.
+    DHT22_POWER_PIN = 6
 
-    def _maybe_reinit_dht(self):
+    DHT_POLL_INTERVAL_S = 30   # how often the DHT22 is read
+    # Keep serving the last good humidity this long (5 polls) so one or two
+    # bad reads, or a power-cycle, don't make the reading drop to None.
+    DHT_MAX_STALE_S = 150
+    # This many failed polls IN A ROW (3 x 30 s = 90 s) = treat the sensor as
+    # disconnected/wedged and reboot it through the MOSFET. A single checksum
+    # error is normal for a DHT22 and does not count as a disconnect.
+    DHT_FAILS_BEFORE_POWER_CYCLE = 3
+    DHT_POWER_OFF_S = 2.0              # how long power is cut (lets VCC fully collapse)
+    DHT_POWER_ON_SETTLE_S = 2.0        # boot time after power returns, before reading
+    DHT_POWER_CYCLE_MIN_INTERVAL_S = 60  # never reboot more often than this
+
+    def _power_cycle_dht(self):
         """
-        Called from get_humidity() on a failed read. If the DHT22 has gone
-        DHT_REINIT_AFTER_S without a good reading, releases the old
-        adafruit_dht object and creates a new one on the same pin, at most
-        once every DHT_REINIT_INTERVAL_S. Lets the sensor self-heal after
-        electrical noise / a brownout without restarting the app.
+        Reboots the DHT22 by switching its power off and on through the
+        IRLZ44N, then re-creates the adafruit_dht object on the same pin.
+        Rate-limited by DHT_POWER_CYCLE_MIN_INTERVAL_S.
         """
         now = time.time()
-        if now - self._last_dht_ok_ts < self.DHT_REINIT_AFTER_S:
+        if now - self._last_dht_power_cycle_ts < self.DHT_POWER_CYCLE_MIN_INTERVAL_S:
             return
-        if now - self._last_dht_reinit_attempt < self.DHT_REINIT_INTERVAL_S:
-            return
-        self._last_dht_reinit_attempt = now
+        self._last_dht_power_cycle_ts = now
         logger.warning(
-            "DHT22 has had no good reading for %.0fs -- reinitializing it",
-            now - self._last_dht_ok_ts,
+            "DHT22 failed %d reads in a row -- power-cycling it via the MOSFET",
+            self._dht_consecutive_fails,
         )
         with self._dht_lock:
             if self.dht_sensor is not None:
                 try:
                     self.dht_sensor.exit()
                 except Exception:
-                    logger.debug("DHT22 exit() during reinit failed", exc_info=True)
+                    logger.debug("DHT22 exit() during power cycle failed", exc_info=True)
                 self.dht_sensor = None
             try:
+                GPIO.output(self.DHT22_POWER_PIN, GPIO.LOW)
+                time.sleep(self.DHT_POWER_OFF_S)
+                GPIO.output(self.DHT22_POWER_PIN, GPIO.HIGH)
+                time.sleep(self.DHT_POWER_ON_SETTLE_S)
+            except Exception:
+                logger.exception("Failed to switch DHT22 power")
+            try:
                 self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
-                logger.info("DHT22 reinitialized -- waiting for a good read")
+                logger.info("DHT22 rebooted -- waiting for a good read")
             except Exception:
                 logger.exception("DHT22 reinitialization failed -- will retry")
+        self._dht_consecutive_fails = 0
 
-    def get_humidity(self):
-        """
-        Reads DHT22 humidity. Returns None if no reading is available.
-
-        DHT22 reads on a bit-banged GPIO pin fail now and then (checksum
-        errors, missed reads) -- that's normal. Instead of returning None
-        on every miss, fall back to the last good value for up to
-        DHT_MAX_STALE_S seconds. If the sensor is really gone, this still
-        goes back to None after that.
-        """
+    def _read_dht_once(self):
+        """One raw DHT22 humidity read. Returns None on any failure."""
         try:
             with self._dht_lock:
-                humidity = (
-                    self.dht_sensor.humidity if self.dht_sensor is not None else None
-                )
-            if humidity is not None:
-                self._last_humidity    = humidity
-                self._last_humidity_ts = time.time()
-                if time.time() - self._last_dht_ok_ts >= self.DHT_REINIT_AFTER_S:
-                    logger.info("DHT22 is reading again")
-                self._last_dht_ok_ts   = time.time()
-                return humidity
+                if self.dht_sensor is None:
+                    return None
+                return self.dht_sensor.humidity
         except RuntimeError as exc:
-            # Visible (but rate-limited to once every 30 s) so you can see
-            # WHY the DHT22 is failing: "check wiring" = no response at all,
-            # checksum / "full buffer" = timing or noise.
+            # Normal for a DHT22 now and then (checksum errors, missed reads);
+            # "check wiring" = no response at all. Logged at most every 30 s.
             if time.time() - self._last_dht_err_log_ts >= 30:
                 self._last_dht_err_log_ts = time.time()
                 logger.warning("DHT22 read error: %s", exc)
         except Exception:
             logger.exception("Failed to read humidity")
+        return None
 
-        self._maybe_reinit_dht()
+    def _dht_loop(self):
+        """Background thread: reads the DHT22 every DHT_POLL_INTERVAL_S."""
+        while not self._dht_stop.is_set():
+            humidity = self._read_dht_once()
+            if humidity is not None:
+                if self._dht_consecutive_fails >= self.DHT_FAILS_BEFORE_POWER_CYCLE:
+                    logger.info("DHT22 is reading again")
+                self._dht_consecutive_fails = 0
+                with self._dht_cache_lock:
+                    self._last_humidity    = humidity
+                    self._last_humidity_ts = time.time()
+            else:
+                self._dht_consecutive_fails += 1
+                if self._dht_consecutive_fails >= self.DHT_FAILS_BEFORE_POWER_CYCLE:
+                    self._power_cycle_dht()
+            self._dht_stop.wait(self.DHT_POLL_INTERVAL_S)
 
-        if (self._last_humidity is not None
-                and time.time() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
-            return self._last_humidity
+    def get_humidity(self):
+        """
+        Returns the latest DHT22 humidity (read every DHT_POLL_INTERVAL_S by
+        the background thread), or None if there has been no good reading
+        for DHT_MAX_STALE_S seconds. Never touches the sensor itself, so it
+        is cheap and safe to call from any thread as often as you like.
+        """
+        with self._dht_cache_lock:
+            if (self._last_humidity is not None
+                    and time.time() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
+                return self._last_humidity
         return None
 
     def get_temperature(self):
@@ -1510,11 +1562,18 @@ class Sensor:
         self._heartbeat_stop.set()
         self._heartbeat_thread.join(timeout=2)
 
+        self._dht_stop.set()
+        self._dht_thread.join(timeout=5)
         try:
             if self.dht_sensor is not None:
                 self.dht_sensor.exit()
         except Exception:
             logger.exception("Failed to release DHT22")
+        try:
+            GPIO.output(self.DHT22_POWER_PIN, GPIO.LOW)   # power the DHT22 down
+            GPIO.cleanup(self.DHT22_POWER_PIN)
+        except Exception:
+            logger.exception("Failed to release DHT22 power pin")
 
         if self.scd40 is not None:
             try:
