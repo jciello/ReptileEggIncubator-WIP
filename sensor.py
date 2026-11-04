@@ -9,6 +9,10 @@ import threading
 import time
 
 import adafruit_dht
+try:
+    import numpy as np
+except ImportError:   # spectral detection needs numpy: pip install numpy
+    np = None
 import RPi.GPIO as GPIO
 import board
 import busio
@@ -55,8 +59,12 @@ RED_LED_AMPLITUDE_DEFAULT = 0x1F
 IR_LED_AMPLITUDE_DEFAULT  = 0x1F
 LED_AMPLITUDE_MIN         = 0x04
 LED_AMPLITUDE_MAX         = 0xFF
-AGC_TARGET_DC    = 100000
-AGC_DC_DEADBAND  = 15000
+# Raised from 100k/15k: a reflected egg pulse is tiny (<~5 counts at 86k vs ~52
+# counts of noise), so run the LEDs brighter. 18-bit full scale is 262143, so
+# 170k +/- 20k leaves headroom before clipping. Revert to 100000/15000 if you
+# ever see ir pinned at 262143.
+AGC_TARGET_DC    = 170000
+AGC_DC_DEADBAND  = 20000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
 
@@ -158,6 +166,97 @@ SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interva
 # are working to quiet the logs back down.
 DEBUG_HEARTBEAT        = False
 DEBUG_LOG_INTERVAL_SEC = 1.0   # how often to print the snapshot line, per egg
+
+
+# --- Spectral egg-heartbeat detector ------------------------------------
+# Measured from raw captures: egg signal is far below the ~52-count noise, so
+# a beat-by-beat peak detector cannot work. Instead the last HB_WINDOW_S of
+# samples is Fourier-analysed; a steady heartbeat shows up as ONE narrow
+# peak that rises well above the noise floor in the 60-330 BPM band
+# (noise-only peaks reached ~2.4-3x the median; a real pulse needs to beat
+# HB_SNR_THRESHOLD x). Watch "snr" on /api/pulse to tune it.
+HB_FS             = 100.0   # MAX30105 sample rate configured in package_max30105.py
+HB_WINDOW_S       = 60.0    # analysis window (longer = can find weaker pulses, reacts slower)
+HB_MIN_FILL_S     = 30.0    # first analysis once this much data is buffered
+HB_ANALYZE_EVERY_S = 3.0
+HB_MIN_BPM        = 60.0
+HB_MAX_BPM        = 330.0
+HB_SNR_THRESHOLD  = 4.5     # peak amplitude / median band amplitude
+HB_LOCK_TOLERANCE = 0.06    # successive peaks must agree within 6%
+HB_CONFIRM_HITS   = 3       # consecutive agreeing windows to report a BPM
+HB_LOSE_AFTER     = 3       # consecutive failed windows before dropping it
+
+
+class SpectralHeartbeatDetector:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.buf = collections.deque(maxlen=int(HB_WINDOW_S * HB_FS))
+        self.since = 0
+        self.cand = None
+        self.hits = 0
+        self.misses = 0
+        self.bpm = None          # confirmed BPM, or None
+        self.snr = 0.0           # latest peak / noise ratio
+        self.peak_bpm = None     # latest strongest peak (even if unconfirmed)
+        self.phase = 0.0
+        self.last_t = None
+
+    def clear_buffer(self):
+        """Sample stream had a gap -- the old window is no longer contiguous."""
+        self.buf.clear()
+        self.since = 0
+
+    def add(self, samples):
+        self.buf.extend(samples)
+        self.since += len(samples)
+
+    def due(self):
+        return (np is not None
+                and len(self.buf) >= HB_MIN_FILL_S * HB_FS
+                and self.since >= HB_ANALYZE_EVERY_S * HB_FS)
+
+    def analyze(self):
+        self.since = 0
+        x = np.asarray(self.buf, dtype=float)
+        k = int(HB_FS)                                # 1 s moving-average high-pass
+        x = x - np.convolve(x, np.ones(k) / k, mode="same")
+        w = np.hanning(len(x))
+        a = np.abs(np.fft.rfft(x * w)) * 2.0 / w.sum()
+        f = np.fft.rfftfreq(len(x), 1.0 / HB_FS) * 60.0
+        band = (f >= HB_MIN_BPM) & (f <= HB_MAX_BPM)
+        ab, fb = a[band], f[band]
+        i = int(np.argmax(ab))
+        self.snr = float(ab[i] / max(np.median(ab), 1e-9))
+        self.peak_bpm = float(fb[i])
+        if self.snr >= HB_SNR_THRESHOLD:
+            self.misses = 0
+            if self.cand and abs(self.peak_bpm - self.cand) <= HB_LOCK_TOLERANCE * self.cand:
+                self.hits += 1
+            else:
+                self.hits = 1
+            self.cand = self.peak_bpm
+            if self.hits >= HB_CONFIRM_HITS:
+                self.bpm = (self.peak_bpm if self.bpm is None
+                            else 0.5 * self.bpm + 0.5 * self.peak_bpm)
+        else:
+            self.hits = 0
+            self.misses += 1
+            if self.misses >= HB_LOSE_AFTER:
+                self.bpm = None
+                self.cand = None
+
+    def advance(self, now):
+        """Number of beats elapsed since the last call, at the locked rate
+        (drives the dashboard's beat flash/count)."""
+        beats = 0
+        if self.bpm and self.last_t is not None:
+            self.phase += (now - self.last_t) * self.bpm / 60.0
+            beats = int(self.phase)
+            self.phase -= beats
+        self.last_t = now
+        return beats
 
 
 class PulseDetector:
@@ -397,9 +496,13 @@ class Sensor:
 
         # --- Heartbeat signal processing state -----------------------------
         self._pulse_detectors = [PulseDetector() for _ in range(self.NUM_EGGS)]
+        self._spectral = [SpectralHeartbeatDetector() for _ in range(self.NUM_EGGS)]
+        if np is None:
+            logger.error("numpy missing: heartbeat detection disabled (pip install numpy)")
         self._heartbeat_lock = threading.Lock()
         self._heartbeat_state = {
-            egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False}
+            egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False,
+                     "snr": 0.0, "peak_bpm": None}
             for egg_id in range(self.NUM_EGGS)
         }
         # Transient per-egg "a beat happened since this was last read" flags.
@@ -550,9 +653,11 @@ class Sensor:
     def _reset_heartbeat_state(self, egg_id):
         """Clears one egg's detector / live state / AGC back to power-on defaults."""
         self._pulse_detectors[egg_id].reset()
+        self._spectral[egg_id].reset()
         with self._heartbeat_lock:
             self._heartbeat_state[egg_id] = {
                 "present": False, "bpm": None, "ir": 0, "quality_ok": False,
+                "snr": 0.0, "peak_bpm": None,
             }
             self._beat_flags[egg_id] = False
         self._ir_amps[egg_id]  = IR_LED_AMPLITUDE_DEFAULT
@@ -612,7 +717,7 @@ class Sensor:
 
                 try:
                     with self._i2c_lock:
-                        ir_raw = sensor_instance.ir
+                        samples, overflowed = sensor_instance.read_fifo()
                 except Exception as exc:
                     # One short line at the start of a failure streak instead
                     # of a full traceback on every one of ~50 polls/second.
@@ -651,6 +756,11 @@ class Sensor:
                 # blanket guard against that class of bug recurring
                 # somewhere else in here later.
                 try:
+                    if overflowed:
+                        self._spectral[egg_id].clear_buffer()
+                    if not samples:
+                        continue
+                    ir_raw = samples[-1]
                     if ir_raw == 0:
                         # The driver returns 0 to mean "no new FIFO sample
                         # was ready this poll", not a literal IR reading of
@@ -665,9 +775,24 @@ class Sensor:
                         continue
 
                     detector = self._pulse_detectors[egg_id]
-                    beat = detector.update(ir_raw, now)
-                    bpm = detector.bpm()
+                    # The old peak detector still tracks DC level for presence
+                    # and the AGC; its beat/BPM output is no longer used.
+                    n_s = len(samples)
+                    for j, smp in enumerate(samples):
+                        detector.update(smp, now - (n_s - 1 - j) / HB_FS)
                     present = detector.target_present(ir_raw)
+
+                    spec = self._spectral[egg_id]
+                    beat, bpm = False, None
+                    if present:
+                        spec.add(samples)
+                        if spec.due():
+                            spec.analyze()
+                        n_beats = spec.advance(now)
+                        beat = n_beats > 0
+                        bpm = spec.bpm
+                    else:
+                        spec.reset()
 
                     if self._cal_active:
                         self._record_calibration_sample(egg_id, present, detector)
@@ -705,11 +830,13 @@ class Sensor:
                             "present":    present,
                             "bpm":        round(bpm, 1) if bpm else None,
                             "ir":         ir_raw,
-                            "quality_ok": detector.signal_quality_ok(),
+                            "quality_ok": bpm is not None,
+                            "snr":        round(spec.snr, 2),
+                            "peak_bpm":   round(spec.peak_bpm, 1) if spec.peak_bpm else None,
                         }
                         if beat:
                             self._beat_flags[egg_id] = True
-                            self._beat_counts[egg_id] += 1
+                            self._beat_counts[egg_id] += max(1, n_beats)
 
                     if beat:
                         # Fires exactly once per confirmed heartbeat -- if

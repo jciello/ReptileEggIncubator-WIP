@@ -432,6 +432,8 @@ def api_pulse():
             "bpm":        status["bpm"],
             "ir":         status["ir"],
             "quality_ok": status["quality_ok"],
+            "snr":        status.get("snr"),
+            "peak_bpm":   status.get("peak_bpm"),
             "beat_seq":   beat_counts[egg_id],
         })
     return jsonify({"sensors": sensors})

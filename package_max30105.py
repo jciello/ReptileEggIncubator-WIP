@@ -108,6 +108,34 @@ class MAX30105:
         # Red only = 3 bytes/sample; Red+IR = 6; Red+IR+Green = 9
         return {1: 3, 2: 6, 3: 9}.get(self._led_mode, 6)
 
+    def read_fifo(self):
+        """
+        Drains EVERY sample currently waiting in the FIFO in as few I2C
+        transactions as possible. Returns (ir_samples, overflowed):
+        ir_samples is a list of raw IR values oldest-first, overflowed is
+        True if the FIFO had already wrapped (samples were lost, so the
+        stream is discontinuous). Samples are produced at the rate set in
+        _REG_SPO2_CONFIG (100/s), so callers can timestamp sample i as
+        i / 100 s rather than by when it happened to be read.
+        """
+        wr = self._read_reg(_REG_FIFO_WR_PTR)
+        rd = self._read_reg(_REG_FIFO_RD_PTR)
+        overflowed = self._read_reg(_REG_FIFO_OVF_CTR) > 0
+        n = (wr - rd) & 0x1F
+        if n == 0 and overflowed:
+            n = 32
+        bps = self._bytes_per_sample()
+        off = 0 if self._led_mode == 1 else 3
+        out = []
+        while n > 0:
+            c = min(n, 5)                      # <=30 bytes per transaction
+            block = self._read_block(_REG_FIFO_DATA, c * bps)
+            for i in range(c):
+                b = block[i * bps + off: i * bps + off + 3]
+                out.append((b[0] << 16 | b[1] << 8 | b[2]) & 0x3FFFF)
+            n -= c
+        return out, overflowed
+
     @property
     def ir(self) -> int:
         """
