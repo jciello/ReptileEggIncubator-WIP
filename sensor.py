@@ -191,6 +191,11 @@ HB_FS             = float(package_max30105.SAMPLE_RATE_HZ)   # effective FIFO ra
 HB_WINDOW_S       = 60.0    # analysis window (longer = can find weaker pulses, reacts slower)
 HB_MIN_FILL_S     = 30.0    # first analysis once this much data is buffered
 HB_ANALYZE_EVERY_S = 3.0
+# BPM accuracy calibration. The MAX30105's sample clock is only accurate to a
+# few percent, so the true FIFO rate differs slightly from HB_FS and every BPM
+# is off by the same factor. finger_calibration.py compares this detector to a
+# finger pulse oximeter and prints the value to put here (1.000 = no correction).
+HB_BPM_SCALE      = 1.000
 HB_MIN_BPM        = 60.0
 HB_MAX_BPM        = 330.0
 HB_SNR_THRESHOLD  = 4.5     # peak amplitude / median band amplitude
@@ -269,7 +274,7 @@ class SpectralHeartbeatDetector:
         x = x - np.convolve(x, np.ones(k) / k, mode="same")
         w = np.hanning(len(x))
         a = np.abs(np.fft.rfft(x * w)) * 2.0 / w.sum()
-        f = np.fft.rfftfreq(len(x), 1.0 / HB_FS) * 60.0
+        f = np.fft.rfftfreq(len(x), 1.0 / HB_FS) * 60.0 * HB_BPM_SCALE
         band = (f >= HB_MIN_BPM) & (f <= HB_MAX_BPM)
         ab, fb = a[band], f[band]
         i = int(np.argmax(ab))
