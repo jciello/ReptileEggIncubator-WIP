@@ -1003,7 +1003,7 @@ class Sensor:
     # DHT22 data pin: GPIO5 (header pin 29), moved off GPIO16 which sat
     # between the Peltier PWM pins and the servo signal pin. Free per
     # control.py's pin map. Change here (and the wire) to move it again.
-    DHT22_PIN = board.D5
+    DHT22_PIN = board.D17
 
     # DHT22 power switch: GPIO6 (header pin 31) -> 220 ohm -> IRLZ44N gate,
     # with a 10k pull-down gate->GND so the sensor stays OFF while the Pi
