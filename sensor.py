@@ -162,6 +162,13 @@ SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
 # requiring the whole app to be restarted.
 SCD40_REINIT_INTERVAL_S = 60.0
 
+# A runtime disconnect (loose Dupont wire, I2C glitch, sensor lock-up) shows
+# up as get_co2() raising on every call. If reads keep failing for this long,
+# get_co2() stops the sensor, rebuilds the driver object and restarts periodic
+# measurement (see _force_reinit_scd40()), at most once per
+# SCD40_REINIT_INTERVAL_S. Single hiccups clear on their own and don't count.
+SCD40_FAIL_REINIT_AFTER_S = 30.0
+
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
 SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interval
@@ -533,6 +540,8 @@ class Sensor:
         # and through brief read hiccups (see get_co2()).
         self._last_co2    = None
         self._last_co2_ts = 0.0
+        self._scd40_fail_since = None   # when the current run of failed reads began
+        self._scd40_reinit_lock = threading.Lock()
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -1180,6 +1189,42 @@ class Sensor:
         if self._init_scd40(attempts=1, delay_s=0.0):
             logger.info("SCD40 recovered and reinitialized")
 
+    def _force_reinit_scd40(self):
+        """
+        Recovers an SCD40 that was working and then stopped answering: stops
+        its periodic measurement (best effort), drops the driver object and
+        builds a fresh one (the driver's constructor re-syncs the sensor and
+        reads its serial number), then restarts measurement. Throttled by
+        SCD40_REINIT_INTERVAL_S and safe to call from several threads. If it
+        fails, self.scd40 stays None and _maybe_reinit_scd40() keeps retrying.
+        """
+        if self.i2c is None:
+            return
+        if not self._scd40_reinit_lock.acquire(blocking=False):
+            return   # another thread is already doing it
+        try:
+            now = time.time()
+            if now - self._last_scd40_reinit_attempt < SCD40_REINIT_INTERVAL_S:
+                return
+            self._last_scd40_reinit_attempt = now
+            logger.warning(
+                "SCD40 has failed reads for %.0fs -- restarting it",
+                now - (self._scd40_fail_since or now),
+            )
+            old = self.scd40
+            self.scd40 = None
+            if old is not None:
+                try:
+                    with self._i2c_lock:
+                        old.stop_periodic_measurement()
+                except Exception:
+                    logger.debug("SCD40 stop during restart failed", exc_info=True)
+            if self._init_scd40(attempts=2, delay_s=1.0):
+                logger.info("SCD40 restarted -- waiting for first sample")
+            self._scd40_fail_since = None   # give the new instance a fresh window
+        finally:
+            self._scd40_reinit_lock.release()
+
     def get_co2(self):
         """
         Reads main-line SCD40 ambient CO2 level (ppm). Returns None if no
@@ -1203,14 +1248,22 @@ class Sensor:
         try:
             with self._i2c_lock:
                 co2 = self.scd40.CO2  # None until the first sample arrives
+            self._scd40_fail_since = None   # the read itself worked
             if co2 is not None:
                 self._last_co2    = co2
                 self._last_co2_ts = time.time()
                 return co2
         except Exception:
-            # NOT setting self.scd40 = None here -- a one-off read hiccup
-            # on a noisy bus is common and clears on the next poll.
+            # A one-off read hiccup on a noisy bus is common and clears on
+            # the next poll, so one failure just returns the cached value.
+            # But if reads keep failing for SCD40_FAIL_REINIT_AFTER_S the
+            # sensor is disconnected or locked up: restart it.
             logger.exception("Failed to read CO2")
+            now = time.time()
+            if self._scd40_fail_since is None:
+                self._scd40_fail_since = now
+            elif now - self._scd40_fail_since >= SCD40_FAIL_REINIT_AFTER_S:
+                self._force_reinit_scd40()
 
         if (self._last_co2 is not None
                 and time.time() - self._last_co2_ts < SCD40_MAX_STALE_S):
