@@ -442,13 +442,70 @@
 </div>
 <div id="hum-error" class="hidden text-sm text-error font-label-caps"></div>
 </div>
-<div class="p-lg bg-surface-container-low flex justify-end gap-md shrink-0">
+<div class="p-lg bg-surface-container-low flex justify-between items-center gap-md shrink-0">
+<button class="px-lg py-md rounded-lg font-label-caps text-error border border-error/40 hover:bg-error hover:text-on-error transition-all flex items-center gap-2" id="shutdown-open-btn" type="button">
+<span class="material-symbols-outlined text-xl">power_settings_new</span>Shut down
+</button>
+<div class="flex gap-md">
 <button class="px-xl py-md rounded-lg font-label-caps text-on-surface-variant hover:bg-surface-variant transition-all" onclick="document.getElementById('settings-modal').classList.add('hidden')">Cancel</button>
 <button class="px-xl py-md bg-primary-container text-on-primary-container rounded-lg font-label-caps hover:bg-primary transition-all" id="save-settings">Save</button>
 </div>
 </div>
 </div>
+</div>
 
+
+<div id="shutdown-modal" class="fixed inset-0 z-[60] hidden flex items-center justify-center bg-black/50 backdrop-blur-sm p-gutter">
+<div class="bg-surface-container-lowest border-2 border-error rounded-xl shadow-2xl w-full max-w-sm flex flex-col items-center text-center p-xl gap-md">
+<span class="material-symbols-outlined text-error text-5xl" id="shutdown-icon">power_settings_new</span>
+<h2 class="font-headline-sm text-on-surface" id="shutdown-title">Shut down the incubator?</h2>
+<p class="text-on-surface-variant" id="shutdown-text">Heating, fans, water valve and vent will stop and the Raspberry Pi will power off. Eggs will not be temperature-controlled until you power it back on.</p>
+<div class="flex gap-md mt-md" id="shutdown-buttons">
+<button class="px-xl py-md rounded-lg font-label-caps text-on-surface-variant hover:bg-surface-variant transition-all" id="shutdown-cancel-btn" type="button">Cancel</button>
+<button class="px-xl py-md bg-error text-on-error rounded-lg font-label-caps hover:opacity-90 transition-all" id="shutdown-confirm-btn" type="button">Shut down</button>
+</div>
+</div>
+</div>
+<script>
+(function () {
+  var settingsModal = document.getElementById("settings-modal");
+  var modal   = document.getElementById("shutdown-modal");
+  var title   = document.getElementById("shutdown-title");
+  var text    = document.getElementById("shutdown-text");
+  var buttons = document.getElementById("shutdown-buttons");
+  var confirmBtn = document.getElementById("shutdown-confirm-btn");
+
+  document.getElementById("shutdown-open-btn").addEventListener("click", function () {
+    settingsModal.classList.add("hidden");
+    modal.classList.remove("hidden");
+  });
+  document.getElementById("shutdown-cancel-btn").addEventListener("click", function () {
+    modal.classList.add("hidden");
+  });
+
+  confirmBtn.addEventListener("click", function () {
+    confirmBtn.disabled = true;
+    title.textContent = "Shutting down\u2026";
+    text.textContent = "Sending the shutdown command.";
+    fetch("/api/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: "shutdown" })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (body) {
+        if (!res.ok) throw new Error(body.error || ("server returned " + res.status));
+        title.textContent = "Shutting down";
+        text.textContent = "Wait until the Pi\u2019s green activity LED stops flashing before unplugging the power.";
+        buttons.classList.add("hidden");
+      });
+    }).catch(function (err) {
+      title.textContent = "Shutdown failed";
+      text.textContent = "The incubator is still running normally. " + err.message;
+      confirmBtn.disabled = false;
+    });
+  });
+})();
+</script>
 <script>
 (function () {
   "use strict";

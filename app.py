@@ -11,6 +11,7 @@ import math
 import os
 import signal
 import sqlite3
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -716,6 +717,42 @@ def save_settings():
         return jsonify({"error": str(exc)}), 500
 
     return jsonify({"ok": True, "setpoint": new_target})
+
+
+@app.route("/api/shutdown", methods=["POST"])
+def api_shutdown():
+    """
+    Power off the Raspberry Pi from the dashboard.
+
+    We only *request* the OS shutdown here. systemd then sends SIGTERM to this
+    process, and _handle_exit_signal() turns that into a normal exit, so
+    control.cleanup() still runs (Peltier off, exhaust fan off, water valve
+    closed, vent servo closed). If the shutdown command itself fails we return
+    an error and leave the incubator running normally.
+
+    Needs passwordless sudo for `shutdown` (default for the `pi` user on
+    Raspberry Pi OS). The JSON body must contain {"confirm": "shutdown"} so a
+    stray request can't power the unit off.
+    """
+    body = request.get_json(silent=True) or {}
+    if body.get("confirm") != "shutdown":
+        return jsonify({"error": "confirmation missing"}), 400
+
+    log.warning("Shutdown requested from the dashboard (%s)", request.remote_addr)
+    last_err = "no shutdown command found"
+    for cmd in (["sudo", "-n", "shutdown", "-h", "now"],
+                ["sudo", "-n", "systemctl", "poweroff"]):
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+            continue
+        if result.returncode == 0:
+            return jsonify({"ok": True})
+        last_err = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
+
+    log.error("Shutdown command failed: %s", last_err)
+    return jsonify({"error": last_err}), 500
 
 
 if __name__ == "__main__":
