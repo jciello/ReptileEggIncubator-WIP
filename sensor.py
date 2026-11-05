@@ -445,6 +445,9 @@ class Sensor:
     #             HC-SR04 can't measure closer than ~2 cm)
     #   * 20 cm = empty (a guess -- use the distance with the bottle empty
     #             and the pipe fitting in place)
+    # Measured: empty bottle reads 10.05 cm (very stable). The full end
+    # (3 cm) and everything in between is still the straight-line estimate
+    # until 300/600/900 ml distances are measured via /api/water/debug.
     WATER_CALIBRATION = [
         (3.0,  900.0),
         (10.0,   0.0),
@@ -1018,6 +1021,14 @@ class Sensor:
     # disconnected/wedged and reboot it through the MOSFET. A single checksum
     # error is normal for a DHT22 and does not count as a disconnect.
     DHT_FAILS_BEFORE_POWER_CYCLE = 3
+    # DHT22 reads on the Pi often fail on timing alone (the driver bit-bangs
+    # the pin), especially if the Pi is hot or under-volted -- a normal
+    # RuntimeError ("full buffer", "checksum") doesn't mean it's disconnected.
+    # So each poll tries up to DHT_READ_ATTEMPTS times, DHT_RETRY_GAP_S apart
+    # (the sensor needs >= 2 s between reads), and only counts as FAILED for
+    # the power-cycle logic if every attempt failed.
+    DHT_READ_ATTEMPTS = 5
+    DHT_RETRY_GAP_S   = 2.5
     DHT_POWER_OFF_S = 2.0              # how long power is cut (lets VCC fully collapse)
     DHT_POWER_ON_SETTLE_S = 2.0        # boot time after power returns, before reading
     DHT_POWER_CYCLE_MIN_INTERVAL_S = 60  # never reboot more often than this
@@ -1058,20 +1069,34 @@ class Sensor:
         self._dht_consecutive_fails = 0
 
     def _read_dht_once(self):
-        """One raw DHT22 humidity read. Returns None on any failure."""
-        try:
-            with self._dht_lock:
-                if self.dht_sensor is None:
-                    return None
-                return self.dht_sensor.humidity
-        except RuntimeError as exc:
-            # Normal for a DHT22 now and then (checksum errors, missed reads);
-            # "check wiring" = no response at all. Logged at most every 30 s.
-            if time.time() - self._last_dht_err_log_ts >= 30:
-                self._last_dht_err_log_ts = time.time()
-                logger.warning("DHT22 read error: %s", exc)
-        except Exception:
-            logger.exception("Failed to read humidity")
+        """
+        One DHT22 humidity read, retried up to DHT_READ_ATTEMPTS times within
+        this call. Returns None only if every attempt failed.
+        """
+        for attempt in range(self.DHT_READ_ATTEMPTS):
+            if self._dht_stop.is_set():
+                return None
+            try:
+                with self._dht_lock:
+                    if self.dht_sensor is None:
+                        return None
+                    humidity = self.dht_sensor.humidity
+                if humidity is not None:
+                    return humidity
+            except RuntimeError as exc:
+                # Normal for a DHT22 now and then; "check wiring" = no
+                # response at all. Logged at most every 30 s.
+                if (attempt == self.DHT_READ_ATTEMPTS - 1
+                        and time.time() - self._last_dht_err_log_ts >= 30):
+                    self._last_dht_err_log_ts = time.time()
+                    logger.warning(
+                        "DHT22: all %d read attempts failed (last error: %s)",
+                        self.DHT_READ_ATTEMPTS, exc,
+                    )
+            except Exception:
+                logger.exception("Failed to read humidity")
+            if attempt < self.DHT_READ_ATTEMPTS - 1:
+                self._dht_stop.wait(self.DHT_RETRY_GAP_S)
         return None
 
     def _dht_loop(self):
