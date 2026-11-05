@@ -1155,8 +1155,16 @@
         humidity_max: String(humMax),
         co2_max:      co2MaxInput.value.trim()
       })
+    }).then(function (res) {
+      if (res.ok) { return; }
+      // The server validates before saving (e.g. min > max) -- tell the user
+      // instead of letting the modal close as if it had worked.
+      return res.json().catch(function () { return {}; }).then(function (body) {
+        alert("Settings were NOT saved: " + (body.error || ("server returned " + res.status)));
+      });
     }).catch(function (err) {
       console.warn("[incubator] Failed to save settings:", err);
+      alert("Settings could not be saved (is the incubator reachable?).");
     });
 
     document.getElementById("settings-modal").classList.add("hidden");

@@ -21,6 +21,18 @@ _REG_PART_ID      = 0xFF
 
 _EXPECTED_PART_ID = 0x15
 
+# Hardware sample averaging. The ADC runs at 100 samples/s (see SPO2 config
+# below) and the chip averages SAMPLE_AVERAGE of them into each FIFO entry,
+# so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s. At 4 that is 25/s:
+# the 32-deep FIFO then holds 1.28 s of data, so the poll loop can read it
+# every ~0.5 s without ever overflowing, whatever the I2C timing. (At the raw
+# 100/s the FIFO overflows after 0.32 s and polling once a second threw away
+# ~70% of the data.) Averaging also cuts noise by ~2x. Keep this in sync
+# with HB_FS in sensor.py.
+SAMPLE_AVERAGE   = 4                      # 1, 2, 4, 8, 16 or 32
+SAMPLE_RATE_HZ   = 100 // SAMPLE_AVERAGE  # effective rate of the FIFO stream
+_SMP_AVE_BITS    = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[SAMPLE_AVERAGE]
+
 
 class MAX30105:
     """
@@ -71,8 +83,8 @@ class MAX30105:
         self._write_reg(_REG_MODE_CONFIG, 0x40)
         time.sleep(0.1)
 
-        # FIFO: no hardware averaging, rollover enabled
-        self._write_reg(_REG_FIFO_CONFIG, 0x10)
+        # FIFO: hardware averaging (bits 7:5), rollover enabled (bit 4)
+        self._write_reg(_REG_FIFO_CONFIG, (_SMP_AVE_BITS << 5) | 0x10)
 
         # Default to Heart Rate mode (Red LED only) until set_led_mode()
         # is called with something else.
@@ -114,9 +126,9 @@ class MAX30105:
         transactions as possible. Returns (ir_samples, overflowed):
         ir_samples is a list of raw IR values oldest-first, overflowed is
         True if the FIFO had already wrapped (samples were lost, so the
-        stream is discontinuous). Samples are produced at the rate set in
-        _REG_SPO2_CONFIG (100/s), so callers can timestamp sample i as
-        i / 100 s rather than by when it happened to be read.
+        stream is discontinuous). Samples are produced at SAMPLE_RATE_HZ
+        (100 / SAMPLE_AVERAGE per second), so callers can timestamp sample i
+        as i / SAMPLE_RATE_HZ s rather than by when it happened to be read.
         """
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)

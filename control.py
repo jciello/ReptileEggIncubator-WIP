@@ -564,15 +564,23 @@ class Control:
             return
 
         with self._lock:
-            self.pid.update(current_temp)
-            output = self.pid.output
             target = self.target_temperature
+            boosting = (self.HEAT_BOOST_BAND_C is not None
+                        and target - current_temp > self.HEAT_BOOST_BAND_C)
+            self.pid.update(current_temp)
+            if boosting:
+                # Anti-windup: the PID's output is ignored while boosting, so
+                # don't let its integral term pile up during the long climb
+                # (it would saturate and then push the temperature well past
+                # the setpoint before unwinding). Holding it at zero hands over
+                # to the PID cleanly at the edge of the band, and the integral
+                # then builds only from the final approach.
+                self.pid.ITerm = 0.0
+                self.pid.output = self.pid.PTerm
+            output = self.pid.output
 
         # Full-power heating until we're within HEAT_BOOST_BAND_C of the target.
-        # (The PID keeps updating in the background, so its integral term is
-        # already primed when it takes over at the edge of the band.)
-        if (self.HEAT_BOOST_BAND_C is not None
-                and target - current_temp > self.HEAT_BOOST_BAND_C):
+        if boosting:
             output = self.MAX_DUTY_CYCLE
 
         if output > 0:

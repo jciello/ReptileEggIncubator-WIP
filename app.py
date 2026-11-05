@@ -7,12 +7,14 @@ Serves live data and history via REST API. Uses SQLite for persistence.
 
 import atexit
 import logging
+import math
+import os
 import signal
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -29,10 +31,16 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
+
+def _utcnow():
+    """Naive UTC datetime -- same values/format as the deprecated datetime.utcnow()."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-DB_PATH        = "/home/turtlemaster/ReptileEggIncubator-WIP/incubator.db"
+BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
+DB_PATH        = os.environ.get("INCUBATOR_DB", os.path.join(BASE_DIR, "incubator.db"))
 RETENTION_DAYS = 31
 
 
@@ -104,7 +112,7 @@ def write_reading(state: dict):
                 "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (
-                    datetime.utcnow().isoformat(timespec="seconds"),
+                    _utcnow().isoformat(timespec="seconds"),
                     state.get("temp"),
                     state.get("humidity"),
                     state.get("co2"),
@@ -123,7 +131,7 @@ def write_pulse_reading(egg_id: int, bpm, ir_raw: int, present: bool):
                 "INSERT INTO pulse_readings (ts, channel, bpm, ir_raw, finger_on) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (
-                    datetime.utcnow().isoformat(timespec="seconds"),
+                    _utcnow().isoformat(timespec="seconds"),
                     egg_id,
                     bpm,
                     ir_raw,
@@ -135,7 +143,7 @@ def write_pulse_reading(egg_id: int, bpm, ir_raw: int, present: bool):
 
 
 def purge_old_readings():
-    cutoff = (datetime.utcnow() - timedelta(days=RETENTION_DAYS)).isoformat()
+    cutoff = (_utcnow() - timedelta(days=RETENTION_DAYS)).isoformat()
     try:
         with get_db() as conn:
             r1 = conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
@@ -168,6 +176,11 @@ sensor = Sensor()
 # Real target/limits get applied further down, once init_db() has run and
 # whatever's already saved in Settings can be loaded.
 control = Control(sensor=sensor)
+# Control doesn't own the shared Sensor, so nothing else would stop its threads,
+# cut DHT22 power, or stop the SCD40 on exit. atexit runs last-registered
+# first, so this (registered before control.cleanup) runs AFTER Control has
+# shut the actuators down.
+atexit.register(sensor.cleanup)
 
 # ---------------------------------------------------------------------------
 # Background thread — env + pulse polling
@@ -220,8 +233,12 @@ def _read_sensors():
     # an occasional single read. Retry a few times within this poll.
     new = {
         "temp":     sensor.get_temperature(),
-        "humidity": _read_with_retries(sensor.get_humidity, attempts=4, delay_s=2.5),
-        "co2":      _read_with_retries(sensor.get_co2,      attempts=6, delay_s=1.0),
+        # get_humidity() only serves the DHT22 background thread's cache, so
+        # retrying it can't produce a new value -- it just stalled this loop
+        # for ~7 s whenever the sensor was down. get_co2() can still fail
+        # on a single I2C read, so it keeps a short retry.
+        "humidity": sensor.get_humidity(),
+        "co2":      _read_with_retries(sensor.get_co2, attempts=3, delay_s=1.0),
         "water":    water_status,
     }
     with _state_lock:
@@ -334,9 +351,13 @@ try:
         float(_settings.get("temp_min", control.temp_min)),
         float(_settings.get("temp_max", control.temp_max)),
     )
+except (TypeError, ValueError):
+    log.exception("Saved temp_min/temp_max are invalid -- keeping Control's default range")
+# Separate from the limits above so a bad range can't also throw away the setpoint.
+try:
     control.change_temp(float(_settings.get("setpoint", control.target_temperature)))
 except (TypeError, ValueError):
-    log.exception("Failed to apply persisted settings to Control -- using its defaults")
+    log.exception("Saved setpoint is invalid -- keeping Control's default target")
 
 # Same idea for humidity_min/humidity_max (drives the water valve's
 # humidity-burst logic and the exhaust fans) and co2_max (exhaust fans)
@@ -379,17 +400,20 @@ log.info("Sensor polling thread started")
 # ---------------------------------------------------------------------------
 # Flask app
 # ---------------------------------------------------------------------------
-app = Flask(__name__, static_folder=".", static_url_path="")
+# static_folder=None: the two pages are served by explicit routes below. The old
+# static_folder="." / static_url_path="" exposed every file in this directory
+# (sensor.py, app.py, incubator.db, heartbeat_calibration.json) over HTTP.
+app = Flask(__name__, static_folder=None)
 
 
 @app.route("/")
 def index():
-    return send_from_directory(".", "code.html")
+    return send_from_directory(BASE_DIR, "code.html")
 
 
 @app.route("/log")
 def data_log_page():
-    return send_from_directory(".", "datalog.html")
+    return send_from_directory(BASE_DIR, "datalog.html")
 
 
 @app.route("/api/data")
@@ -485,7 +509,7 @@ def api_history():
         hours = min(int(request.args.get("hours", HISTORY_DEFAULT_HOURS)), HISTORY_MAX_HOURS)
     except ValueError:
         hours = HISTORY_DEFAULT_HOURS
-    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
     try:
         with get_db() as conn:
             # Readings land in the DB once a minute (ENV_POLL_INTERVAL), or
@@ -551,7 +575,7 @@ def api_log():
         return jsonify({"error": "invalid parameters"}), 400
 
     channel = request.args.get("channel", "")
-    cutoff = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+    cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
     bucket_expr = (
         "strftime('%Y-%m-%dT%H:%M:%S', (CAST(strftime('%s', ts) AS INTEGER) / ?) * ?, 'unixepoch')"
     )
@@ -598,49 +622,100 @@ def get_settings():
         return jsonify({}), 500
 
 
+_SETTINGS_REQUIRED_NUM = ("setpoint", "temp_min", "temp_max")
+_SETTINGS_OPTIONAL_NUM = ("humidity_min", "humidity_max", "co2_max")  # blank = check disabled
+_SETTINGS_ALLOWED      = {"species", *_SETTINGS_REQUIRED_NUM, *_SETTINGS_OPTIONAL_NUM}
+
+
+def _clean_number(value, name, optional):
+    """float(value), or None for a blank optional field. Raises ValueError otherwise."""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        if optional:
+            return None
+        raise ValueError("%s is required" % name)
+    if isinstance(value, bool):
+        raise ValueError("%s must be a number" % name)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number" % name) from None
+    if not math.isfinite(number):
+        raise ValueError("%s must be a finite number" % name)
+    return number
+
+
+def _fmt_number(number):
+    return "" if number is None else (str(int(number)) if number == int(number) else str(number))
+
+
 @app.route("/api/settings", methods=["POST"])
 def save_settings():
     data = request.get_json(silent=True)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return jsonify({"error": "invalid JSON"}), 400
-    
-    # Added 'species' to the allowed configuration payload keys
-    allowed = {"species", "setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max"}
+
+    updates = {k: v for k, v in data.items() if k in _SETTINGS_ALLOWED}
+    if not updates:
+        return jsonify({"ok": True})
+
+    # 1. Validate EVERYTHING before touching the DB or the live controller, so a
+    #    bad request can no longer be saved and then silently dropped (which used
+    #    to make the next restart fall back to Control's defaults).
+    try:
+        nums = {}
+        for key in _SETTINGS_REQUIRED_NUM:
+            if key in updates:
+                nums[key] = _clean_number(updates[key], key, optional=False)
+        for key in _SETTINGS_OPTIONAL_NUM:
+            if key in updates:
+                nums[key] = _clean_number(updates[key], key, optional=True)
+
+        t_min = nums.get("temp_min", control.temp_min)
+        t_max = nums.get("temp_max", control.temp_max)
+        if t_min > t_max:
+            raise ValueError("temp_min (%g) must be <= temp_max (%g)" % (t_min, t_max))
+        h_min = nums["humidity_min"] if "humidity_min" in nums else control.humidity_min
+        h_max = nums["humidity_max"] if "humidity_max" in nums else control.humidity_max
+        if h_min is not None and h_max is not None and h_min > h_max:
+            raise ValueError("humidity_min (%g) must be <= humidity_max (%g)" % (h_min, h_max))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    # The setpoint the controller will really use: clamped into the (new) range.
+    # Stored in that clamped form so Settings never disagrees with the live target.
+    new_target = min(max(nums.get("setpoint", control.target_temperature), t_min), t_max)
+    to_store = {k: v for k, v in updates.items() if k == "species"}
+    for key, number in nums.items():
+        to_store[key] = _fmt_number(number)
+    if "setpoint" in nums or new_target != control.target_temperature:
+        to_store["setpoint"] = _fmt_number(new_target)
+
+    # 2. Persist.
     try:
         with get_db() as conn:
-            for key, value in data.items():
-                if key in allowed:
-                    conn.execute(
-                        "INSERT INTO settings (key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (key, str(value)),
-                    )
-
-        # Apply temp/humidity/CO2 changes to the live Control loop
-        # immediately -- without this a saved setting only takes effect
-        # the next time the app happens to restart.
-        try:
-            if "temp_min" in data or "temp_max" in data:
-                control.set_temperature_limits(
-                    float(data.get("temp_min", control.temp_min)),
-                    float(data.get("temp_max", control.temp_max)),
+            for key, value in to_store.items():
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, str(value)),
                 )
-            if "humidity_min" in data or "humidity_max" in data:
-                control.set_humidity_limits(
-                    _parse_optional_float(data.get("humidity_min", control.humidity_min)),
-                    _parse_optional_float(data.get("humidity_max", control.humidity_max)),
-                )
-            if "co2_max" in data:
-                control.set_co2_limits(_parse_optional_float(data.get("co2_max")))
-            if "setpoint" in data:
-                control.change_temp(float(data["setpoint"]))
-        except (TypeError, ValueError):
-            log.exception("Failed to apply updated settings to Control")
-
-        return jsonify({"ok": True})
     except Exception as exc:
         log.error("DB settings write error: %s", exc)
         return jsonify({"error": str(exc)}), 500
+
+    # 3. Apply to the live Control loop immediately.
+    try:
+        control.set_temperature_limits(t_min, t_max)
+        if "humidity_min" in nums or "humidity_max" in nums:
+            control.set_humidity_limits(h_min, h_max)
+        if "co2_max" in nums:
+            control.set_co2_limits(nums["co2_max"])
+        control.change_temp(new_target)
+    except ValueError as exc:   # shouldn't happen after validation
+        log.exception("Failed to apply updated settings to Control")
+        return jsonify({"error": str(exc)}), 500
+
+    return jsonify({"ok": True, "setpoint": new_target})
 
 
 if __name__ == "__main__":
