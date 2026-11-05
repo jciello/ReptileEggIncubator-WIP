@@ -447,7 +447,7 @@ class Sensor:
     #             and the pipe fitting in place)
     WATER_CALIBRATION = [
         (3.0,  900.0),
-        (20.0,   0.0),
+        (10.0,   0.0),
     ]
 
     # Level thresholds, in ml, for the 3-state reading get_water() returns
