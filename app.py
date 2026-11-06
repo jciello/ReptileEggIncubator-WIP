@@ -173,23 +173,57 @@ def _co2_retry_read(getter, attempts, delay_s):
             time.sleep(delay_s)
     return value
 
+# A single hung sensor call (stuck I2C bus, GPIO timing loop, lock held by another thread) used to freeze the
+# whole polling loop, so /api/data and the data log stopped updating. Every hardware read now runs in its own
+# short-lived worker thread with a timeout: if it doesn't finish in time that reading is None and the loop moves on.
+SENSOR_CALL_TIMEOUT_S = 15
+_inflight = {}        # name -> worker thread still running from an earlier call
+_inflight_warned = {}  # name -> time.time() of the last "still stuck" warning
+
+def _guarded(name, fn):
+    """Run fn() with a timeout and exception guard. Returns its result, or None on error/timeout."""
+    prev = _inflight.get(name)
+    if prev is not None and prev.is_alive():
+        # the previous call never came back; don't pile up more threads behind it
+        if time.time() - _inflight_warned.get(name, 0.0) >= 60:
+            _inflight_warned[name] = time.time()
+            log.error("%s read is still stuck from an earlier poll -- skipping it", name)
+        return None
+
+    box = {}
+
+    def _run():
+        try:
+            box["value"] = fn()
+        except Exception:
+            log.exception("%s read failed", name)
+
+    worker = threading.Thread(target=_run, name="read-" + name, daemon=True)
+    _inflight[name] = worker
+    worker.start()
+    worker.join(SENSOR_CALL_TIMEOUT_S)
+    if worker.is_alive():
+        log.error("%s read timed out after %ds -- continuing without it", name, SENSOR_CALL_TIMEOUT_S)
+        return None
+    return box.get("value")
+
 #polls the sensors and updates the sensor states with the latest readings
 def _read_sensors():
-    water_level = sensor.get_water()
     """
     Water Levels:
     0 = at/beyond the low-water threshold ("LOW"),
-    1 = within normal range ("OK"), 
-    2 = at/within the full threshold ("FULL"). 
+    1 = within normal range ("OK"),
+    2 = at/within the full threshold ("FULL").
     None = no echo received / GPIO pins never set up ("no sensor").
     """
+    water_level = _guarded("water", sensor.get_water)
     water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
     #reading the sensors and updating the current sensor states
     new = {
-        "temp":     sensor.get_temperature(),
-        "humidity": sensor.get_humidity(),
-        "co2":      _co2_retry_read(sensor.get_co2, attempts=3, delay_s=1.0),
+        "temp":     _guarded("temperature", sensor.get_temperature),
+        "humidity": _guarded("humidity", sensor.get_humidity),
+        "co2":      _guarded("co2", lambda: _co2_retry_read(sensor.get_co2, attempts=3, delay_s=1.0)),
         "water":    water_status,
     }
     with _state_lock:
@@ -226,30 +260,47 @@ def _count_eggs_alive():
     return alive if mounted else None
 
 
-def _background_loop():
-    last_env = 0.0
-    last_purge = 0.0
-    last_pulse_write = 0.0
+# Two independent loops so one slow job can't hold up the other. Each iteration is wrapped in try/except
+# so an unexpected error is logged and retried instead of silently killing the thread (which is what froze
+# the dashboard and the data log before).
+def _env_loop():
+    """Temp / humidity / CO2 / water: read, publish to /api/data, and log to the DB."""
+    next_run = 0.0
     while True:
         now = time.time()
+        if now >= next_run:
+            next_run = now + ENV_POLL_INTERVAL
+            try:
+                snapshot = _read_sensors()
+                try:
+                    snapshot["eggs_alive"] = _count_eggs_alive()
+                except Exception:
+                    log.exception("Counting live eggs failed")
+                    snapshot["eggs_alive"] = None
+                write_reading(snapshot)
+            except Exception:
+                log.exception("Environment poll failed -- will retry in %ds", ENV_POLL_INTERVAL)
+        time.sleep(LOOP_TICK)
 
-        # reads everything except the heartbeat sensors per minute.
-        if now - last_env >= ENV_POLL_INTERVAL:
-            last_env = now
-            snapshot = _read_sensors()
-            snapshot["eggs_alive"] = _count_eggs_alive()
-            write_reading(snapshot)
 
-        # reads heartbeat sensors with their own interval.
-        if now - last_pulse_write >= PULSE_DB_WRITE_INTERVAL:
-            last_pulse_write = now
-            _write_pulse_readings()
-
-        #removes old readings from the database after a certain amount of time
-        if now - last_purge >= PURGE_INTERVAL:
-            purge_old_readings()
-            last_purge = now
-
+def _pulse_loop():
+    """Heartbeat readings to the DB every PULSE_DB_WRITE_INTERVAL seconds, plus the daily purge."""
+    next_pulse = 0.0
+    next_purge = 0.0
+    while True:
+        now = time.time()
+        if now >= next_pulse:
+            next_pulse = now + PULSE_DB_WRITE_INTERVAL
+            try:
+                _write_pulse_readings()
+            except Exception:
+                log.exception("Pulse logging failed -- will retry")
+        if now >= next_purge:
+            next_purge = now + PURGE_INTERVAL
+            try:
+                purge_old_readings()
+            except Exception:
+                log.exception("Purge failed -- will retry")
         time.sleep(LOOP_TICK)
 
 
@@ -319,9 +370,11 @@ for _sig in (signal.SIGTERM, signal.SIGHUP):
     except ValueError:  
         pass
 
-_env_thread = threading.Thread(target=_background_loop, daemon=True)
+_env_thread = threading.Thread(target=_env_loop, name="env-loop", daemon=True)
 _env_thread.start()
-log.info("Sensor polling thread started")
+_pulse_thread = threading.Thread(target=_pulse_loop, name="pulse-loop", daemon=True)
+_pulse_thread.start()
+log.info("Sensor polling threads started")
 
 #initialize the Flask app with no static folder to prevent exposing sensitive files, and define routes for the web interface and API endpoints
 app = Flask(__name__, static_folder=None)
