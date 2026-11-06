@@ -458,7 +458,7 @@ class Sensor:
     # (3 cm) and everything in between is still the straight-line estimate
     # until 300/600/900 ml distances are measured via /api/water/debug.
     WATER_CALIBRATION = [
-        (3.0,  900.0),
+        (3.6,  900.0),
         (10.0,   0.0),
     ]
 

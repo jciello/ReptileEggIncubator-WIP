@@ -269,7 +269,15 @@ class Control:
     # purpose -- this is a "nudge the reservoir up a bit" pulse, not a
     # fill-to-target action, so a stuck-low humidity reading can't hold
     # the valve open indefinitely and flood things.
-    HUMIDITY_VALVE_BURST_S = 2.0
+    HUMIDITY_VALVE_BURST_S = 2.0   # legacy: no longer used, see WATER_VALVE_PULSE_S
+
+    # How long the valve stays open per pulse, for BOTH the humidity top-up and
+    # the low-level refill. The pulse is closed by its own timer (see
+    # _pulse_water_valve), NOT by the 1 s control loop, so values under a second
+    # are accurate to a few milliseconds. Raise/lower this to change how much
+    # water each pulse lets through. Don't go below ~0.1 s: the relay and the
+    # solenoid need tens of milliseconds just to move.
+    WATER_VALVE_PULSE_S = 0.5
 
     # How long to wait after a humidity burst closes before checking
     # humidity again and possibly opening another one. Needs to be long
@@ -411,6 +419,9 @@ class Control:
         self._humidity_valve_burst_active = False
         self._humidity_valve_burst_started_at = 0.0
         self._last_humidity_valve_check_time = 0.0
+        self._last_refill_pulse_time = 0.0
+        self._valve_pulse_timer = None
+        self._valve_pulse_lock = threading.Lock()
 
         # Only clean up the sensor in cleanup() if Control created it
         # itself -- if it was handed a shared instance, whoever created
@@ -711,26 +722,24 @@ class Control:
         water_level = self._last_water_level
 
         if water_level == 2:  # FULL -- hard stop, overrides everything below
+            self._cancel_valve_pulse()
             self.water_valve_close()
-            self._humidity_valve_burst_active = False
             return
 
+        if self._valve_pulse_active():
+            return  # a pulse is in flight; its own timer will close the valve
+
         if water_level == 0:  # LOW -- safety refill, independent of humidity
-            self.water_valve_open()
-            self._humidity_valve_burst_active = False
+            # One short pulse per water-level read (every WATER_CHECK_INTERVAL_S)
+            # until the level climbs back to OK, instead of holding the valve open.
+            if now - self._last_refill_pulse_time >= self.WATER_CHECK_INTERVAL_S:
+                self._last_refill_pulse_time = now
+                self._pulse_water_valve(self.WATER_VALVE_PULSE_S)
             return
 
         # water_level is 1 (OK) or None (no reading): no safety refill
-        # needed/possible right now -- fall through to the humidity-burst
-        # logic below, which uses the same valve.
-
-        if self._humidity_valve_burst_active:
-            if now - self._humidity_valve_burst_started_at >= self.HUMIDITY_VALVE_BURST_S:
-                self.water_valve_close()
-                self._humidity_valve_burst_active = False
-                self._last_humidity_valve_check_time = now
-            return
-
+        # needed/possible right now -- fall through to the humidity logic,
+        # which uses the same valve.
         if self.humidity_min is None:
             return
         if now - self._last_humidity_valve_check_time < self.HUMIDITY_VALVE_COOLDOWN_S:
@@ -739,9 +748,34 @@ class Control:
 
         current_humidity = self.sensor.get_humidity()
         if current_humidity is not None and current_humidity < self.humidity_min:
+            self._pulse_water_valve(self.WATER_VALVE_PULSE_S)
+
+    def _valve_pulse_active(self):
+        with self._valve_pulse_lock:
+            return self._valve_pulse_timer is not None
+
+    def _pulse_water_valve(self, duration_s):
+        """Open the valve now and close it again after duration_s, on its own timer."""
+        with self._valve_pulse_lock:
+            if self._valve_pulse_timer is not None or self._shutting_down:
+                return
             self.water_valve_open()
-            self._humidity_valve_burst_active = True
-            self._humidity_valve_burst_started_at = now
+            timer = threading.Timer(duration_s, self._end_valve_pulse)
+            timer.daemon = True
+            self._valve_pulse_timer = timer
+            timer.start()
+
+    def _end_valve_pulse(self):
+        with self._valve_pulse_lock:
+            self._valve_pulse_timer = None
+            if not self._cleaned_up:  # GPIO may already be released
+                self.water_valve_close()
+
+    def _cancel_valve_pulse(self):
+        with self._valve_pulse_lock:
+            timer, self._valve_pulse_timer = self._valve_pulse_timer, None
+        if timer is not None:
+            timer.cancel()
 
     def _log_drive_status(self, state, duty_cycle, current_temp, target):
         """
@@ -1005,6 +1039,7 @@ class Control:
         self._shutting_down = True  # before stop(): loop must not re-open the vent
         self.stop()
         try:
+            self._cancel_valve_pulse()
             self.exhaust_fan_off()
             self.water_valve_close()  # fail safe: close the line (a normally-closed valve also stays closed when the GPIO is released right after)
             self._force_close_vent()  # fail safe: always close, even if _vent_open thinks it's closed
