@@ -241,6 +241,11 @@ class Control:
     # are always logged immediately regardless of this.
     STATUS_LOG_INTERVAL_S = 30.0
 
+    # If the temperature sensor momentarily fails (1-Wire dropout), keep using
+    # the last good reading for up to this many seconds instead of shutting the
+    # Peltier off for that cycle. Beyond this the loop fails safe (outputs off).
+    TEMP_HOLD_LAST_GOOD_S = 10.0
+
     # The exhaust fan (MOSFET) is re-evaluated on this cadence rather than
     # every single regulate_temp() cycle. DHT22 reads are slow and not
     # meant to be polled faster than ~1-2s, and app.py's own background
@@ -463,6 +468,7 @@ class Control:
         # log immediately on any change plus a periodic snapshot
         # otherwise -- see _log_drive_status().
         self._last_drive_state = "IDLE"
+        self._last_good_temp = None   # (temp_c, timestamp)
         self._last_status_log_time = 0.0
 
         logger.info(
@@ -548,7 +554,17 @@ class Control:
         """
         current_temp = self.sensor.get_temperature()
 
+        if current_temp is not None:
+            self._last_good_temp = (current_temp, time.time())
+        elif (self._last_good_temp is not None
+                and time.time() - self._last_good_temp[1] < self.TEMP_HOLD_LAST_GOOD_S):
+            # Brief 1-Wire dropout: ride through on the last good reading
+            # rather than cutting the Peltier for this cycle.
+            current_temp = self._last_good_temp[0]
+            logger.debug("Temperature read failed; holding last good %.2fC", current_temp)
+
         if current_temp is None:
+            # No reading for longer than TEMP_HOLD_LAST_GOOD_S (or never had one).
             # sensor.get_temperature() returns None on a failed read (no
             # DS18B20 found, bad checksum, etc). PID.update() has no
             # None-guard of its own -- self.SetPoint - None raises

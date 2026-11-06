@@ -1137,30 +1137,42 @@ class Sensor:
                 return self._last_humidity
         return None
 
+    # DS18B20 hardening. A single read can fail (CRC "NO"), or return 85.0,
+    # the chip's power-on-reset value, after a power dip / electrical noise.
+    # So each call retries a few times and rejects impossible values.
+    ONEWIRE_READ_ATTEMPTS = 3
+    ONEWIRE_RETRY_GAP_S = 0.2
+    ONEWIRE_POWER_ON_RESET_C = 85.0
+    ONEWIRE_VALID_MIN_C = -40.0
+    ONEWIRE_VALID_MAX_C = 80.0
+
     def get_temperature(self):
-        """Reads DS18B20 1-Wire temperature sensor. Returns None if no reading is available."""
-        try:
-            with self._onewire_lock:
-                device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
-                if not device_folders:
-                    return None
-                device_file = device_folders[0] + "/w1_slave"
+        """Reads the DS18B20 1-Wire temperature sensor. Retries on a bad
+        checksum and rejects the 85.0 reset value / out-of-range readings.
+        Returns None if no valid reading could be obtained."""
+        for attempt in range(self.ONEWIRE_READ_ATTEMPTS):
+            try:
+                with self._onewire_lock:
+                    device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
+                    if not device_folders:
+                        return None   # not detected at all; retrying won't help
+                    with open(device_folders[0] + "/w1_slave", "r") as f:
+                        lines = f.readlines()
 
-                with open(device_file, "r") as f:
-                    lines = f.readlines()
-
-                if len(lines) < 2 or lines[0].strip()[-3:] != "YES":
-                    return None
-
-                equals_pos = lines[1].find("t=")
-                if equals_pos == -1:
-                    return None
-
-                temp_string = lines[1][equals_pos + 2:]
-                return float(temp_string) / 1000.0
-        except Exception:
-            logger.exception("Failed to read 1-Wire temperature")
-            return None
+                if len(lines) >= 2 and lines[0].strip()[-3:] == "YES":
+                    equals_pos = lines[1].find("t=")
+                    if equals_pos != -1:
+                        temp_c = float(lines[1][equals_pos + 2:]) / 1000.0
+                        if (temp_c != self.ONEWIRE_POWER_ON_RESET_C
+                                and self.ONEWIRE_VALID_MIN_C < temp_c < self.ONEWIRE_VALID_MAX_C):
+                            return temp_c
+                        logger.warning("DS18B20 returned invalid value %.3fC -- discarding", temp_c)
+            except Exception:
+                logger.exception("Failed to read 1-Wire temperature")
+            if attempt < self.ONEWIRE_READ_ATTEMPTS - 1:
+                time.sleep(self.ONEWIRE_RETRY_GAP_S)
+        logger.warning("DS18B20: no valid reading after %d attempts", self.ONEWIRE_READ_ATTEMPTS)
+        return None
 
     def _init_scd40(self, attempts=1, delay_s=0.0):
         """
