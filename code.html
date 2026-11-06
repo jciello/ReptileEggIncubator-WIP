@@ -124,6 +124,13 @@
             width: 1.25rem;
             border-radius: 9999px;
         }
+    
+        /* Settings number fields: hide the tiny native up/down spinner and use
+           big -/+ touch buttons instead (added by the stepper script below). */
+        #settings-modal input[type=number]::-webkit-outer-spin-button,
+        #settings-modal input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        #settings-modal input[type=number] { -moz-appearance: textfield; appearance: textfield; text-align: center; min-width: 0; }
+        .num-step-btn { width: 3rem; height: 3rem; flex-shrink: 0; }
     </style>
 <script id="tailwind-config">
         tailwind.config = {
@@ -466,6 +473,52 @@
 </div>
 </div>
 </div>
+<script>
+(function () {
+  // Replaces the native up/down spinner on the settings number fields with
+  // large -/+ buttons. The input keeps its id, so all existing code still works.
+  var STEPS = { "temp-min": 0.5, "temp-max": 0.5, "hum-min": 1, "hum-max": 1, "co2-max": 50 };
+
+  function decimals(n) { var s = String(n); var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
+
+  Object.keys(STEPS).forEach(function (id) {
+    var input = document.getElementById(id);
+    if (!input) return;
+    var step = STEPS[id];
+
+    function bump(dir) {
+      var cur = parseFloat(input.value);
+      if (isNaN(cur)) cur = 0;
+      var next = Math.round((cur + dir * step) / step) * step;
+      var min = input.min !== "" ? parseFloat(input.min) : null;
+      var max = input.max !== "" ? parseFloat(input.max) : null;
+      if (min !== null && next < min) next = min;
+      if (max !== null && next > max) next = max;
+      input.value = next.toFixed(decimals(step));
+      if (decimals(step) === 0) input.value = String(Math.round(next));
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    function makeBtn(icon, label, dir) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("aria-label", label);
+      b.className = "num-step-btn rounded-lg bg-surface-container-low border border-outline-variant/50 text-on-surface-variant hover:bg-surface-variant active:scale-90 transition-all flex items-center justify-center";
+      b.innerHTML = '<span class="material-symbols-outlined text-3xl">' + icon + '</span>';
+      b.addEventListener("click", function () { bump(dir); });
+      return b;
+    }
+
+    var wrap = document.createElement("div");
+    wrap.className = "flex items-stretch gap-2";
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(makeBtn("remove", "Decrease", -1));
+    input.classList.add("flex-1");
+    wrap.appendChild(input);
+    wrap.appendChild(makeBtn("add", "Increase", 1));
+  });
+})();
+</script>
 <script>
 (function () {
   var settingsModal = document.getElementById("settings-modal");
