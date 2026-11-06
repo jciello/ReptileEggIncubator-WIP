@@ -1,13 +1,10 @@
 """
 Optional Loguru -> SQLite log sink.
 
-Importing this module has NO side effects any more (it used to create tables,
-reconfigure Loguru and insert three test rows on every import). Call
-setup_db_logging() once at startup if you want Loguru messages stored in the
-`incubator_logs` table; run `python database.py` for a small self-test.
-
-Note: app.py/control.py/sensor.py log through Python's standard `logging`
-module, not Loguru, so nothing of theirs lands here unless you bridge the two.
+Importing this module has no side effects. Call setup_db_logging() once at startup to store Loguru
+messages in the `incubator_logs` table; run `python database.py` for a small self-test.
+Note: app.py/control.py/sensor.py use the standard `logging` module, so nothing of theirs lands
+here unless you bridge the two.
 """
 import os
 import sqlite3

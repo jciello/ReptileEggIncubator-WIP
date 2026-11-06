@@ -1,8 +1,6 @@
 """
-Reptile Incubator Monitor — Flask backend
-Delegates all hardware access (DS18B20, DHT22, SCD40, HC-SR04 water level
-sensor, 8x MAX30105 heartbeat sensors) to the Sensor class in sensor.py.
-Serves live data and history via REST API. Uses SQLite for persistence.
+Created on June 11, 2026
+Description: The main file in starting the web server and handling API requests. Contains the Flask app, database setup, and background threads for sensor polling and control.
 """
 
 import atexit
@@ -16,15 +14,11 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-
 from flask import Flask, jsonify, request, send_from_directory
-
 from sensor import Sensor
 from control import Control
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
+#Logging setup
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -32,14 +26,11 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-
 def _utcnow():
     """Naive UTC datetime -- same values/format as the deprecated datetime.utcnow()."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
-# ---------------------------------------------------------------------------
-# Database
-# ---------------------------------------------------------------------------
+#Database setup
 BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
 DB_PATH        = os.environ.get("INCUBATOR_DB", os.path.join(BASE_DIR, "incubator.db"))
 RETENTION_DAYS = 31
@@ -58,7 +49,6 @@ def get_db():
         raise
     finally:
         conn.close()
-
 
 def init_db():
     with get_db() as conn:
@@ -98,8 +88,6 @@ def init_db():
                 ('humidity_max','80'),
                 ('co2_max',     '2000');
         """)
-        # Databases created before eggs_alive existed: add the column in
-        # place. Old rows keep NULL (shown as "-" in the data log).
         cols = {row[1] for row in conn.execute("PRAGMA table_info(readings)")}
         if "eggs_alive" not in cols:
             conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
@@ -124,7 +112,6 @@ def write_reading(state: dict):
     except Exception as exc:
         log.error("DB write error: %s", exc)
 
-
 def write_pulse_reading(egg_id: int, bpm, ir_raw: int, present: bool):
     try:
         with get_db() as conn:
@@ -142,7 +129,6 @@ def write_pulse_reading(egg_id: int, bpm, ir_raw: int, present: bool):
     except Exception as exc:
         log.error("DB pulse write error: %s", exc)
 
-
 def purge_old_readings():
     cutoff = (_utcnow() - timedelta(days=RETENTION_DAYS)).isoformat()
     try:
@@ -154,10 +140,7 @@ def purge_old_readings():
     except Exception as exc:
         log.error("DB purge error: %s", exc)
 
-
-# ---------------------------------------------------------------------------
-# Shared state
-# ---------------------------------------------------------------------------
+#default state for the sensors, updated by the background thread and read by the API
 _state = {
     "temp":     None,
     "humidity": None,
@@ -166,42 +149,21 @@ _state = {
 }
 _state_lock = threading.Lock()
 
-# ---------------------------------------------------------------------------
-# Hardware
-# ---------------------------------------------------------------------------
+#hardware setup for sensors and actuators
 sensor = Sensor()
-
-# Reuses `sensor` rather than letting Control create its own -- Sensor's
-# constructor sets up a DHT22 pin, an I2C bus, and heartbeat threads, so
-# two separate instances would fight over the same physical hardware.
-# Real target/limits get applied further down, once init_db() has run and
-# whatever's already saved in Settings can be loaded.
 control = Control(sensor=sensor)
-# Control doesn't own the shared Sensor, so nothing else would stop its threads,
-# cut DHT22 power, or stop the SCD40 on exit. atexit runs last-registered
-# first, so this (registered before control.cleanup) runs AFTER Control has
-# shut the actuators down.
 atexit.register(sensor.cleanup)
 
-# ---------------------------------------------------------------------------
-# Background thread — env + pulse polling
-# ---------------------------------------------------------------------------
+#background thread settings that control how often the sensors are read and logged, and how often the database is purged
 ENV_POLL_INTERVAL       = 60  # temp / humidity / CO2 / water: read + log once a minute
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
-# An egg counts as "alive" if its heartbeat sensor confirmed a heartbeat
-# (egg detected AND a BPM value) within the last EGG_ALIVE_HOLD_S seconds.
-# Heartbeat detection through a shell flickers on and off, so judging by a
-# single instant would make the count jump around.
 EGG_ALIVE_HOLD_S        = 60
-
-
 _WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
 
-
-def _read_with_retries(getter, attempts, delay_s):
-    """Calls getter() until it returns a non-None value, up to `attempts` times."""
+#to retry reading CO2 without blocking the main loop for a long time
+def _co2_retry_read(getter, attempts, delay_s):
     value = None
     for i in range(attempts):
         value = getter()
@@ -211,35 +173,23 @@ def _read_with_retries(getter, attempts, delay_s):
             time.sleep(delay_s)
     return value
 
-
+#polls the sensors and updates the sensor states with the latest readings
 def _read_sensors():
-    """Pulls a fresh snapshot from the DS18B20 / DHT22 / SCD40 via Sensor.
-
-    Each Sensor getter now returns None when there's no real reading
-    available (sensor not wired up / read failed), instead of a fake 0.0.
-    That None is passed straight through here so the frontend can tell
-    "no sensor" apart from a genuine reading of zero, and light the
-    connection LEDs accordingly.
-    """
     water_level = sensor.get_water()
-    # get_water() reads the HC-SR04 distance sensor live and returns one
-    # of three states: 0 = at/beyond the low-water threshold ("LOW"),
-    # 1 = within normal range ("OK"), 2 = at/within the full threshold
-    # ("FULL"). None = no echo received / GPIO pins never set up ("no
-    # sensor").
+    """
+    Water Levels:
+    0 = at/beyond the low-water threshold ("LOW"),
+    1 = within normal range ("OK"), 
+    2 = at/within the full threshold ("FULL"). 
+    None = no echo received / GPIO pins never set up ("no sensor").
+    """
     water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
-    # With only one poll a minute there's no "try again in 5 s" any more, and
-    # the DHT22 (checksum errors) and SCD40 (sample not ready yet) both fail
-    # an occasional single read. Retry a few times within this poll.
+    #reading the sensors and updating the current sensor states
     new = {
         "temp":     sensor.get_temperature(),
-        # get_humidity() only serves the DHT22 background thread's cache, so
-        # retrying it can't produce a new value -- it just stalled this loop
-        # for ~7 s whenever the sensor was down. get_co2() can still fail
-        # on a single I2C read, so it keeps a short retry.
         "humidity": sensor.get_humidity(),
-        "co2":      _read_with_retries(sensor.get_co2, attempts=3, delay_s=1.0),
+        "co2":      _co2_retry_read(sensor.get_co2, attempts=3, delay_s=1.0),
         "water":    water_status,
     }
     with _state_lock:
@@ -247,9 +197,8 @@ def _read_sensors():
         snapshot = dict(_state)
     return snapshot
 
-
+#writes the current heartbeat data of each heartbeat sensor to the database
 def _write_pulse_readings():
-    """Persists the current heartbeat status of every mounted egg sensor."""
     for egg_id in range(Sensor.NUM_EGGS):
         if sensor.heartbeat_sensors[egg_id] is None:
             continue
@@ -258,16 +207,10 @@ def _write_pulse_readings():
             continue
         write_pulse_reading(egg_id, status["bpm"], status["ir"], status["present"])
 
-
 _last_heartbeat_seen = {}   # egg_id -> time.time() of its last confirmed heartbeat
 
-
+#counts the number of eggs that have a heartbeat detected
 def _count_eggs_alive():
-    """
-    Number of eggs with a heartbeat seen in the last EGG_ALIVE_HOLD_S
-    seconds, or None when no heartbeat sensor is mounted (so the data log
-    shows "-" instead of a misleading 0).
-    """
     now = time.time()
     mounted = 0
     alive = 0
@@ -290,18 +233,19 @@ def _background_loop():
     while True:
         now = time.time()
 
-        # Everything except the heartbeat sensors: one reading per minute.
+        # reads everything except the heartbeat sensors per minute.
         if now - last_env >= ENV_POLL_INTERVAL:
             last_env = now
             snapshot = _read_sensors()
             snapshot["eggs_alive"] = _count_eggs_alive()
             write_reading(snapshot)
 
-        # Heartbeat sensors keep their own, faster cadence.
+        # reads heartbeat sensors with their own interval.
         if now - last_pulse_write >= PULSE_DB_WRITE_INTERVAL:
             last_pulse_write = now
             _write_pulse_readings()
 
+        #removes old readings from the database after a certain amount of time
         if now - last_purge >= PURGE_INTERVAL:
             purge_old_readings()
             last_purge = now
@@ -309,14 +253,11 @@ def _background_loop():
         time.sleep(LOOP_TICK)
 
 
-# ---------------------------------------------------------------------------
-# Startup
-# ---------------------------------------------------------------------------
+#initialize the background thread that polls the sensors and updates the sensor states
 init_db()
 
-
+#reads the settings from the database and applies them to the control instance
 def _load_persisted_settings():
-    """Reads the settings table into a plain dict, or {} on any failure."""
     try:
         with get_db() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
@@ -325,46 +266,32 @@ def _load_persisted_settings():
         log.exception("Failed to read persisted settings")
         return {}
 
-
+#converts a settings value to float and treats None as not configured instead of a parse error
 def _parse_optional_float(value):
-    """
-    Converts a settings value to float, treating None or an empty/blank
-    string as "not configured" (None) rather than a parse error --
-    humidity_min, humidity_max, and co2_max are all optional (Control's
-    own convention: None disables that particular check), unlike
-    temp_min/temp_max which Control always requires a real value for.
-    """
     if value is None:
         return None
     if isinstance(value, str) and value.strip() == "":
         return None
     return float(value)
 
-
-# Seed the live Control instance with whatever's already saved in Settings
-# (falls back to Control's own class defaults if nothing's been saved
-# yet) -- without this it would silently keep targeting its hardcoded
-# 22.0C/[0,50] default forever, ignoring anything set from the dashboard
-# before the app was last restarted.
+#loads the persisted settings from the database and applies them to the control instance, with error handling for invalid values
 _settings = _load_persisted_settings()
 try:
+    #inputs the temperature limits from the settings into the control instance, using defaults if the settings are invalid
     control.set_temperature_limits(
         float(_settings.get("temp_min", control.temp_min)),
         float(_settings.get("temp_max", control.temp_max)),
     )
 except (TypeError, ValueError):
     log.exception("Saved temp_min/temp_max are invalid -- keeping Control's default range")
+
 # Separate from the limits above so a bad range can't also throw away the setpoint.
 try:
     control.change_temp(float(_settings.get("setpoint", control.target_temperature)))
 except (TypeError, ValueError):
     log.exception("Saved setpoint is invalid -- keeping Control's default target")
 
-# Same idea for humidity_min/humidity_max (drives the water valve's
-# humidity-burst logic and the exhaust fans) and co2_max (exhaust fans)
-# -- previously only temp made it into the live Control loop, so a
-# saved humidity/CO2 range only ever affected the gauge coloring, not
-# what actually triggers the fans/valve, until the app was restarted.
+# Makes the humidity and CO2 limits available to the control instance.
 try:
     control.set_humidity_limits(
         _parse_optional_float(_settings.get("humidity_min")),
@@ -381,9 +308,7 @@ except (TypeError, ValueError):
 control.start()
 atexit.register(control.cleanup)  # de-energize the Peltier + release GPIO on shutdown
 
-# atexit does NOT run on SIGTERM/SIGHUP (systemctl stop, kill, closing the
-# SSH session) -- Python just dies. Turn those signals into a normal exit so
-# control.cleanup() runs and the vent servo gets closed.
+# shutdown the program when receiving SIGTERM or SIGHUP, which is sent by systemd on shutdown/reboot
 def _handle_exit_signal(signum, frame):
     log.info("Received signal %s -- shutting down", signum)
     raise SystemExit(0)
@@ -391,31 +316,23 @@ def _handle_exit_signal(signum, frame):
 for _sig in (signal.SIGTERM, signal.SIGHUP):
     try:
         signal.signal(_sig, _handle_exit_signal)
-    except ValueError:  # not in the main thread (e.g. some WSGI servers)
+    except ValueError:  
         pass
 
 _env_thread = threading.Thread(target=_background_loop, daemon=True)
 _env_thread.start()
 log.info("Sensor polling thread started")
 
-# ---------------------------------------------------------------------------
-# Flask app
-# ---------------------------------------------------------------------------
-# static_folder=None: the two pages are served by explicit routes below. The old
-# static_folder="." / static_url_path="" exposed every file in this directory
-# (sensor.py, app.py, incubator.db, heartbeat_calibration.json) over HTTP.
+#initialize the Flask app with no static folder to prevent exposing sensitive files, and define routes for the web interface and API endpoints
 app = Flask(__name__, static_folder=None)
-
 
 @app.route("/")
 def index():
     return send_from_directory(BASE_DIR, "code.html")
 
-
 @app.route("/log")
 def data_log_page():
     return send_from_directory(BASE_DIR, "datalog.html")
-
 
 @app.route("/api/data")
 def api_data():
@@ -423,24 +340,10 @@ def api_data():
         snapshot = dict(_state)
     return jsonify(snapshot)
 
-
 @app.route("/api/pulse")
 def api_pulse():
     """
-    Live heartbeat sensor state — only for eggs with a currently-mounted
-    MAX30105 sensor (i.e. it initialized successfully at startup).
-
-    Field names match the dashboard's existing JS contract (code.html
-    expects "channel", "finger_on", "beat" — carried over from the earlier
-    fingertip-sensor version of this API):
-
-    Returns: { "sensors": [ { "channel": 0, "finger_on": bool, "bpm": float|null,
-                               "ir": int, "quality_ok": bool, "beat_seq": int }, ... ] }
-
-    "beat_seq" is a running count of confirmed heartbeats for that egg. Each
-    dashboard remembers the last value it saw and flashes the egg icon green
-    whenever it changes. (It used to be a one-shot "beat" flag that was
-    cleared on read, which meant only one open dashboard ever saw the flash.)
+    Live heartbeat data for eggs with the mounted MAX30105 sensors. Returns a list of dicts, one per egg with a sensor mounted.
     """
     beat_counts = sensor.get_beat_counts()
 
@@ -513,14 +416,7 @@ def api_history():
     cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
     try:
         with get_db() as conn:
-            # Readings land in the DB once a minute (ENV_POLL_INTERVAL), or
-            # every 5s in older rows from before that change. Bucket them
-            # into fixed 5-minute windows and average each bucket: one point
-            # every 5 minutes, over the last 24 hours by default, regardless
-            # of how many rows exist.
-            # `water` is a categorical string ("OK"/"LOW"/"FULL"), not
-            # something you can average, and the graph doesn't currently
-            # plot it, so it's left out of the aggregated response.
+           #average readings per bucket of HISTORY_BUCKET_SECONDS, returning the average temp, humidity, and CO2 for each bucket
             rows = conn.execute(
                 """
                 SELECT
@@ -556,15 +452,7 @@ LOG_BUCKETS   = {60, 300, 3600}       # averaged per N seconds -- no raw (un-buc
 @app.route("/api/log")
 def api_log():
     """
-    Bucket-averaged rows for the Data Log page (there is no raw/un-bucketed mode).
-
-    Query params:
-      table   "env" (readings) or "pulse" (pulse_readings)   default "env"
-      hours   look-back window, capped at LOG_MAX_HOURS       default 1
-      bucket  60 | 300 | 3600 seconds                          default 60
-      channel optional egg id filter (pulse table only)
-
-    Returns newest-first: { "rows": [...], "truncated": bool }
+    log table: env + pulse readings, aggregated per bucket. Returns a JSON object with the rows and a truncated flag if the number of rows exceeds LOG_MAX_ROWS. The table parameter can be "env" or "pulse", and the hours and bucket parameters control the time range and aggregation interval.
     """
     table = request.args.get("table", "env")
     try:
@@ -585,7 +473,6 @@ def api_log():
         with get_db() as conn:
             if table == "env":
                 # MAX(id) makes SQLite take the bare `water` column from the
-                # newest row in the bucket (water is a label, not averageable).
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
                        "AVG(humidity) AS humidity, AVG(co2) AS co2, water, "
                        "AVG(eggs_alive) AS eggs_alive, MAX(id) AS _last "
@@ -659,9 +546,7 @@ def save_settings():
     if not updates:
         return jsonify({"ok": True})
 
-    # 1. Validate EVERYTHING before touching the DB or the live controller, so a
-    #    bad request can no longer be saved and then silently dropped (which used
-    #    to make the next restart fall back to Control's defaults).
+    # validates everything before touching the DB or the live controller
     try:
         nums = {}
         for key in _SETTINGS_REQUIRED_NUM:
@@ -683,7 +568,6 @@ def save_settings():
         return jsonify({"error": str(exc)}), 400
 
     # The setpoint the controller will really use: clamped into the (new) range.
-    # Stored in that clamped form so Settings never disagrees with the live target.
     new_target = min(max(nums.get("setpoint", control.target_temperature), t_min), t_max)
     to_store = {k: v for k, v in updates.items() if k == "species"}
     for key, number in nums.items():
@@ -691,7 +575,7 @@ def save_settings():
     if "setpoint" in nums or new_target != control.target_temperature:
         to_store["setpoint"] = _fmt_number(new_target)
 
-    # 2. Persist.
+    #persist on the database, using an UPSERT to insert or update the settings
     try:
         with get_db() as conn:
             for key, value in to_store.items():
@@ -704,7 +588,7 @@ def save_settings():
         log.error("DB settings write error: %s", exc)
         return jsonify({"error": str(exc)}), 500
 
-    # 3. Apply to the live Control loop immediately.
+    #apply the new settings to the live controller, with error handling for invalid values
     try:
         control.set_temperature_limits(t_min, t_max)
         if "humidity_min" in nums or "humidity_max" in nums:
@@ -718,22 +602,9 @@ def save_settings():
 
     return jsonify({"ok": True, "setpoint": new_target})
 
-
+#poweroff the RPI from dashboard, requires sudo privileges and a confirmation in the request body
 @app.route("/api/shutdown", methods=["POST"])
 def api_shutdown():
-    """
-    Power off the Raspberry Pi from the dashboard.
-
-    We only *request* the OS shutdown here. systemd then sends SIGTERM to this
-    process, and _handle_exit_signal() turns that into a normal exit, so
-    control.cleanup() still runs (Peltier off, exhaust fan off, water valve
-    closed, vent servo closed). If the shutdown command itself fails we return
-    an error and leave the incubator running normally.
-
-    Needs passwordless sudo for `shutdown` (default for the `pi` user on
-    Raspberry Pi OS). The JSON body must contain {"confirm": "shutdown"} so a
-    stray request can't power the unit off.
-    """
     body = request.get_json(silent=True) or {}
     if body.get("confirm") != "shutdown":
         return jsonify({"error": "confirmation missing"}), 400

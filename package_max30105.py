@@ -21,14 +21,10 @@ _REG_PART_ID      = 0xFF
 
 _EXPECTED_PART_ID = 0x15
 
-# Hardware sample averaging. The ADC runs at 100 samples/s (see SPO2 config
-# below) and the chip averages SAMPLE_AVERAGE of them into each FIFO entry,
-# so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s. At 4 that is 25/s:
-# the 32-deep FIFO then holds 1.28 s of data, so the poll loop can read it
-# every ~0.5 s without ever overflowing, whatever the I2C timing. (At the raw
-# 100/s the FIFO overflows after 0.32 s and polling once a second threw away
-# ~70% of the data.) Averaging also cuts noise by ~2x. Keep this in sync
-# with HB_FS in sensor.py.
+# Hardware sample averaging: the ADC runs at 100 samples/s and the chip averages SAMPLE_AVERAGE of them
+# into each FIFO entry, so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s (25/s at 4). The 32-deep FIFO
+# then holds 1.28 s, so polling every ~0.5 s never overflows. Averaging also cuts noise ~2x.
+# Keep in sync with HB_FS in sensor.py.
 SAMPLE_AVERAGE   = 4                      # 1, 2, 4, 8, 16 or 32
 SAMPLE_RATE_HZ   = 100 // SAMPLE_AVERAGE  # effective rate of the FIFO stream
 _SMP_AVE_BITS    = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[SAMPLE_AVERAGE]
@@ -36,9 +32,8 @@ _SMP_AVE_BITS    = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[SAMPLE_AVERAGE]
 
 class MAX30105:
     """
-    Minimal MAX30105 driver. Construct with any CircuitPython-style I2C
-    bus object — including a TCA9548A/PCA9548A mux channel — exactly like
-    every other Adafruit device driver:
+    Minimal MAX30105 driver. Construct with any CircuitPython-style I2C bus, including a
+    TCA9548A/PCA9548A mux channel:
 
         mux = adafruit_tca9548a.TCA9548A(i2c, address=0x70)
         sensor = MAX30105(mux[egg_id])
@@ -48,9 +43,6 @@ class MAX30105:
         self.i2c_device = I2CDevice(i2c_bus, address)
         self._led_mode = 2   # default Red + IR; set_led_mode() may change this
 
-    # ------------------------------------------------------------------
-    # Low-level register helpers (standard Adafruit I2CDevice pattern)
-    # ------------------------------------------------------------------
     def _write_reg(self, reg: int, value: int) -> None:
         with self.i2c_device as i2c:
             i2c.write(bytes([reg, value & 0xFF]))
@@ -67,9 +59,6 @@ class MAX30105:
             i2c.write_then_readinto(bytes([reg]), result)
         return result
 
-    # ------------------------------------------------------------------
-    # Public API — matches exactly what sensor.py calls
-    # ------------------------------------------------------------------
     def setup(self) -> None:
         """Reset and configure the sensor with sane defaults."""
         part_id = self._read_reg(_REG_PART_ID)
@@ -79,7 +68,6 @@ class MAX30105:
                 f"(expected 0x{_EXPECTED_PART_ID:02X}) — check wiring/mux channel"
             )
 
-        # Soft reset
         self._write_reg(_REG_MODE_CONFIG, 0x40)
         time.sleep(0.1)
 
@@ -93,7 +81,6 @@ class MAX30105:
         # SpO2 config: 18-bit ADC resolution, 100 samples/sec, 411us pulse width
         self._write_reg(_REG_SPO2_CONFIG, 0x27)
 
-        # Reset FIFO pointers
         self._write_reg(_REG_FIFO_WR_PTR,  0x00)
         self._write_reg(_REG_FIFO_OVF_CTR, 0x00)
         self._write_reg(_REG_FIFO_RD_PTR,  0x00)
@@ -122,13 +109,10 @@ class MAX30105:
 
     def read_fifo(self):
         """
-        Drains EVERY sample currently waiting in the FIFO in as few I2C
-        transactions as possible. Returns (ir_samples, overflowed):
-        ir_samples is a list of raw IR values oldest-first, overflowed is
-        True if the FIFO had already wrapped (samples were lost, so the
-        stream is discontinuous). Samples are produced at SAMPLE_RATE_HZ
-        (100 / SAMPLE_AVERAGE per second), so callers can timestamp sample i
-        as i / SAMPLE_RATE_HZ s rather than by when it happened to be read.
+        Drain every sample waiting in the FIFO in as few I2C transactions as possible.
+        Returns (ir_samples, overflowed): raw IR values oldest-first, and whether the FIFO had
+        wrapped (samples lost, so the stream is discontinuous). Samples arrive at SAMPLE_RATE_HZ,
+        so sample i can be timestamped i / SAMPLE_RATE_HZ rather than by when it was read.
         """
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)
