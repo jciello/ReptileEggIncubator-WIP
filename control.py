@@ -419,7 +419,6 @@ class Control:
         self._humidity_valve_burst_active = False
         self._humidity_valve_burst_started_at = 0.0
         self._last_humidity_valve_check_time = 0.0
-        self._last_refill_pulse_time = 0.0
         self._valve_pulse_timer = None
         self._valve_pulse_lock = threading.Lock()
 
@@ -684,30 +683,17 @@ class Control:
 
     def _update_water_valve(self):
         """
-        Water top-up brass solenoid valve -- one physical valve,
-        two independent reasons to open it:
+        Water top-up brass solenoid valve. Its only job is the humidity
+        floor: when current humidity reads below humidity_min, open the
+        valve for one short WATER_VALVE_PULSE_S pulse (closed by its own
+        timer), then wait HUMIDITY_VALVE_COOLDOWN_S before checking again.
+        Pulsing instead of holding the valve open matters -- neither the
+        DHT22 reading nor the resulting evaporation react instantly.
 
-          1. Reservoir safety refill: water level (HC-SR04, via
-             sensor.get_water()) reads LOW (0) -> open and stay open
-             until back to OK (1) or FULL (2). Runs regardless of
-             humidity -- an empty reservoir has nothing left to
-             evaporate from, so this always wins.
-          2. Humidity floor: humidity_min is what actually says "the air
-             is too dry" -- when current humidity reads below it, open
-             the valve for a short HUMIDITY_VALVE_BURST_S burst (topping
-             up the reservoir a bit gives it more surface area to
-             evaporate from), then close and wait
-             HUMIDITY_VALVE_COOLDOWN_S before checking humidity again.
-             Bursting instead of holding the valve open matters here --
-             neither the DHT22 reading nor the resulting evaporation
-             react anywhere near instantly, so leaving it open until
-             humidity_min is satisfied would badly overshoot.
-
-        Either path is skipped once the reservoir reads FULL, so neither
-        one can overflow it. A None water reading (sensor not wired up /
-        out of range / timing glitch) is treated like OK -- left alone
-        rather than guessing -- which still lets the humidity-burst path
-        run underneath it.
+        The valve is NEVER opened while the water level reads LOW (0) or
+        FULL (2); either reading also closes it immediately. A None water
+        reading (sensor not wired up / out of range / timing glitch) is
+        treated like OK -- left alone rather than guessing.
 
         Throttled to WATER_CHECK_INTERVAL_S for the water-level read, for
         the same reason _update_ventilation() throttles its humidity/CO2
@@ -726,16 +712,13 @@ class Control:
             self.water_valve_close()
             return
 
+        if water_level == 0:  # LOW -- never open the valve (and shut it if it's open)
+            self._cancel_valve_pulse()
+            self.water_valve_close()
+            return
+
         if self._valve_pulse_active():
             return  # a pulse is in flight; its own timer will close the valve
-
-        if water_level == 0:  # LOW -- safety refill, independent of humidity
-            # One short pulse per water-level read (every WATER_CHECK_INTERVAL_S)
-            # until the level climbs back to OK, instead of holding the valve open.
-            if now - self._last_refill_pulse_time >= self.WATER_CHECK_INTERVAL_S:
-                self._last_refill_pulse_time = now
-                self._pulse_water_valve(self.WATER_VALVE_PULSE_S)
-            return
 
         # water_level is 1 (OK) or None (no reading): no safety refill
         # needed/possible right now -- fall through to the humidity logic,
