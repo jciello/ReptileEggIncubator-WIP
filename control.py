@@ -201,7 +201,7 @@ class Control:
     # Only the water valve's relay uses this. Flip to False if your
     # relay board is active-HIGH instead (closes the relay on a HIGH
     # signal rather than LOW).
-    RELAY_ACTIVE_LOW = False
+    RELAY_ACTIVE_LOW = True
 
     # True for the usual normally-CLOSED brass solenoid valve: coil energized
     # = OPEN, de-energized = CLOSED (fail-safe -- see class docstring). Set to
