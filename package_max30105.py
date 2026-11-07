@@ -130,6 +130,13 @@ class MAX30105:
                 b = block[i * bps + off: i * bps + off + 3]
                 out.append((b[0] << 16 | b[1] << 8 | b[2]) & 0x3FFFF)
             n -= c
+        if overflowed:
+            # The counter saturates and stays non-zero, so without this every later read looks like another
+            # overflow. Clearing it makes the flag mean "samples were lost since the last read".
+            try:
+                self._write_reg(_REG_FIFO_OVF_CTR, 0x00)
+            except Exception:
+                pass
         return out, overflowed
 
     @property

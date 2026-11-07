@@ -207,7 +207,9 @@ class SpectralHeartbeatDetector:
                 self.buf.extend(a + (b - a) * (k + 1) / (lost + 1) for k in range(lost))
                 self.since += lost
                 self.filled += lost
-            elif self.buf:
+            elif self.buf and lost > HB_MAX_GAP_SAMPLES:
+                # Only a genuinely large loss breaks the window. lost <= 0 means nothing went missing (e.g. a
+                # stale overflow flag), and used to wipe the buffer on every poll so the 30 s fill never finished.
                 self.clear_buffer()
         self.last_read = t_read
         self.received += len(samples)
