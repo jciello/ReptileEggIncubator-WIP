@@ -271,6 +271,18 @@ class Control:
         with self._lock:
             self.co2_max = co2_max
 
+    def get_settings_snapshot(self):
+        """Consistent copy of the limits/setpoint currently in effect (used by the data log)."""
+        with self._lock:
+            return {
+                "setpoint":     self.target_temperature,
+                "temp_min":     self.temp_min,
+                "temp_max":     self.temp_max,
+                "humidity_min": self.humidity_min,
+                "humidity_max": self.humidity_max,
+                "co2_max":      self.co2_max,
+            }
+
     def regulate_temp(self):
         """Read the temperature, update the PID and drive RPWM/LPWM; logs idle/heating/cooling."""
         current_temp = self.sensor.get_temperature()

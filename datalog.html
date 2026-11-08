@@ -58,9 +58,9 @@
     #shell { padding: 0 !important; }
     #card { border: 0 !important; box-shadow: none !important; padding: 0 !important; border-radius: 0 !important; }
     #table-wrap { overflow: visible !important; max-height: none !important; border: 0 !important; }
-    table.log { font-size: 10px; }
-    table.log th { position: static; background: #eee !important; padding: 4px 8px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    table.log td { padding: 3px 8px; }
+    table.log { font-size: 8px; }
+    table.log th { position: static; background: #eee !important; padding: 4px 5px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    table.log td { padding: 3px 5px; }
     table.log thead { display: table-header-group; }
     table.log tr { page-break-inside: avoid; }
   }
@@ -152,7 +152,13 @@
       { key: "humidity", label: "HUMIDITY (%)", fmt: num2 },
       { key: "co2",      label: "CO₂ (ppm)",    fmt: int0 },
       { key: "water",    label: "WATER",        fmt: txt },
-      { key: "eggs_alive", label: "EGGS ALIVE", fmt: int0 }
+      { key: "eggs_alive", label: "EGGS ALIVE", fmt: int0 },
+      { key: "setpoint",     label: "SETPOINT (°C)",  fmt: num2 },
+      { key: "temp_min",     label: "TEMP MIN (°C)",  fmt: num2 },
+      { key: "temp_max",     label: "TEMP MAX (°C)",  fmt: num2 },
+      { key: "humidity_min", label: "HUM MIN (%)",    fmt: num2 },
+      { key: "humidity_max", label: "HUM MAX (%)",    fmt: num2 },
+      { key: "co2_max",      label: "CO₂ MAX (ppm)",  fmt: int0 }
     ],
     pulse: [
       { key: "ts",        label: "TIME",         fmt: fmtTime },

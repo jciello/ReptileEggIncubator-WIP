@@ -34,6 +34,8 @@ def _utcnow():
 BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
 DB_PATH        = os.environ.get("INCUBATOR_DB", os.path.join(BASE_DIR, "incubator.db"))
 RETENTION_DAYS = 31
+# Settings stored alongside every environment reading so the log shows the limits in force at that time.
+READING_SETTING_COLS = ("setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max")
 
 
 @contextmanager
@@ -60,7 +62,14 @@ def init_db():
                 humidity  REAL,
                 co2       INTEGER,
                 water     TEXT,
-                eggs_alive INTEGER   -- eggs with a recent heartbeat (NULL = no heartbeat sensors)
+                eggs_alive INTEGER,  -- eggs with a recent heartbeat (NULL = no heartbeat sensors)
+                -- settings in effect when this reading was taken (NULL = not recorded / check disabled)
+                setpoint     REAL,
+                temp_min     REAL,
+                temp_max     REAL,
+                humidity_min REAL,
+                humidity_max REAL,
+                co2_max      REAL
             );
             CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings (ts);
 
@@ -91,15 +100,25 @@ def init_db():
         cols = {row[1] for row in conn.execute("PRAGMA table_info(readings)")}
         if "eggs_alive" not in cols:
             conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
+        # Older databases: add the per-reading settings columns (old rows stay NULL).
+        for col in READING_SETTING_COLS:
+            if col not in cols:
+                conn.execute("ALTER TABLE readings ADD COLUMN %s REAL" % col)
     log.info("Database ready at %s", DB_PATH)
 
 
 def write_reading(state: dict):
     try:
+        limits = control.get_settings_snapshot()   # the live values the controller is actually using
+    except Exception:
+        log.exception("Could not read current settings for the log row")
+        limits = {}
+    try:
         with get_db() as conn:
             conn.execute(
-                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive, "
+                + ", ".join(READING_SETTING_COLS) + ") "
+                "VALUES (?, ?, ?, ?, ?, ?, " + ", ".join("?" * len(READING_SETTING_COLS)) + ")",
                 (
                     _utcnow().isoformat(timespec="seconds"),
                     state.get("temp"),
@@ -107,7 +126,8 @@ def write_reading(state: dict):
                     state.get("co2"),
                     state.get("water"),
                     state.get("eggs_alive"),
-                ),
+                )
+                + tuple(limits.get(c) for c in READING_SETTING_COLS),
             )
     except Exception as exc:
         log.error("DB write error: %s", exc)
@@ -525,10 +545,13 @@ def api_log():
     try:
         with get_db() as conn:
             if table == "env":
-                # MAX(id) makes SQLite take the bare `water` column from the
+                # MAX(id) makes SQLite take the bare columns (water and the settings) from the
+                # newest row of each bucket, so a bucket shows the limits in force at its end.
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
                        "AVG(humidity) AS humidity, AVG(co2) AS co2, water, "
-                       "AVG(eggs_alive) AS eggs_alive, MAX(id) AS _last "
+                       "AVG(eggs_alive) AS eggs_alive, "
+                       "setpoint, temp_min, temp_max, humidity_min, humidity_max, co2_max, "
+                       "MAX(id) AS _last "
                        "FROM readings WHERE ts >= ? GROUP BY 1 ORDER BY 1 DESC LIMIT ?")
                 args = (bucket, bucket, cutoff, LOG_MAX_ROWS + 1)
             else:
