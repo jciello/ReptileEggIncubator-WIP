@@ -758,8 +758,9 @@ class Sensor:
                             self._beat_counts[egg_id] += max(1, n_beats)
 
                     if beat:
-                        # Fires once per confirmed heartbeat.
-                        logger.info(
+                        # Fires once per confirmed heartbeat (~2.5 lines/s per egg), so DEBUG, not INFO:
+                        # at INFO it was >1M lines/day of small writes to the SD card.
+                        logger.debug(
                             "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
                             "amplitude=%.0f  bpm=%s",
                             egg_id, ir_raw, detector.dc or 0.0,

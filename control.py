@@ -92,6 +92,13 @@ class Control:
     # Water-level check interval (same reasoning as EXHAUST_CHECK_INTERVAL_S).
     WATER_CHECK_INTERVAL_S = 5.0
 
+    # Control-loop watchdog: regulate_temp() can hang inside a sensor read or on a lock held by another thread,
+    # which would leave the Peltier PWM frozen at its last duty cycle. If the loop makes no progress for
+    # LOOP_WATCHDOG_STALE_S, a separate thread zeroes the Peltier until the loop runs again.
+    # A normal pass takes a few seconds at most, so 20 s never trips in healthy operation.
+    LOOP_WATCHDOG_STALE_S = 20.0
+    LOOP_WATCHDOG_CHECK_S = 2.0
+
     HUMIDITY_VALVE_BURST_S = 2.0   # legacy: no longer used, see WATER_VALVE_PULSE_S
 
     # Valve-open time per pulse (humidity top-up and low-level refill). Closed by its own timer, so
@@ -217,6 +224,10 @@ class Control:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._loop_thread = None
+        self._watchdog_thread = None
+        self._last_loop_progress = time.time()
+        self._watchdog_tripped = False
+        self._last_vent_state = None   # (too_hot, too_humid, too_much_co2) at the last ventilation check
 
         # Last logged drive state and time, for _log_drive_status().
         self._last_drive_state = "IDLE"
@@ -364,8 +375,13 @@ class Control:
             and current_co2 > self.co2_max
         )
 
-        # Log each check to diagnose why the vent/fan did or did not act (a limit shown as None is disabled).
-        logger.info(
+        # Log at INFO only when the decision changes; the every-5-s repeats go to DEBUG (a limit shown as
+        # None is disabled).
+        vent_state = (too_hot, too_humid, too_much_co2)
+        level = logging.INFO if vent_state != self._last_vent_state else logging.DEBUG
+        self._last_vent_state = vent_state
+        logger.log(
+            level,
             "Ventilation check: temp=%s (max=%.1f) humidity=%s (max=%s) "
             "co2=%s (max=%s) -> too_hot=%s too_humid=%s too_much_co2=%s",
             current_temp, self.temp_max, current_humidity,
@@ -503,8 +519,11 @@ class Control:
             return
 
         self._stop_event.clear()
+        self._last_loop_progress = time.time()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._loop_thread.start()
+        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
         logger.info(
             "Peltier control loop started (interval=%.1fs)", self.control_interval_s
         )
@@ -514,6 +533,8 @@ class Control:
         self._stop_event.set()
         if self._loop_thread is not None:
             self._loop_thread.join(timeout=self.control_interval_s * 2)
+        if self._watchdog_thread is not None:
+            self._watchdog_thread.join(timeout=self.LOOP_WATCHDOG_CHECK_S * 2)
         logger.info("Peltier control loop stopped")
 
     def _run_loop(self):
@@ -522,7 +543,27 @@ class Control:
                 self.regulate_temp()
             except Exception:
                 logger.exception("Error in temperature control loop")
+            self._last_loop_progress = time.time()   # only reached if regulate_temp() came back
             self._stop_event.wait(self.control_interval_s)
+
+    def _watchdog_loop(self):
+        """Cuts the Peltier if _run_loop stops making progress (hung sensor read / lock)."""
+        while not self._stop_event.wait(self.LOOP_WATCHDOG_CHECK_S):
+            stale_s = time.time() - self._last_loop_progress
+            if stale_s > self.LOOP_WATCHDOG_STALE_S:
+                if not self._watchdog_tripped:
+                    self._watchdog_tripped = True
+                    logger.error(
+                        "Control loop stalled for %.0f s (a sensor read or lock is hung) -- "
+                        "cutting the Peltier until it recovers", stale_s,
+                    )
+                try:
+                    self._outputs_off()   # no locks needed; just zeroes both PWM channels
+                except Exception:
+                    logger.exception("Watchdog could not zero the Peltier PWM")
+            elif self._watchdog_tripped:
+                self._watchdog_tripped = False
+                logger.warning("Control loop is running again")
 
 
     def _drive_heating(self, output):

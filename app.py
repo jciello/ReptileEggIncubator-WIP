@@ -43,6 +43,7 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")   # safe with WAL; far fewer fsyncs on the SD card
     try:
         yield conn
         conn.commit()
@@ -253,13 +254,27 @@ def _read_sensors():
 
 #writes the current heartbeat data of each heartbeat sensor to the database
 def _write_pulse_readings():
+    # One connection and one transaction for all eggs (was one connection + commit per egg).
+    ts = _utcnow().isoformat(timespec="seconds")
+    rows = []
     for egg_id in range(Sensor.NUM_EGGS):
         if sensor.heartbeat_sensors[egg_id] is None:
             continue
         status = sensor.get_heartbeat_status(egg_id)
         if status is None:
             continue
-        write_pulse_reading(egg_id, status["bpm"], status["ir"], status["present"])
+        rows.append((ts, egg_id, status["bpm"], status["ir"], 1 if status["present"] else 0))
+    if not rows:
+        return
+    try:
+        with get_db() as conn:
+            conn.executemany(
+                "INSERT INTO pulse_readings (ts, channel, bpm, ir_raw, finger_on) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+    except Exception as exc:
+        log.error("DB pulse write error: %s", exc)
 
 _last_heartbeat_seen = {}   # egg_id -> time.time() of its last confirmed heartbeat
 
