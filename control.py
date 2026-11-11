@@ -106,7 +106,7 @@ class Control:
     WATER_VALVE_PULSE_S = 0.5
 
     # Wait after a pulse before re-checking humidity; evaporation and the DHT22 lag well behind the valve.
-    HUMIDITY_VALVE_COOLDOWN_S = 30.0
+    HUMIDITY_VALVE_COOLDOWN_S = 3600.0
 
     # Vent servo angles in degrees (0 = left-most). If the SG90 strains at CLOSED, raise it 2-3 degrees.
     VENT_SERVO_CLOSED_ANGLE_DEG = 0
@@ -431,14 +431,15 @@ class Control:
             return  # a pulse is in flight; its own timer will close the valve
 
         # Level 1 (OK) or None: no safety action; fall through to the humidity logic.
+                # Level 1 (OK) or None: no safety action; fall through to the humidity logic.
         if self.humidity_min is None:
             return
         if now - self._last_humidity_valve_check_time < self.HUMIDITY_VALVE_COOLDOWN_S:
             return
-        self._last_humidity_valve_check_time = now
 
         current_humidity = self.sensor.get_humidity()
         if current_humidity is not None and current_humidity < self.humidity_min:
+            self._last_humidity_valve_check_time = now   # the hour starts only when the valve opens
             self._pulse_water_valve(self.WATER_VALVE_PULSE_S)
 
     def _valve_pulse_active(self):
