@@ -128,6 +128,7 @@ SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
 # If startup still fails, get_co2() retries every this many seconds (see _maybe_reinit_scd40()),
 # so CO2 can recover without restarting the app.
 SCD40_REINIT_INTERVAL_S = 60.0
+SCD40_FAILS_BEFORE_RESET = 3
 
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
@@ -408,6 +409,8 @@ class Sensor:
         # each other if two threads hit them at once, and app.py and control.py both read them.
         self._dht_lock      = threading.Lock()
         self._onewire_lock  = threading.Lock()
+        self._onewire_fail_since = None   # time the current failure streak began
+        self._last_onewire_reset = 0.0
         self._water_lock    = threading.Lock()
 
         # The DHT22 is powered through an IRLZ44N so it can be rebooted by cutting power (see
@@ -440,6 +443,7 @@ class Sensor:
         # and through brief read hiccups (see get_co2()).
         self._last_co2    = None
         self._last_co2_ts = 0.0
+        self._scd40_read_fails = 0
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -960,8 +964,40 @@ class Sensor:
     ONEWIRE_POWER_ON_RESET_C = 85.0
     ONEWIRE_VALID_MIN_C = -40.0
     ONEWIRE_VALID_MAX_C = 80.0
+        # No valid DS18B20 reading for this long = bus wedged: reload the 1-Wire kernel modules.
+    ONEWIRE_FAIL_S_BEFORE_RESET = 30.0
+    ONEWIRE_RESET_INTERVAL_S    = 120.0   # don't reload more often than this
 
     def get_temperature(self):
+        """DS18B20 temperature in C, or None. If there has been no valid reading for
+        ONEWIRE_FAIL_S_BEFORE_RESET, reloads the 1-Wire kernel modules (rate-limited)."""
+        temp = self._read_onewire()
+        now = time.time()
+
+        if temp is not None:
+            if self._onewire_fail_since is not None:
+                logger.info("DS18B20 is reading again")
+            self._onewire_fail_since = None
+            return temp
+
+        if self._onewire_fail_since is None:
+            self._onewire_fail_since = now
+        elif (now - self._onewire_fail_since >= self.ONEWIRE_FAIL_S_BEFORE_RESET
+                and now - self._last_onewire_reset >= self.ONEWIRE_RESET_INTERVAL_S):
+            self._reset_onewire(now - self._onewire_fail_since)
+        return None
+
+    def _reset_onewire(self, down_for_s):
+        self._last_onewire_reset = time.time()
+        logger.warning("DS18B20: no valid reading for %.0f s -- reloading 1-Wire kernel modules",
+                       down_for_s)
+        with self._onewire_lock:
+            for module in ("w1-therm", "w1-gpio"):
+                subprocess.run(["sudo", "modprobe", "-r", module], capture_output=True)
+            time.sleep(1.0)
+            self._load_onewire_kernel_modules()
+
+    def _read_onewire(self):
         """Reads the DS18B20 1-Wire temperature sensor. Retries on a bad
         checksum and rejects the 85.0 reset value / out-of-range readings.
         Returns None if no valid reading could be obtained."""
@@ -1041,16 +1077,25 @@ class Sensor:
             self._maybe_reinit_scd40()
             if self.scd40 is None:
                 return None
+        
         try:
             with self._i2c_lock:
                 co2 = self.scd40.CO2  # None until the first sample arrives
+            self._scd40_read_fails = 0
             if co2 is not None:
                 self._last_co2    = co2
                 self._last_co2_ts = time.time()
                 return co2
         except Exception:
-            # Don't clear self.scd40: a one-off read hiccup is common and clears on the next poll.
-            logger.exception("Failed to read CO2")
+            self._scd40_read_fails += 1
+            logger.exception("Failed to read CO2 (%d/%d)",
+                             self._scd40_read_fails, SCD40_FAILS_BEFORE_RESET)
+            if self._scd40_read_fails >= SCD40_FAILS_BEFORE_RESET:
+                logger.warning("SCD40 stopped responding -- resetting it")
+                self.scd40 = None
+                self._scd40_read_fails = 0
+                self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
+                self._maybe_reinit_scd40()
 
         if (self._last_co2 is not None
                 and time.time() - self._last_co2_ts < SCD40_MAX_STALE_S):
