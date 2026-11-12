@@ -69,6 +69,7 @@ class Control:
     # While more than this many degC below target, heat at MAX_DUTY_CYCLE; the PID takes over
     # inside the band. None disables the boost.
     HEAT_BOOST_BAND_C = 0.5
+    HEAT_BOOST_REENTER_C = 1.5
 
     # Fallback limits until set_temperature_limits() is called; deliberately wide.
     DEFAULT_TEMP_MIN = 0.0
@@ -216,7 +217,8 @@ class Control:
 
         # Output is Peltier duty cycle in %: P=20 means 1 degC of error = 20% duty, and I can add up to
         # 0.3 * 100 = 30%. D is off (the DS18B20 is noisy).
-        self.pid = PID(P=20.0, I=0.3, D=0.0)
+        self.pid = PID(P=40.0, I=0.5, D=0.0)
+        self._boost_active = False
         self.pid.setWindup(100.0)
         self.pid.SetPoint = self.target_temperature
 
@@ -318,8 +320,15 @@ class Control:
 
         with self._lock:
             target = self.target_temperature
-            boosting = (self.HEAT_BOOST_BAND_C is not None
-                        and target - current_temp > self.HEAT_BOOST_BAND_C)
+            error = target - current_temp
+            if self.HEAT_BOOST_BAND_C is None:
+                self._boost_active = False
+            elif self._boost_active:
+                if error <= self.HEAT_BOOST_BAND_C:
+                    self._boost_active = False      # close enough: PID takes over
+            elif error > self.HEAT_BOOST_REENTER_C:
+                self._boost_active = True           # fell far behind: boost again
+            boosting = self._boost_active
             self.pid.update(current_temp)
             if boosting:
                 # Anti-windup: hold the integral at zero during the boost so it does not overshoot afterward.
