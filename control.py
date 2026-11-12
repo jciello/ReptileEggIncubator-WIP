@@ -15,74 +15,63 @@ class Control:
     Peltier, exhaust fan, vent and water-valve control.
 
     Peltier: IBT-2 (BTS7960) H-bridge. PWM on RPWM heats, PWM on LPWM cools;
-    R_EN/L_EN stay HIGH in normal operation (cleanup() pulls them LOW).
-      RPWM GPIO12, LPWM GPIO13, R_EN GPIO17, L_EN GPIO18; logic VCC/GND from the Pi,
-      B+/B- from a separate Peltier supply, M+/M- to the Peltier.
     The Peltier heatsink fans are not controlled by the Pi.
 
     Exhaust fan: on/off through a low-side IRLZ44N MOSFET on GPIO22 (gate via ~220 ohm,
-    ~10k pull-down to GND so it stays off during boot; source to common GND; drain to
-    fan (-); fan (+) to its own 12V supply; flyback diode across the fan). It runs whenever
+    ~10k pull-down to GND so it stays off during boot; runs whenever
     temperature, humidity or CO2 exceeds its max, independent of the Peltier, and also
     provides the vent's airflow.
 
     Water valve: normally-closed brass solenoid on GPIO26 through its own relay board (the
-    only relay in the system), so a crash or GPIO release leaves the line closed. Set
-    VALVE_OPEN_WHEN_ENERGIZED = False for a normally-open valve and RELAY_ACTIVE_LOW = False
-    for an active-HIGH relay board. On a gravity-fed reservoir use a direct-acting (0 bar)
-    valve, and put a flyback diode across a DC coil. See _update_water_valve() for its two
-    jobs: a humidity top-up pulse, and never opening while the reservoir reads LOW or FULL.
+    only relay in the system), so a crash or GPIO release leaves the line closed.
+     it used as a humidity top-up pulse, and never opening while the reservoir reads LOW or FULL.
 
     Vent: SG90 micro servo on GPIO20 (50 Hz PWM, 0.5-2.5 ms = 0-180 deg). It opens when
-    humidity or CO2 exceeds its max and deliberately ignores temperature. The servo is weak
-    and the flap position isn't verified, so confirm it can move your flap. Power it from a
-    separate 5V supply (1A+, common GND, 470-1000uF capacitor near the servo), not the Pi's
-    5V rail. The vent is assumed to be manually closed at startup.
+    humidity or CO2 exceeds its max and deliberately ignores temperature.
     """
 
-    RPWM_PIN = 12   # GPIO12 (pin 32) -> IBT-2 RPWM (heating direction)
-    LPWM_PIN = 13   # GPIO13 (pin 33) -> IBT-2 LPWM (cooling direction)
-    R_EN_PIN = 17   # GPIO17 (pin 11) -> IBT-2 R_EN (enable heating side)
-    L_EN_PIN = 18   # GPIO18 (pin 12) -> IBT-2 L_EN (enable cooling side)
+    RPWM_PIN = 12   # GPIO12 (pin 32) to IBT 2 RPWM (heating direction)
+    LPWM_PIN = 13   # GPIO13 (pin 33) to IBT 2 LPWM (cooling direction)
+    R_EN_PIN = 17   # GPIO17 (pin 11) to IBT 2 R_EN (enable heating side)
+    L_EN_PIN = 18   # GPIO18 (pin 12) to IBT 2 L_EN (enable cooling side)
 
-    EXHAUST_FAN_MOSFET_PIN = 22   # GPIO22 (pin 15) -> exhaust fan's IRLZ44N gate (via series resistor)
+    EXHAUST_FAN_MOSFET_PIN = 22   # GPIO22 (pin 15) to the exhaust fan's IRLZ44N gate
 
-    WATER_VALVE_PIN = 26  # GPIO26 (pin 37) -> water top-up solenoid valve relay (the only relay left)
+    WATER_VALVE_PIN = 26  # GPIO26 (pin 37) to the water top up solenoid valve relay
 
-    VENT_SERVO_PIN = 20   # GPIO20 (pin 38) -> vent SG90 signal
+    VENT_SERVO_PIN = 20   # GPIO20 (pin 38) to the vent SG90 signal
 
-
-    # Flip to False if the relay board is active-HIGH.
+    # Flip to False if the relay board is active HIGH.
     RELAY_ACTIVE_LOW = True
 
-    # True for a normally-closed valve (energized = open); False for normally-open.
+    # True for a normally closed valve (energized means open) and False for a normally open one.
     VALVE_OPEN_WHEN_ENERGIZED = True
 
-    # RPi.GPIO PWM is software PWM and can't hold duty at 25 kHz (90% measured ~57%); 1 kHz is
-    # accurate enough for a Peltier. For true 25 kHz use hardware PWM (pigpio).
+    # RPi.GPIO PWM is software PWM and can't hold duty at 25 kHz (90% measured ~57%).
+    # 1 kHz is accurate enough for a Peltier.
     PWM_FREQUENCY_HZ = 1000
 
     MIN_DUTY_CYCLE = 0.0
-    # Safety cap on duty cycle; raise only after verifying heatsink/fan sizing at reduced power.
+    # Safety cap on duty cycle. Raise only after verifying heatsink/fan sizing at reduced power.
     MAX_DUTY_CYCLE = 90.0
 
-    # While more than this many degC below target, heat at MAX_DUTY_CYCLE; the PID takes over
-    # inside the band. None disables the boost.
+    # While more than this many degC below target, heat at MAX_DUTY_CYCLE and
+    # let the PID take over inside the band. None disables the boost.
     HEAT_BOOST_BAND_C = 0.5
     HEAT_BOOST_REENTER_C = 1.5
 
-    # Fallback limits until set_temperature_limits() is called; deliberately wide.
+    # Fallback limits until set_temperature_limits() is called, and deliberately wide.
     DEFAULT_TEMP_MIN = 0.0
     DEFAULT_TEMP_MAX = 50.0
 
-    # Periodic status-log interval; state changes are always logged immediately.
+    # Interval for the periodic status log. State changes are always logged immediately.
     STATUS_LOG_INTERVAL_S = 30.0
 
     # After a failed temperature read, keep using the last good one for this many seconds,
     # then fail safe (outputs off).
     TEMP_HOLD_LAST_GOOD_S = 10.0
 
-    # Exhaust/vent check interval. Matches app.py's poll cadence; the DHT22 shouldn't be polled faster.
+    # Exhaust/vent check interval. Matches app.py's poll cadence, since the DHT22 shouldn't be polled faster.
     EXHAUST_CHECK_INTERVAL_S = 5.0
 
     # None disables a limit until set_humidity_limits() / set_co2_limits() is called.
@@ -90,44 +79,40 @@ class Control:
     DEFAULT_HUMIDITY_MAX = None
     DEFAULT_CO2_MAX = None
 
-    # Water-level check interval (same reasoning as EXHAUST_CHECK_INTERVAL_S).
+    # Water level check interval (same reasoning as EXHAUST_CHECK_INTERVAL_S).
     WATER_CHECK_INTERVAL_S = 5.0
 
-    # Control-loop watchdog: regulate_temp() can hang inside a sensor read or on a lock held by another thread,
+    # Control loop watchdog. regulate_temp() can hang inside a sensor read or on a lock held by another thread,
     # which would leave the Peltier PWM frozen at its last duty cycle. If the loop makes no progress for
     # LOOP_WATCHDOG_STALE_S, a separate thread zeroes the Peltier until the loop runs again.
-    # A normal pass takes a few seconds at most, so 20 s never trips in healthy operation.
     LOOP_WATCHDOG_STALE_S = 20.0
     LOOP_WATCHDOG_CHECK_S = 2.0
 
-    HUMIDITY_VALVE_BURST_S = 2.0   # legacy: no longer used, see WATER_VALVE_PULSE_S
+    HUMIDITY_VALVE_BURST_S = 2.0   # legacy and no longer used, see WATER_VALVE_PULSE_S
 
-    # Valve-open time per pulse (humidity top-up and low-level refill). Closed by its own timer, so
-    # sub-second values are accurate. Don't go below ~0.1 s.
     WATER_VALVE_PULSE_S = 0.5
 
-    # Wait after a pulse before re-checking humidity; evaporation and the DHT22 lag well behind the valve.
+    # Wait after a pulse before checking humidity again
     HUMIDITY_VALVE_COOLDOWN_S = 3600.0
 
-    # Vent servo angles in degrees (0 = left-most). If the SG90 strains at CLOSED, raise it 2-3 degrees.
+    # Vent servo angles in degrees. If the SG90 strains at CLOSED, raise it 2 to 3 degrees.
     VENT_SERVO_CLOSED_ANGLE_DEG = 0
     VENT_SERVO_OPEN_ANGLE_DEG = 90
 
-    # Standard hobby-servo PWM frequency; don't tune.
+    # Standard hobby servo PWM frequency
     VENT_SERVO_PWM_FREQUENCY_HZ = 50
 
     # Hold time at a new angle before the move counts as done.
     VENT_SERVO_MOVE_TIME_S = 0.8
 
-    # Mirrors every angle (0 <-> 180) if the linkage ends up the other way round.
+    # Mirrors every angle, so 0 and 180 swap
     VENT_SERVO_REVERSED = False
 
-    # Pulse widths for 0 and 180 degrees. Calibrate if the swing isn't a clean 90 degrees
-    # (many SG90 clones span only ~0.6-2.4 ms).
+    # Pulse widths for 0 and 180 degrees.
     VENT_SERVO_MIN_PULSE_MS = 0.5
     VENT_SERVO_MAX_PULSE_MS = 2.5
 
-    # Stop PWM after a move so software-timed pulses do not make the servo jitter.
+    # Stop PWM after a move so software timed pulses do not make the servo jitter.
     # Set False if airflow pushes the flap off its stop.
     VENT_SERVO_DETACH_AFTER_MOVE = True
 
@@ -141,7 +126,6 @@ class Control:
                  co2_max=DEFAULT_CO2_MAX, sensor=None):
         """
         sensor: an existing Sensor to reuse (e.g. app.py's). If omitted, Control creates its own;
-        don't do that alongside app.py, as two instances would fight over the same hardware.
         """
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
@@ -152,7 +136,7 @@ class Control:
         GPIO.setup(self.L_EN_PIN, GPIO.OUT)
         # Start LOW so the fan can't blip on at boot.
         GPIO.setup(self.EXHAUST_FAN_MOSFET_PIN, GPIO.OUT, initial=GPIO.LOW)
-        # Start with the valve line closed (a bare GPIO.setup() would leave an active-LOW relay energized).
+        # Start with the valve line closed.
         _energize_to_close = not self.VALVE_OPEN_WHEN_ENERGIZED
         _active_level = GPIO.LOW if self.RELAY_ACTIVE_LOW else GPIO.HIGH
         _inactive_level = GPIO.HIGH if self.RELAY_ACTIVE_LOW else GPIO.LOW
@@ -167,14 +151,13 @@ class Control:
         self.rpwm.start(0)
         self.lpwm.start(0)
 
-        # Start the servo at the CLOSED angle; no PWM signal would leave it limp.
         self._vent_servo_pwm = GPIO.PWM(self.VENT_SERVO_PIN, self.VENT_SERVO_PWM_FREQUENCY_HZ)
         self._vent_servo_pwm.start(self._servo_angle_to_duty_cycle(self.VENT_SERVO_CLOSED_ANGLE_DEG))
-        time.sleep(self.VENT_SERVO_MOVE_TIME_S)  # let it reach the left-most home position
+        time.sleep(self.VENT_SERVO_MOVE_TIME_S)  # let it reach the leftmost home position
         if self.VENT_SERVO_DETACH_AFTER_MOVE:
             self._vent_servo_pwm.ChangeDutyCycle(0)
 
-        # Both H-bridge halves stay enabled; direction is set by which PWM channel is driven.
+        # Both H bridge halves stay enabled and the direction is set by which PWM channel is driven.
         GPIO.output(self.R_EN_PIN, GPIO.HIGH)
         GPIO.output(self.L_EN_PIN, GPIO.HIGH)
 
@@ -183,9 +166,9 @@ class Control:
         self._water_valve_open = False
         self.exhaust_fan_off()
         self.water_valve_close()
-        # Open-loop: assumes the vent starts manually closed.
+        # assumes the vent starts manually closed.
         self._vent_open = False
-        # Set at the start of cleanup() so the loop can't re-open the vent.
+        # Set at the start of cleanup() so the loop can't reopen the vent.
         self._shutting_down = False
         self._cleaned_up = False
         self._last_exhaust_check_time = 0.0
@@ -197,7 +180,7 @@ class Control:
         self._valve_pulse_timer = None
         self._valve_pulse_lock = threading.Lock()
 
-        # Only clean up the sensor if Control created it; a shared one belongs to its creator.
+        # Only clean up the sensor if Control created it
         self._owns_sensor = sensor is None
         self.sensor = sensor if sensor is not None else Sensor()
 
@@ -215,8 +198,8 @@ class Control:
         self.co2_max = co2_max
         self.target_temperature = min(max(target_temperature, temp_min), temp_max)
 
-        # Output is Peltier duty cycle in %: P=20 means 1 degC of error = 20% duty, and I can add up to
-        # 0.3 * 100 = 30%. D is off (the DS18B20 is noisy).
+        # Output is Peltier duty cycle in %. P=40 means 1 degC of error = 40% duty, and I can add up to
+        # 0.5 * 100 = 50%. D is off (the DS18B20 is noisy).
         self.pid = PID(P=40.0, I=0.5, D=0.0)
         self._boost_active = False
         self.pid.setWindup(100.0)
@@ -304,12 +287,12 @@ class Control:
             self._last_good_temp = (current_temp, time.time())
         elif (self._last_good_temp is not None
                 and time.time() - self._last_good_temp[1] < self.TEMP_HOLD_LAST_GOOD_S):
-            # Brief 1-Wire dropout: ride through on the last good reading.
+            # Brief 1 Wire dropout, so ride through on the last good reading.
             current_temp = self._last_good_temp[0]
             logger.debug("Temperature read failed; holding last good %.2fC", current_temp)
 
         if current_temp is None:
-            # No usable reading: fail safe. PID.update() would raise TypeError on None and skip the
+            # No usable reading, fail safe. PID.update() would raise TypeError on None and skip the
             # cycle, leaving the outputs frozen.
             self._outputs_off()
             self._log_drive_status("IDLE", 0.0, None, self.target_temperature)
@@ -325,18 +308,18 @@ class Control:
                 self._boost_active = False
             elif self._boost_active:
                 if error <= self.HEAT_BOOST_BAND_C:
-                    self._boost_active = False      # close enough: PID takes over
+                    self._boost_active = False      # close enough so the PID takes over
             elif error > self.HEAT_BOOST_REENTER_C:
-                self._boost_active = True           # fell far behind: boost again
+                self._boost_active = True           # fell far behind so boost again
             boosting = self._boost_active
             self.pid.update(current_temp)
             if boosting:
-                # Anti-windup: hold the integral at zero during the boost so it does not overshoot afterward.
+                # hold the integral at zero during the boost so it does not overshoot afterward.
                 self.pid.ITerm = 0.0
                 self.pid.output = self.pid.PTerm
             output = self.pid.output
 
-        # Full-power heating until we're within HEAT_BOOST_BAND_C of the target.
+        # Full power heating until we're within HEAT_BOOST_BAND_C of the target.
         if boosting:
             output = self.MAX_DUTY_CYCLE
 
@@ -384,8 +367,7 @@ class Control:
             and current_co2 > self.co2_max
         )
 
-        # Log at INFO only when the decision changes; the every-5-s repeats go to DEBUG (a limit shown as
-        # None is disabled).
+        # Log at INFO only when the decision changes or the state is not OK, otherwise DEBUG.
         vent_state = (too_hot, too_humid, too_much_co2)
         level = logging.INFO if vent_state != self._last_vent_state else logging.DEBUG
         self._last_vent_state = vent_state
@@ -426,21 +408,20 @@ class Control:
             self._last_water_level = self.sensor.get_water()
         water_level = self._last_water_level
 
-        if water_level == 2:  # FULL -- hard stop, overrides everything below
+        if water_level == 2:  # FULL is a hard stop, overrides everything below
             self._cancel_valve_pulse()
             self.water_valve_close()
             return
 
-        if water_level == 0:  # LOW -- never open the valve (and shut it if it's open)
+        if water_level == 0:  # LOW never open the valve (and shut it if it's open)
             self._cancel_valve_pulse()
             self.water_valve_close()
             return
 
         if self._valve_pulse_active():
-            return  # a pulse is in flight; its own timer will close the valve
+            return  # a pulse is in flight so its own timer will close the valve
 
-        # Level 1 (OK) or None: no safety action; fall through to the humidity logic.
-                # Level 1 (OK) or None: no safety action; fall through to the humidity logic.
+        # Level 1 (OK) or None means no safety action, so fall through to the humidity logic.
         if self.humidity_min is None:
             return
         if now - self._last_humidity_valve_check_time < self.HUMIDITY_VALVE_COOLDOWN_S:
@@ -483,7 +464,7 @@ class Control:
         now = time.time()
 
         if current_temp is None:
-            # No reading: the PID is running blind, so always warn.
+            # No reading, so the PID is running blind and we always warn.
             logger.warning(
                 "Peltier control: no temperature reading available -- "
                 "PID is running blind (state=%s, target=%.1fC)",
@@ -512,12 +493,12 @@ class Control:
         self._last_status_log_time = now
 
     def regulate_humidity(self, min_humidity, max_humidity):
-        # Manual read only; the live limits come from set_humidity_limits() and _update_ventilation().
+        # the live limits come from set_humidity_limits() and _update_ventilation().
         current_humidity = self.sensor.get_humidity()
         return current_humidity
 
     def regulate_co2(self, max_co2):
-        # Manual read only; the live limit comes from set_co2_limits() and _update_ventilation().
+        # the live limit comes from set_co2_limits() and _update_ventilation().
         current_co2 = self.sensor.get_co2()
         return current_co2
 
@@ -557,7 +538,7 @@ class Control:
             self._stop_event.wait(self.control_interval_s)
 
     def _watchdog_loop(self):
-        """Cuts the Peltier if _run_loop stops making progress (hung sensor read / lock)."""
+        """Cuts the Peltier if _run_loop stops making progress."""
         while not self._stop_event.wait(self.LOOP_WATCHDOG_CHECK_S):
             stale_s = time.time() - self._last_loop_progress
             if stale_s > self.LOOP_WATCHDOG_STALE_S:
@@ -568,7 +549,7 @@ class Control:
                         "cutting the Peltier until it recovers", stale_s,
                     )
                 try:
-                    self._outputs_off()   # no locks needed; just zeroes both PWM channels
+                    self._outputs_off()   # no locks needed, it just zeroes both PWM channels
                 except Exception:
                     logger.exception("Watchdog could not zero the Peltier PWM")
             elif self._watchdog_tripped:
@@ -699,17 +680,17 @@ class Control:
         if self._cleaned_up:
             return  # atexit and a signal handler can both call this
         self._cleaned_up = True
-        self._shutting_down = True  # before stop(): loop must not re-open the vent
+        self._shutting_down = True  # before stop() because the loop must not reopen the vent
         self.stop()
         try:
             self._cancel_valve_pulse()
             self.exhaust_fan_off()
             self.water_valve_close()
-            self._force_close_vent()  # fail safe: always close, even if _vent_open thinks it's closed
+            self._force_close_vent()  # fail safe, so always close, even if _vent_open thinks it's closed
         except Exception:
             logger.exception("Error turning off fans/water valve/vent")
         try:
-            # Stopped last: _force_close_vent() still needs the servo PWM.
+            # Stopped last because _force_close_vent() still needs the servo PWM.
             self.rpwm.ChangeDutyCycle(0)
             self.lpwm.ChangeDutyCycle(0)
             self.rpwm.stop()
@@ -718,7 +699,7 @@ class Control:
         except Exception:
             logger.exception("Error stopping PWM")
         try:
-            # Hard cutoff on top of zeroing duty cycle -- belt and braces.
+            # Hard cutoff on top of zeroing duty cycle
             GPIO.output(self.R_EN_PIN, GPIO.LOW)
             GPIO.output(self.L_EN_PIN, GPIO.LOW)
         except Exception:

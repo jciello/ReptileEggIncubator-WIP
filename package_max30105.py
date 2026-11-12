@@ -1,5 +1,5 @@
 """
-package_max30105.py — local MAX30105 driver
+package_max30105.py — local CircuitPython-style MAX30105 driver
 """
 
 import time
@@ -21,27 +21,18 @@ _REG_PART_ID      = 0xFF
 
 _EXPECTED_PART_ID = 0x15
 
-# Hardware sample averaging: the ADC runs at 100 samples/s and the chip averages SAMPLE_AVERAGE of them
-# into each FIFO entry, so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s (25/s at 4). The 32-deep FIFO
-# then holds 1.28 s, so polling every ~0.5 s never overflows. Averaging also cuts noise ~2x.
-# Keep in sync with HB_FS in sensor.py.
-SAMPLE_AVERAGE   = 4                      # 1, 2, 4, 8, 16 or 32
+# Hardware sample averaging. The ADC runs at 100 samples/s and the chip averages SAMPLE_AVERAGE of them
+# into each FIFO entry, so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s (25/s at 4). The FIFO is 32 deep and
+# holds 1.28 s, so polling every ~0.5 s never overflows. Averaging also cuts noise ~2x. Keep in sync with HB_FS in sensor.py
+SAMPLE_AVERAGE   = 4                      
 SAMPLE_RATE_HZ   = 100 // SAMPLE_AVERAGE  # effective rate of the FIFO stream
 _SMP_AVE_BITS    = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[SAMPLE_AVERAGE]
 
-
+# Minimal MAX30105 driver. Construct with any CircuitPython style I2C bus, including a TCA9548A multiplexer channel.
 class MAX30105:
-    """
-    Minimal MAX30105 driver. Construct with any CircuitPython-style I2C bus, including a
-    TCA9548A/PCA9548A mux channel:
-
-        mux = adafruit_tca9548a.TCA9548A(i2c, address=0x70)
-        sensor = MAX30105(mux[egg_id])
-    """
-
     def __init__(self, i2c_bus, address: int = _ADDRESS):
         self.i2c_device = I2CDevice(i2c_bus, address)
-        self._led_mode = 2   # default Red + IR; set_led_mode() may change this
+        self._led_mode = 2   # default Red + IR
 
     def _write_reg(self, reg: int, value: int) -> None:
         with self.i2c_device as i2c:
@@ -59,8 +50,9 @@ class MAX30105:
             i2c.write_then_readinto(bytes([reg]), result)
         return result
 
+    
     def setup(self) -> None:
-        """Reset and configure the sensor with sane defaults."""
+        """Reset and configure the sensor with proper defaults. checks the part ID and raises OSError if it doesn't match."""
         part_id = self._read_reg(_REG_PART_ID)
         if part_id != _EXPECTED_PART_ID:
             raise OSError(
@@ -68,17 +60,16 @@ class MAX30105:
                 f"(expected 0x{_EXPECTED_PART_ID:02X}) — check wiring/mux channel"
             )
 
-        self._write_reg(_REG_MODE_CONFIG, 0x40)
-        time.sleep(0.1)
+        self._write_reg(_REG_MODE_CONFIG, 0x40) #soft reset
+        time.sleep(0.1) 
 
-        # FIFO: hardware averaging (bits 7:5), rollover enabled (bit 4)
+        # FIFO hardware averaging (bits 7 to 5) and rollover enabled (bit 4)
         self._write_reg(_REG_FIFO_CONFIG, (_SMP_AVE_BITS << 5) | 0x10)
 
-        # Default to Heart Rate mode (Red LED only) until set_led_mode()
-        # is called with something else.
+        # Default to Heart Rate mode (Red LED only) until set_led_mode() is called with something else.
         self._write_reg(_REG_MODE_CONFIG, 0x02)
 
-        # SpO2 config: 18-bit ADC resolution, 100 samples/sec, 411us pulse width
+        # SpO2 config with 18 bit ADC resolution, 100 samples/sec and 411us pulse width
         self._write_reg(_REG_SPO2_CONFIG, 0x27)
 
         self._write_reg(_REG_FIFO_WR_PTR,  0x00)
@@ -91,8 +82,7 @@ class MAX30105:
         self._led_mode = mode
         reg_value = 0x02 if mode == 1 else 0x03 if mode == 2 else 0x07
         self._write_reg(_REG_MODE_CONFIG, reg_value)
-        # Turn LEDs on at a safe starting amplitude; sensor.py's AGC loop
-        # adjusts these further at runtime via the setters below.
+        # Turn LEDs on at a safe starting amplitude
         self._write_reg(_REG_LED1_PA, 0x1F)
         if mode >= 2:
             self._write_reg(_REG_LED2_PA, 0x1F)
@@ -104,15 +94,14 @@ class MAX30105:
         self._write_reg(_REG_LED2_PA, value & 0xFF)
 
     def _bytes_per_sample(self) -> int:
-        # Red only = 3 bytes/sample; Red+IR = 6; Red+IR+Green = 9
+        # Red only = 3 bytes/sample, Red+IR = 6 and Red+IR+Green = 9
         return {1: 3, 2: 6, 3: 9}.get(self._led_mode, 6)
 
     def read_fifo(self):
         """
         Drain every sample waiting in the FIFO in as few I2C transactions as possible.
         Returns (ir_samples, overflowed): raw IR values oldest-first, and whether the FIFO had
-        wrapped (samples lost, so the stream is discontinuous). Samples arrive at SAMPLE_RATE_HZ,
-        so sample i can be timestamped i / SAMPLE_RATE_HZ rather than by when it was read.
+        wrapped.
         """
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)
@@ -131,7 +120,7 @@ class MAX30105:
                 out.append((b[0] << 16 | b[1] << 8 | b[2]) & 0x3FFFF)
             n -= c
         if overflowed:
-            # The counter saturates and stays non-zero, so without this every later read looks like another
+            # The counter saturates and stays non zero, so without this every later read looks like another
             # overflow. Clearing it makes the flag mean "samples were lost since the last read".
             try:
                 self._write_reg(_REG_FIFO_OVF_CTR, 0x00)
@@ -142,9 +131,8 @@ class MAX30105:
     @property
     def ir(self) -> int:
         """
-        Latest raw IR sample from the FIFO. Returns 0 if no new sample is
-        waiting (matches the "just poll .ir every loop" usage pattern in
-        sensor.py's _heartbeat_loop).
+        Latest raw IR sample from the FIFO. Returns 0 if no new sample is waiting. 
+        In Red-only mode it returns the Red value instead. 
         """
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)
@@ -155,10 +143,9 @@ class MAX30105:
         data = self._read_block(_REG_FIFO_DATA, n)
 
         if self._led_mode == 1:
-            # Red only — no IR channel available, return the Red value instead
-            # of silently returning 0 (better than nothing for presence checks).
+            # Red only has no IR channel, so return the Red value instead of silently returning 0
             return (data[0] << 16 | data[1] << 8 | data[2]) & 0x3FFFF
-        # Red+IR (or Red+IR+Green): IR is the second 3-byte field
+        # Red+IR (or Red+IR+Green) has IR as the second field of 3 bytes
         return (data[3] << 16 | data[4] << 8 | data[5]) & 0x3FFFF
 
     @property

@@ -18,7 +18,6 @@ from flask import Flask, jsonify, request, send_from_directory
 from sensor import Sensor
 from control import Control
 
-#Logging setup
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
@@ -30,7 +29,6 @@ def _utcnow():
     """Naive UTC datetime -- same values/format as the deprecated datetime.utcnow()."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
-#Database setup
 BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
 DB_PATH        = os.environ.get("INCUBATOR_DB", os.path.join(BASE_DIR, "incubator.db"))
 RETENTION_DAYS = 31
@@ -43,7 +41,7 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")   # safe with WAL; far fewer fsyncs on the SD card
+    conn.execute("PRAGMA synchronous=NORMAL")   # safe with WAL and far fewer fsyncs on the SD card
     try:
         yield conn
         conn.commit()
@@ -101,7 +99,7 @@ def init_db():
         cols = {row[1] for row in conn.execute("PRAGMA table_info(readings)")}
         if "eggs_alive" not in cols:
             conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
-        # Older databases: add the per-reading settings columns (old rows stay NULL).
+        # Older databases need the settings columns for each reading added, and old rows stay NULL.
         for col in READING_SETTING_COLS:
             if col not in cols:
                 conn.execute("ALTER TABLE readings ADD COLUMN %s REAL" % col)
@@ -170,16 +168,15 @@ _state = {
 }
 _state_lock = threading.Lock()
 
-#hardware setup for sensors and actuators
 sensor = Sensor()
 control = Control(sensor=sensor)
 atexit.register(sensor.cleanup)
 
 #background thread settings that control how often the sensors are read and logged, and how often the database is purged
-ENV_POLL_INTERVAL       = 60  # temp / humidity / CO2 / water: read + log once a minute
+ENV_POLL_INTERVAL       = 60  # temp, humidity, CO2 and water are read and logged once a minute
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
-PULSE_DB_WRITE_INTERVAL = 5   # write pulse readings to DB every 5 s
+PULSE_DB_WRITE_INTERVAL = 5
 EGG_ALIVE_HOLD_S        = 60
 _WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
 
@@ -194,18 +191,17 @@ def _co2_retry_read(getter, attempts, delay_s):
             time.sleep(delay_s)
     return value
 
-# A single hung sensor call (stuck I2C bus, GPIO timing loop, lock held by another thread) used to freeze the
-# whole polling loop, so /api/data and the data log stopped updating. Every hardware read now runs in its own
-# short-lived worker thread with a timeout: if it doesn't finish in time that reading is None and the loop moves on.
+# Every hardware read now runs in its own short lived worker thread with a timeout.
+# if it doesn't finish in time that reading is None and the loop moves on.
 SENSOR_CALL_TIMEOUT_S = 15
-_inflight = {}        # name -> worker thread still running from an earlier call
-_inflight_warned = {}  # name -> time.time() of the last "still stuck" warning
+_inflight = {}        # name maps to a worker thread still running from an earlier call
+_inflight_warned = {}  # name maps to time.time() of the last "still stuck" warning
 
 def _guarded(name, fn):
     """Run fn() with a timeout and exception guard. Returns its result, or None on error/timeout."""
     prev = _inflight.get(name)
     if prev is not None and prev.is_alive():
-        # the previous call never came back; don't pile up more threads behind it
+        # the previous call never came back, so don't pile up more threads behind it
         if time.time() - _inflight_warned.get(name, 0.0) >= 60:
             _inflight_warned[name] = time.time()
             log.error("%s read is still stuck from an earlier poll -- skipping it", name)
@@ -228,7 +224,6 @@ def _guarded(name, fn):
         return None
     return box.get("value")
 
-#polls the sensors and updates the sensor states with the latest readings
 def _read_sensors():
     """
     Water Levels:
@@ -240,7 +235,6 @@ def _read_sensors():
     water_level = _guarded("water", sensor.get_water)
     water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
 
-    #reading the sensors and updating the current sensor states
     new = {
         "temp":     _guarded("temperature", sensor.get_temperature),
         "humidity": _guarded("humidity", sensor.get_humidity),
@@ -252,7 +246,6 @@ def _read_sensors():
         snapshot = dict(_state)
     return snapshot
 
-#writes the current heartbeat data of each heartbeat sensor to the database
 def _write_pulse_readings():
     # One connection and one transaction for all eggs (was one connection + commit per egg).
     ts = _utcnow().isoformat(timespec="seconds")
@@ -276,9 +269,8 @@ def _write_pulse_readings():
     except Exception as exc:
         log.error("DB pulse write error: %s", exc)
 
-_last_heartbeat_seen = {}   # egg_id -> time.time() of its last confirmed heartbeat
+_last_heartbeat_seen = {}   # egg_id maps to time.time() of its last confirmed heartbeat
 
-#counts the number of eggs that have a heartbeat detected
 def _count_eggs_alive():
     now = time.time()
     mounted = 0
@@ -296,8 +288,7 @@ def _count_eggs_alive():
 
 
 # Two independent loops so one slow job can't hold up the other. Each iteration is wrapped in try/except
-# so an unexpected error is logged and retried instead of silently killing the thread (which is what froze
-# the dashboard and the data log before).
+# so an unexpected error is logged and retried instead of silently killing the thread
 def _env_loop():
     """Temp / humidity / CO2 / water: read, publish to /api/data, and log to the DB."""
     next_run = 0.0
@@ -339,10 +330,8 @@ def _pulse_loop():
         time.sleep(LOOP_TICK)
 
 
-#initialize the background thread that polls the sensors and updates the sensor states
 init_db()
 
-#reads the settings from the database and applies them to the control instance
 def _load_persisted_settings():
     try:
         with get_db() as conn:
@@ -360,10 +349,8 @@ def _parse_optional_float(value):
         return None
     return float(value)
 
-#loads the persisted settings from the database and applies them to the control instance, with error handling for invalid values
 _settings = _load_persisted_settings()
 try:
-    #inputs the temperature limits from the settings into the control instance, using defaults if the settings are invalid
     control.set_temperature_limits(
         float(_settings.get("temp_min", control.temp_min)),
         float(_settings.get("temp_max", control.temp_max)),
@@ -377,7 +364,6 @@ try:
 except (TypeError, ValueError):
     log.exception("Saved setpoint is invalid -- keeping Control's default target")
 
-# Makes the humidity and CO2 limits available to the control instance.
 try:
     control.set_humidity_limits(
         _parse_optional_float(_settings.get("humidity_min")),
@@ -392,7 +378,7 @@ except (TypeError, ValueError):
     log.exception("Failed to apply persisted CO2 limit to Control -- using its default")
 
 control.start()
-atexit.register(control.cleanup)  # de-energize the Peltier + release GPIO on shutdown
+atexit.register(control.cleanup)  # turn off the Peltier and release GPIO on shutdown
 
 # shutdown the program when receiving SIGTERM or SIGHUP, which is sent by systemd on shutdown/reboot
 def _handle_exit_signal(signum, frame):
@@ -411,7 +397,7 @@ _pulse_thread = threading.Thread(target=_pulse_loop, name="pulse-loop", daemon=T
 _pulse_thread.start()
 log.info("Sensor polling threads started")
 
-#initialize the Flask app with no static folder to prevent exposing sensitive files, and define routes for the web interface and API endpoints
+# No static folder, to avoid exposing sensitive files
 app = Flask(__name__, static_folder=None)
 
 @app.route("/")
@@ -490,9 +476,9 @@ def api_water_debug():
     return jsonify(sensor.get_water_debug())
 
 
-HISTORY_DEFAULT_HOURS  = 24           # show the last 24 hours by default
+HISTORY_DEFAULT_HOURS  = 24
 HISTORY_MAX_HOURS      = 24           # graph is capped at 24 hours of retention
-HISTORY_BUCKET_SECONDS = 300          # 5 minutes -- one aggregated point per bucket
+HISTORY_BUCKET_SECONDS = 300          # 5 minutes, one aggregated point per bucket
 
 
 @app.route("/api/history")
@@ -534,7 +520,7 @@ def api_history():
 
 LOG_MAX_HOURS = 24 * RETENTION_DAYS   # matches how long rows are kept
 LOG_MAX_ROWS  = 20000                 # cap per request so the page/PDF stay usable
-LOG_BUCKETS   = {60, 300, 3600}       # averaged per N seconds -- no raw (un-bucketed) rows
+LOG_BUCKETS   = {60, 300, 3600}       # averaged per N seconds, no raw rows
 
 
 @app.route("/api/log")
@@ -658,7 +644,7 @@ def save_settings():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    # The setpoint the controller will really use: clamped into the (new) range.
+    # The setpoint the controller will really use, clamped into the (new) range.
     new_target = min(max(nums.get("setpoint", control.target_temperature), t_min), t_max)
     to_store = {k: v for k, v in updates.items() if k == "species"}
     for key, number in nums.items():
@@ -679,7 +665,6 @@ def save_settings():
         log.error("DB settings write error: %s", exc)
         return jsonify({"error": str(exc)}), 500
 
-    #apply the new settings to the live controller, with error handling for invalid values
     try:
         control.set_temperature_limits(t_min, t_max)
         if "humidity_min" in nums or "humidity_max" in nums:

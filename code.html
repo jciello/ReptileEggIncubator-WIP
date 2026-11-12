@@ -22,7 +22,6 @@
         .material-symbols-outlined {
             font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
         }
-        /* Pulse Animation for Eggs */
         @keyframes pulse-ring {
             0% { transform: scale(0.8); opacity: 0.8; }
             50% { transform: scale(1.1); opacity: 0.3; }
@@ -34,7 +33,7 @@
         .pulse-delay-1 { animation-delay: -0.5s; }
         .pulse-delay-2 { animation-delay: -1s; }
 
-        /* One-shot flash triggered by the "beat" flag from /api/pulse */
+        /* One shot flash triggered by the "beat" flag from /api/pulse */
         @keyframes egg-beat-flash {
             0%   { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
             20%  { transform: scale(1.45); filter: drop-shadow(0 0 10px currentColor); }
@@ -51,7 +50,6 @@
             border: 1px solid var(--border);
         }
 
-        /* Sensor connection LEDs */
         @keyframes led-heartbeat {
             0%, 100% { opacity: 1; }
             50% { opacity: 0.55; }
@@ -68,7 +66,7 @@
             animation: none;
         }
 
-        /* Low-water alert: pulsing red ring on the tank + modal that closes
+        /* pulsing red ring on the tank + modal that closes
            via the X button, replaced by a small persistent side badge
            until the water level is no longer LOW */
         @keyframes water-low-pulse {
@@ -98,8 +96,7 @@
             top: 10px;
             right: 10px;
         }
-        /* Small persistent badge shown after the modal is dismissed with
-           the X -- stays up as an ongoing reminder until water is OK/FULL
+        /* stays up as an ongoing reminder until water is OK/FULL
            again, and can be clicked to bring the full modal back. */
         @keyframes water-badge-pulse {
             0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.5); }
@@ -109,8 +106,7 @@
             animation: water-badge-pulse 1.8s ease-in-out infinite;
         }
 
-        /* Mobile/RPi-touchscreen swipe carousel -- panels are stacked
-           side by side below the lg breakpoint and scroll-snapped; the
+        /* panels are stacked side by side below the lg breakpoint and scroll snapped, the
            dots at the bottom show/track which panel is in view. */
         #main-carousel {
             -webkit-overflow-scrolling: touch;
@@ -125,8 +121,8 @@
             border-radius: 9999px;
         }
     
-        /* Settings number fields: hide the tiny native up/down spinner and use
-           big -/+ touch buttons instead (added by the stepper script below). */
+        /* Settings number fields hide the tiny native up/down spinner and use
+           big minus and plus touch buttons instead (added by the stepper script below). */
         #settings-modal input[type=number]::-webkit-outer-spin-button,
         #settings-modal input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
         #settings-modal input[type=number] { -moz-appearance: textfield; appearance: textfield; text-align: center; min-width: 0; }
@@ -476,7 +472,7 @@
 <script>
 (function () {
   // Replaces the native up/down spinner on the settings number fields with
-  // large -/+ buttons. The input keeps its id, so all existing code still works.
+  // large minus and plus buttons. The input keeps its id, so all existing code still works.
   var STEPS = { "temp-min": 0.5, "temp-max": 0.5, "hum-min": 1, "hum-max": 1, "co2-max": 50 };
 
   function decimals(n) { var s = String(n); var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
@@ -563,7 +559,6 @@
 (function () {
   "use strict";
 
-  // --- Gauge arc helpers ------------------------------------------------
   function tempOffset(celsius) {
     var fraction = Math.min(Math.max(celsius / 50, 0), 1);
     return (264 * (1 - fraction)).toFixed(1) + "%";
@@ -579,10 +574,8 @@
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
-  // --- Gauge status color (green = within optimal range, red = below/above) ---
-  // Same green/red pair used everywhere else in this dashboard for
-  // "good"/"bad" (sensor-connected LEDs, low-water alert), so a red gauge
-  // reads consistently with the rest of the UI.
+  // Gauge status color (green means within optimal range, red means below or above)
+  // Same green/red pair used everywhere else in this dashboard for "good"/"bad" 
   var GAUGE_COLOR_OPTIMAL      = "#0d6016";
   var GAUGE_COLOR_OUT_OF_RANGE = "#ba1a1a";
   var GAUGE_SHADOW_OPTIMAL      = "drop-shadow(0 0 12px rgba(13,96,22,0.25))";
@@ -594,8 +587,7 @@
     arcEl.style.filter  = inRange ? GAUGE_SHADOW_OPTIMAL : GAUGE_SHADOW_OUT_OF_RANGE;
   }
 
-  // Same idea as setGaugeStatusColor() above, but for the plain bordered
-  // tiles on the idle overview slide instead of an SVG gauge arc.
+  // Same idea as setGaugeStatusColor(), but for the plain bordered tiles on the idle overview slide
   function setIdleTileStatus(tileEl, inRange) {
     if (!tileEl) return;
     tileEl.style.borderColor = inRange ? GAUGE_COLOR_OPTIMAL : GAUGE_COLOR_OUT_OF_RANGE;
@@ -604,10 +596,8 @@
       : "0 0 16px rgba(186,26,26,0.25)";
   }
 
-  // A min/max that hasn't been configured yet (null) doesn't count against
-  // the reading -- same "None disables the check" convention the backend
-  // control loop uses for unset thresholds, rather than flashing every
-  // gauge red before Settings has ever been saved.
+  // If the reading is null/undefined/NaN, treat it as "in range" 
+  // so that the gauge doesn't flash red while waiting for the first reading.
   function isWithinRange(value, min, max) {
     if (value === null || value === undefined || isNaN(value)) return true;
     if (min !== null && min !== undefined && !isNaN(min) && value < min) return false;
@@ -615,26 +605,21 @@
     return true;
   }
 
-  // --- Water level → fill height ----------------------------------------
   var WATER_HEIGHTS = { OK: "65%", FULL: "95%", LOW: "10%" };
 
-  // Optimal-range thresholds for gauge coloring (see isWithinRange() /
-  // setGaugeStatusColor() above). null = not configured yet -- the gauge
-  // stays uncolored/neutral until settings actually load, instead of
+  // the gauge stays uncolored/neutral until settings actually load, instead of
   // flashing red against a placeholder range.
   //
   // tempRangeMin/Max are kept separate from SETPOINT_MIN/SETPOINT_MAX
-  // (declared further down): SETPOINT_MIN/MAX must stay numeric from the
-  // start because the setpoint +/- stepper clamps against them before
+  // (declared further down). SETPOINT_MIN/MAX must stay numeric from the
+  // start because the setpoint plus and minus stepper clamps against them before
   // settings has loaded, whereas the gauge coloring can safely wait.
-  // Both pairs are updated together whenever settings load or save.
   var humidityMin  = null;
   var humidityMax  = null;
   var co2Max       = null;
   var tempRangeMin = null;
   var tempRangeMax = null;
 
-  // --- DOM references ---------------------------------------------------
   var elValTemp     = document.getElementById("val-temp");
   var elValCo2      = document.getElementById("val-co2");
   var elValHumidity = document.getElementById("val-humidity");
@@ -647,9 +632,6 @@
   var elWaterBadge  = document.getElementById("water-warning-badge");
   var elWaterCloseBtn = document.getElementById("water-modal-close-btn");
 
-  // --- Idle overview slide (see class docstring-equivalent comment
-  // near the carousel script below) -- mirrors the same temp/humidity/
-  // co2/water readings into larger tiles, plus a live warnings list.
   var elIdleValTemp     = document.getElementById("idle-val-temp");
   var elIdleValHumidity = document.getElementById("idle-val-humidity");
   var elIdleValCo2      = document.getElementById("idle-val-co2");
@@ -658,17 +640,12 @@
   var elIdleTileCo2      = document.getElementById("idle-tile-co2");
   var elIdleWarningsList = document.getElementById("idle-warnings-list");
 
-  // Latest raw readings, kept around purely so renderWarnings() (and the
-  // idle tiles) have something to check against without re-parsing DOM
-  // text content back into numbers.
   var lastTemp = null;
   var lastHumidity = null;
   var lastCo2 = null;
   var lastWater = null;
 
-  // --- Sensor connection status (one LED per sensor) ---------------------
-  // Each gauge/reading has its own sensor, so each gets its own timeout —
-  // e.g. a dead humidity sensor shouldn't dim the temp or CO2 LEDs.
+  // Each gauge/reading has its own sensor, so each gets its own timeout
   var SENSOR_TIMEOUT_MS = 12000; // no fresh reading within this window = treat as dead/disconnected
 
   var sensorLeds = {
@@ -688,11 +665,7 @@
     renderWarnings();
   }
 
-  // Blanks out a gauge's displayed value/arc when its sensor is marked
-  // disconnected. Without this, the "28", "450", "65" baked into the HTML
-  // as placeholder demo numbers just sit there forever looking like real
-  // readings even though nothing is actually connected -- only the LED
-  // was reflecting reality before this.
+  // Blanks out a gauge's displayed value/arc when its sensor is marked disconnected.
   function clearGaugeDisplay(key) {
     switch (key) {
       case "temp":
@@ -721,15 +694,14 @@
         lastWater = null;
         setWaterWarning(false);
         break;
-      // "graph" mirrors the temp sensor's LED only; nothing else to clear.
+      // "graph" mirrors the temp sensor's LED only, so there is nothing else to clear.
     }
   }
 
-  // --- Warnings (idle overview slide) -------------------------------------
   // Pulls together every "something needs attention" condition already
-  // tracked elsewhere in this file -- out-of-range readings (same
+  // tracked elsewhere in this file, including out of range readings (same
   // isWithinRange() check the gauges use), a LOW water reservoir, and a
-  // sensor that's gone quiet past SENSOR_TIMEOUT_MS -- into one list.
+  // sensor that's gone quiet past SENSOR_TIMEOUT_MS, all combined into one list.
   // Called after every reading (applyData()) and every connect/disconnect
   // transition (setSensorLed()), so it's always current by the time
   // someone actually looks at the idle slide.
@@ -806,17 +778,12 @@
     });
   }, 2000);
 
-  // --- Low-water alert ----------------------------------------------------
   // Modal pops up + plays a sound the moment water goes LOW. Pressing the
-  // X dismisses the modal but NOT the underlying alert -- a small pulsing
-  // badge stays in the corner as an ongoing reminder (and can be clicked
-  // to bring the modal back) until a reading comes back "OK"/"FULL", at
-  // which point everything clears itself automatically and the dismissal
-  // resets so the next LOW event pops the modal again.
-  var waterWasLow          = false; // for edge-detecting a fresh LOW event
+  // X dismisses the modal but NOT the underlying alert
+  var waterWasLow          = false; // so a fresh LOW event can be detected as an edge
   var waterWarningDismissed = false;
-  var waterAlarmIntervalId  = null;  // setInterval id for the repeating alarm
-  var WATER_ALARM_INTERVAL_MS = 2500; // how often the alarm re-sounds while LOW (was 4000 -- shorter gap feels more urgent)
+  var waterAlarmIntervalId  = null;
+  var WATER_ALARM_INTERVAL_MS = 2500; // how often the alarm sounds again while LOW, kept short because it feels more urgent
   var audioCtx = null;
 
   function ensureAudioContext() {
@@ -827,9 +794,8 @@
     return audioCtx;
   }
 
-  // Most browsers block audio until the page has seen a user gesture, so
-  // this quietly "warms up" the AudioContext on the first click anywhere,
-  // well before an actual warning might need to play.
+  // "warms up" the AudioContext on the first user click, so that the first LOW water event 
+  // can play a sound immediately without waiting for another click.
   document.addEventListener("click", function unlockAudioOnce() {
     var ctx = ensureAudioContext();
     if (ctx && ctx.state === "suspended") ctx.resume();
@@ -842,14 +808,11 @@
       if (!ctx) return;
       if (ctx.state === "suspended") ctx.resume();
       var now = ctx.currentTime;
-      // Four sharp square-wave beeps, alternating between two pitches --
-      // a siren-like warble rather than two polite sine chimes. Square
-      // wave (vs. the old sine) is intentionally harsh/buzzy, which reads
-      // as an alarm rather than a notification sound.
+      // Four sharp square wave beeps, alternating between two pitches
       var BEEP_FREQS_HZ = [1046, 784, 1046, 784];
       var BEEP_DURATION_S = 0.15;
       var BEEP_GAP_S = 0.18;
-      var BEEP_PEAK_GAIN = 0.8; // was 0.3 -- much louder peak volume
+      var BEEP_PEAK_GAIN = 0.8;
       BEEP_FREQS_HZ.forEach(function (freq, i) {
         var offset = i * BEEP_GAP_S;
         var osc  = ctx.createOscillator();
@@ -857,7 +820,7 @@
         osc.type = "square";
         osc.frequency.value = freq;
         gain.gain.setValueAtTime(0.0001, now + offset);
-        // Faster attack (was 0.02s) for a sharper, more jarring onset.
+        // Faster attack for a sharper, more jarring onset.
         gain.gain.exponentialRampToValueAtTime(BEEP_PEAK_GAIN, now + offset + 0.01);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + BEEP_DURATION_S);
         osc.connect(gain);
@@ -870,11 +833,7 @@
     }
   }
 
-  // Keeps re-sounding the alert every WATER_ALARM_INTERVAL_MS for as long
-  // as water stays LOW -- an actual ongoing alarm, not a single beep you
-  // could miss. This runs independently of whether the modal has been
-  // dismissed: closing the popup declutters the screen, it doesn't mean
-  // the underlying low-water condition (or the noise about it) goes away.
+  // Keeps sounding the alert again every WATER_ALARM_INTERVAL_MS for as long as water stays LOW
   function startWaterAlarm() {
     if (waterAlarmIntervalId !== null) return; // already running
     playWaterWarningSound();
@@ -898,11 +857,10 @@
 
   function setWaterWarning(isLow) {
     if (isLow && !waterWasLow) {
-      // Rising edge: a fresh LOW event just started -- always show the
-      // modal again (even if a previous event had been dismissed).
+      // a fresh LOW event just started, so always show the modal again
       waterWarningDismissed = false;
     } else if (!isLow) {
-      // Cleared -- reset dismissal so the next LOW event starts fresh.
+      // reset dismissal so the next LOW event starts fresh.
       waterWarningDismissed = false;
     }
     waterWasLow = isLow;
@@ -928,7 +886,7 @@
     });
   }
 
-  // --- Update function --------------------------------------------------
+  // update function, called after every successful /api/data fetch.
   function applyData(data) {
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
@@ -964,15 +922,13 @@
       lastWater = data.water;
       setWaterWarning(data.water === "LOW");
     } else {
-      // No sensor reading -- don't keep a stale "low water" banner up if
-      // the probe drops out mid-alert.
+      // don't keep a stale "low water" banner up if the probe drops out in the middle of an alert.
       lastWater = null;
       setWaterWarning(false);
     }
     renderWarnings();
   }
 
-  // --- Fetch loop -------------------------------------------------------
   function poll() {
     fetch("/api/data")
       .then(function (response) {
@@ -989,9 +945,7 @@
   poll();
   setInterval(poll, 5000);
 
-  // =========================================================================
-  // SETTINGS — load from DB on open, save to DB on Save button
-  // =========================================================================
+  // settings, it load from DB on open and save to DB on Save button
   var setpoint     = 20;
   // Time of this page's last settings save. loadSettings() waits a few seconds
   // after one so a poll can't briefly put the old value back before the
@@ -1033,7 +987,6 @@
     });
   }
 
-  // Handle dropdown switch event to apply defaults automatically
   document.getElementById("species-select").addEventListener("change", function () {
     var chosen = this.value;
     if (SPECIES_PRESETS[chosen]) {
@@ -1054,7 +1007,7 @@
 
   // Applies a settings object from /api/settings to the UI + local state.
   // Used for the first load AND for every later poll, so a change made on
-  // another device (laptop <-> the Pi screen) shows up without a refresh.
+  // another device (laptop or the Pi screen) shows up without a refresh.
   function applySettings(s) {
     if (s.species) {
       document.getElementById("species-select").value = s.species;
@@ -1097,22 +1050,21 @@
 
   var lastSettingsSig = null;
   function loadSettings() {
-    // Don't overwrite fields while someone is editing in the settings modal;
+    // Don't overwrite fields while someone is editing in the settings modal and
     // lastSettingsSig isn't updated, so any change is applied once it closes.
     if (!document.getElementById("settings-modal").classList.contains("hidden")) return;
-    // Just saved from this page? Give the server a moment before re-reading.
+    // Just saved from this page? Give the server a moment before reading again.
     if (Date.now() - lastLocalSaveAt < 4000) return;
 
     fetch("/api/settings", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (s) {
         var sig = JSON.stringify(s);
-        if (sig === lastSettingsSig) return;          // nothing changed
+        if (sig === lastSettingsSig) return;
         var firstLoad = (lastSettingsSig === null);
         lastSettingsSig = sig;
         applySettings(s);
-        // Re-color the gauges against the new ranges right away instead of
-        // waiting for the next 5 s /api/data tick.
+        // Recolor the gauges against the new ranges right away
         if (!firstLoad && typeof poll === "function") poll();
       })
       .catch(function (err) {
@@ -1204,9 +1156,7 @@
     }
 
     // Humidity follows the same validation as temperature, but checked
-    // independently instead of being gated behind an early return -- that
-    // way an invalid Temp field can no longer hide a Humidity problem (or
-    // vice versa); both errors can show at the same time.
+    // independently instead of being gated behind an early return
     var rawHumMin = humMinInput.value.trim();
     var rawHumMax = humMaxInput.value.trim();
 
@@ -1238,9 +1188,7 @@
     humidityMin = humMin;
     humidityMax = humMax;
 
-    // Keep the gauge coloring threshold in sync with what's actually
-    // being saved, so a changed CO2 range takes effect on the gauge
-    // immediately rather than waiting for the next page load.
+    // Keep the gauge coloring threshold in sync with what's actually being saved
     var co2MaxVal = parseFloat(co2MaxInput.value);
     co2Max = isNaN(co2MaxVal) ? null : co2MaxVal;
 
@@ -1267,8 +1215,7 @@
       })
     }).then(function (res) {
       if (res.ok) { return; }
-      // The server validates before saving (e.g. min > max) -- tell the user
-      // instead of letting the modal close as if it had worked.
+      // The server validates before saving
       return res.json().catch(function () { return {}; }).then(function (body) {
         alert("Settings were NOT saved: " + (body.error || ("server returned " + res.status)));
       });
@@ -1280,9 +1227,6 @@
     document.getElementById("settings-modal").classList.add("hidden");
   });
 
-  // =========================================================================
-  // HISTORY
-  // =========================================================================
   var elGraphPoints = document.getElementById("graph-points");
   var tooltip = document.createElement("div");
   tooltip.id = "graph-tooltip";
@@ -1339,9 +1283,7 @@
     if (!points || points.length === 0) return;
 
     // X position comes from each point's real timestamp across a rolling
-    // 24h window ending "now", instead of its index in the array. That way
-    // a new 5-minute point lands at the right edge and older points slide
-    // left on every refresh, rather than every dot being re-spread evenly.
+    // 24h window ending "now", instead of its index in the array.
     var windowEnd   = Date.now();
     var windowStart = windowEnd - HISTORY_HOURS * 60 * 60 * 1000;
     function xPct(p) {
@@ -1417,14 +1359,11 @@
 
   var elGraphAxis = document.getElementById("graph-axis-labels");
 
-  // Labels the axis with one mark per hour (oldest -> now), each snapped
-  // to the top of the hour, spanning the full rolling 24-hour window.
-  // This only changes the axis ticks -- the plotted dots still come from
-  // the 5-minute-bucketed data pulled by loadHistory() below.
+  // Labels the axis with one mark per hour, each snapped to the top of the hour, spanning the full rolling 24 hour window.
   function updateGraphAxisLabels() {
     if (!elGraphAxis) return;
     var now = new Date();
-    now.setMinutes(0, 0, 0); // snap to the top of the current hour so every label lands on :00
+    now.setMinutes(0, 0, 0); // snap to the top of the current hour so every label lands on the hour
     var STEP_HOURS = 1;
     var STEPS = 24 / STEP_HOURS; // 25 labels total, 1 hour apart
     var html = "";
@@ -1435,10 +1374,8 @@
     elGraphAxis.innerHTML = html;
   }
 
-  // Pulls the last 24 hours of history (server aggregates it into one
-  // point every 5 minutes -- see HISTORY_BUCKET_SECONDS in app.py) and
-  // redraws the graph. Called once on load, then re-run on a timer so new
-  // 5-minute buckets show up without needing a page refresh.
+  // Pulls the last 24 hours of history and redraws the graph. Called once on load, then run again on a timer so new
+  // 5 minute buckets show up without needing a page refresh.
   var HISTORY_HOURS = 24; // rolling 24h window (declared before plotHistory runs)
   var historyReqId = 0;
   function loadHistory() {
@@ -1455,11 +1392,7 @@
       .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
   }
 
-  // Refresh right after each 5-minute bucket boundary (server buckets are
-  // aligned to unix-epoch multiples of 300 s) instead of 5 min after
-  // whenever the page happened to load, so each new point shows up as soon
-  // as its bucket starts. The small delay lets the first reading in the new
-  // bucket reach the DB (readings are written every 5 s).
+  // Refresh right after each 5 minute bucket boundary so the graph shows the new point as soon as it's available
   var HISTORY_BUCKET_MS   = 5 * 60 * 1000;
   var HISTORY_SETTLE_MS   = 10 * 1000;
   function scheduleHistoryRefresh() {
@@ -1476,8 +1409,8 @@
   loadHistory();
   scheduleHistoryRefresh();
 
-  // Browsers throttle/pause timers in background tabs, so catch up
-  // immediately when the user comes back to the page.
+  // Browsers throttle/pause on background tabs, so the graph can freeze if the user switches away for a while. 
+  // This event listener refreshes the graph when the user returns to the tab, so they see the latest data
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) {
       updateGraphAxisLabels();
@@ -1498,14 +1431,11 @@
     } else {
       graphCard.className = graphCard.dataset.origClass;
     }
-    // Axis labels are only legible with the extra room fullscreen gives --
-    // keep them hidden while the graph is minimized to its normal card size.
+    // Axis labels are only legible on the fullscreen mode, 
+    // keeps them hidden while the graph is minimized
     if (elGraphAxis) elGraphAxis.classList.toggle("hidden", !graphExpanded);
   });
 
-  // =========================================================================
-  // PULSE SENSORS
-  // =========================================================================
   var eggGrid = document.getElementById("egg-grid");
   var idleEggGrid = document.getElementById("idle-egg-grid");
 
@@ -1548,10 +1478,8 @@
     if (idleEggGrid) idleEggGrid.innerHTML = buildEggHtml(sensors, true);
   }
 
-  // The server sends a running heartbeat count per egg (beat_seq). A beat is
-  // "new" when that count differs from what THIS page saw last poll, so every
-  // open dashboard flashes, not just whichever polled first. The very first
-  // poll only records a baseline (no flash for beats that happened earlier).
+  // The server sends a running heartbeat count per egg (beat_seq). 
+  // allows the egg icon to pulse briefly on each new beat, even if the BPM value hasn't changed yet.
   var lastBeatSeq = {};
   function markNewBeats(sensors) {
     sensors.forEach(function (s) {
@@ -1583,9 +1511,9 @@
 (function () {
   "use strict";
 
-  // Drives the swipeable carousel used on small (RPi-panel-sized) screens.
-  // At the lg breakpoint the CSS switches back to the original static
-  // grid and this just becomes a no-op (dots are hidden via lg:hidden).
+  // allows the user to click on the dots or prev/next buttons to scroll the carousel, 
+  // and keeps the dots in sync with the current panel as the user scrolls. Also allows
+  //the carousel to automatically switch to the "idle" slide after a period of inactivity
   var carousel = document.getElementById("main-carousel");
   var dots = Array.prototype.slice.call(document.querySelectorAll(".slide-dot"));
   if (!carousel || dots.length === 0) return;
@@ -1652,17 +1580,7 @@
     });
   }
 
-  // --- Idle overview auto-show --------------------------------------
-  // After IDLE_TIMEOUT_MS with no touch/click/scroll/key activity
-  // anywhere on the page, jump to the combined "overview" slide (temp/
-  // humidity/CO2 + egg heartbeat + warnings, all at a glance) so a
-  // screen left unattended still shows something useful instead of
-  // whatever slide it happened to be sitting on. Any activity resets
-  // the clock; this only fires once per idle period (idleTriggered
-  // guards against re-scrolling to it every tick while still idle),
-  // and nothing forces the user back to their previous slide once
-  // they interact again -- they can swipe/tap a dot away from the
-  // overview slide same as any other.
+  // detects user inactivity and automatically switches to the "idle" slide after a timeout
   var IDLE_TIMEOUT_MS = 60000;
   var lastInteractionAt = Date.now();
   var idleTriggered = false;
@@ -1688,26 +1606,6 @@
   }
 
   setActiveDot(0);
-})();
-</script>
-
-<!-- TEMPORARY DEBUG READOUT -- delete once we know the real panel size.
-     Shows the live viewport/screen dimensions in the corner so we can
-     read them off a photo instead of guessing what the 5" panel
-     actually renders at. -->
-<div id="debug-viewport-size" style="position:fixed;bottom:4px;left:4px;z-index:9999;background:rgba(0,0,0,0.8);color:#0f0;font-family:monospace;font-size:14px;padding:4px 8px;border-radius:4px;pointer-events:none;white-space:nowrap;"></div>
-<script>
-(function () {
-  var el = document.getElementById("debug-viewport-size");
-  function update() {
-    if (!el) return;
-    el.textContent =
-      "viewport " + window.innerWidth + "x" + window.innerHeight +
-      "  screen " + window.screen.width + "x" + window.screen.height +
-      "  dpr " + window.devicePixelRatio;
-  }
-  update();
-  window.addEventListener("resize", update);
 })();
 </script>
 </body></html>

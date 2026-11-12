@@ -9,10 +9,7 @@ import threading
 import time
 
 import adafruit_dht
-try:
-    import numpy as np
-except ImportError:   # spectral detection needs numpy: pip install numpy
-    np = None
+import numpy as np
 import RPi.GPIO as GPIO
 import board
 import busio
@@ -40,14 +37,11 @@ IBI_HISTORY_LEN     = 8
 IBI_OUTLIER_FRAC    = 0.30
 MIN_BEATS_FOR_BPM   = 3
 TARGET_DC_THRESHOLD = 20000
-# "Present" must scale with LED power: reflected IR is roughly proportional to LED amplitude, so
-# compare IR counts PER LED STEP. Measured at the default LED (0x1F = 31): empty sensors read
-# ~100-365 counts/step (464 worst case), objects ~1290-2850 once the AGC settled; 700 sits between.
+# reflected IR is roughly proportional to LED amplitude, so compare IR counts PER LED STEP. 
 PRESENT_COUNTS_PER_LED_STEP = 700
 MIN_PERFUSION_INDEX = 0.05
 
-# After a target has been gone this long, restore the LEDs to their power-on amplitude; otherwise
-# an empty sensor sees enough reflected IR off its own cover to look "present".
+# After a target has been gone this long, restore the LEDs to their amplitude at power on to avoid wasting power on a dead sensor.
 LED_RESET_AFTER_ABSENT_S = 1.0
 
 RED_LED_AMPLITUDE_DEFAULT = 0x1F
@@ -55,17 +49,16 @@ IR_LED_AMPLITUDE_DEFAULT  = 0x1F
 LED_AMPLITUDE_MIN         = 0x04
 LED_AMPLITUDE_MAX         = 0xFF
 # A reflected egg pulse is tiny (<~5 counts at 86k vs ~52 counts of noise), so the LEDs run bright.
-# 18-bit full scale is 262143, so 170k +/- 20k leaves headroom. Revert to 100000/15000 if IR pins at 262143.
+# The 18 bit full scale is 262143, so 170k plus or minus 20k leaves headroom. Revert to 100000/15000 if IR pins at 262143.
 AGC_TARGET_DC    = 170000
 AGC_DC_DEADBAND  = 20000
 AGC_STEP         = 4
 AGC_INTERVAL_SEC = 1.0
 
-# Heartbeat calibration. In a 1 h, 8-channel log, empty-sensor IR at the default LED current sat
+# Heartbeat calibration. In a 1 h log with 8 channels, empty sensor IR at the default LED current sat
 # between ~1.7k and ~11.3k counts (14.4k when disturbed), so TARGET_DC_THRESHOLD = 20000 clears it.
-# Once something was placed on a sensor the AGC drove IR to ~100-113k for every object, live egg or
-# not, so DC level can't tell a heartbeat from a dead object; only pulse amplitude / perfusion index
-# can. calibrate_heartbeat() measures those live and saves them to HEARTBEAT_CALIBRATION_FILE.
+# Once something was placed on a sensor the AGC drove IR to about 100k to 113k for every object, live egg or
+# not, so DC level can't tell a heartbeat from a dead object.
 HEARTBEAT_CALIBRATION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "heartbeat_calibration.json"
 )
@@ -109,21 +102,21 @@ def _percentile(values, pct):
     return v[min(len(v) - 1, int(len(v) * pct / 100.0))]
 
 
-# Seconds between sweeps over the 8 sensors; must stay well under the FIFO's 32-sample depth / HB_FS
+# Seconds between sweeps over the 8 sensors. This must stay well under the FIFO's depth of 32 samples divided by HB_FS
 # (32 / 25 = 1.28 s). Polling too slowly overflows the FIFO and the spectral detector sees its own
 # polling as a ~60 BPM "heartbeat".
 HEARTBEAT_POLL_INTERVAL = 0.5
 
-# Heartbeat sensors are hot-pluggable: the poll loop mounts unmounted ones as soon as they answer.
-HEARTBEAT_RESCAN_INTERVAL_S = 50.0  # how often to look for unmounted sensors
+# Heartbeat sensors can be plugged in at any time, and the poll loop mounts unmounted ones as soon as they answer.
+HEARTBEAT_RESCAN_INTERVAL_S = 50.0
 # A mounted sensor with no successful read for this long is unmounted (dropped from the dashboard
 # and egg count) until the rescan finds it again.
 HEARTBEAT_DROP_AFTER_S      = 5.0
 
-# The SCD40 may not be ready as soon as the I2C bus comes up; a few spaced-out attempts at startup
+# The SCD40 may not be ready as soon as the I2C bus comes up, so a few spaced out attempts at startup
 # ride out a boot hiccup.
-SCD40_INIT_MAX_ATTEMPTS  = 3     # total attempts before giving up at startup
-SCD40_INIT_RETRY_DELAY_S = 1.0   # gap between attempts
+SCD40_INIT_MAX_ATTEMPTS  = 3
+SCD40_INIT_RETRY_DELAY_S = 1.0
 
 # If startup still fails, get_co2() retries every this many seconds (see _maybe_reinit_scd40()),
 # so CO2 can recover without restarting the app.
@@ -134,30 +127,30 @@ SCD40_FAILS_BEFORE_RESET = 3
 # keep serving the last good value for this long before reporting None.
 SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interval
 
-# When True, prints a per-egg diagnostic line (raw IR, DC baseline, amplitude, flags, LED power)
+# When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
 # and a line on every confirmed beat.
 DEBUG_HEARTBEAT        = False
-DEBUG_LOG_INTERVAL_SEC = 1.0   # how often to print the snapshot line, per egg
+DEBUG_LOG_INTERVAL_SEC = 1.0
 
 
-# Spectral egg-heartbeat detector. The egg signal is far below the ~52-count noise, so peak detection
-# can't work; instead the last HB_WINDOW_S of samples is Fourier-analysed for ONE narrow peak in the
-# 60-330 BPM band that beats the noise floor by HB_SNR_THRESHOLD (noise-only peaks reached ~2.4-3x the
+# Spectral egg heartbeat detector. The egg signal is far below the noise of about 52 counts, so peak detection
+# can't work. Instead the last HB_WINDOW_S of samples is analysed with a Fourier transform for ONE narrow peak in the
+# band from 60 to 330 BPM that beats the noise floor by HB_SNR_THRESHOLD (peaks from noise alone reached about 2.4 to 3x the
 # median). Watch "snr" on /api/pulse to tune it.
 HB_FS             = float(package_max30105.SAMPLE_RATE_HZ)   # effective FIFO rate (ADC 100/s averaged by SAMPLE_AVERAGE)
 HB_WINDOW_S       = 60.0    # analysis window (longer = can find weaker pulses, reacts slower)
 HB_MIN_FILL_S     = 30.0    # first analysis once this much data is buffered
 HB_ANALYZE_EVERY_S = 3.0
-# BPM accuracy correction: the MAX30105 sample clock is only accurate to a few percent, so every BPM
+# BPM accuracy correction. The MAX30105 sample clock is only accurate to a few percent, so every BPM
 # is off by the same factor. finger_calibration.py prints the value to put here (1.000 = no correction).
 HB_BPM_SCALE      = 1.000
 HB_MIN_BPM        = 60.0
 HB_MAX_BPM        = 330.0
 HB_SNR_THRESHOLD  = 4.5     # peak amplitude / median band amplitude
-HB_LOCK_TOLERANCE = 0.06    # successive peaks must agree within 6%
+HB_LOCK_TOLERANCE = 0.06
 HB_CONFIRM_HITS   = 3       # consecutive agreeing windows to report a BPM
 HB_LOSE_AFTER     = 3       # consecutive failed windows before dropping it
-HB_MAX_GAP_SAMPLES = int(5 * HB_FS)   # FIFO-overflow gaps up to 5 s are bridged by interpolation
+HB_MAX_GAP_SAMPLES = int(5 * HB_FS)   # FIFO overflow gaps up to 5 s are bridged by interpolation
 
 
 class SpectralHeartbeatDetector:
@@ -170,9 +163,9 @@ class SpectralHeartbeatDetector:
         self.cand = None
         self.hits = 0
         self.misses = 0
-        self.bpm = None          # confirmed BPM, or None
-        self.snr = 0.0           # latest peak / noise ratio
-        self.peak_bpm = None     # latest strongest peak (even if unconfirmed)
+        self.bpm = None
+        self.snr = 0.0
+        self.peak_bpm = None
         self.phase = 0.0
         self.last_t = None
         self.last_read = None
@@ -224,7 +217,7 @@ class SpectralHeartbeatDetector:
     def analyze(self):
         self.since = 0
         x = np.asarray(self.buf, dtype=float)
-        k = int(HB_FS)                                # 1 s moving-average high-pass
+        k = int(HB_FS)                                # 1 s moving average high pass
         x = x - np.convolve(x, np.ones(k) / k, mode="same")
         w = np.hanning(len(x))
         a = np.abs(np.fft.rfft(x * w)) * 2.0 / w.sum()
@@ -366,38 +359,38 @@ class Sensor:
     NUM_EGGS = 8
     ONE_WIRE_BASE_DIR = "/sys/bus/w1/devices/"
 
-    # HC-SR04 on an upside-down 900 ml bottle: the sensor sits on the bottle's base facing down at the water,
+    # HC SR04 on an upside down 900 ml bottle. The sensor sits on the bottle's base facing down at the water,
     # so a SHORT distance = FULL and a LONG one = EMPTY. ECHO outputs 5V and MUST be stepped down (e.g. a
-    # 1k/2k divider) before the Pi; its GPIOs aren't 5V tolerant.
+    # 1k/2k divider) before the Pi, since its GPIOs aren't 5V tolerant.
     TRIG_PIN = 23
     ECHO_PIN = 24
 
     SPEED_OF_SOUND_CM_S = 34300.0   # ~343 m/s at room temperature
-    ECHO_TIMEOUT_S       = 0.03     # ~4m round trip is HC-SR04's rated max range
+    ECHO_TIMEOUT_S       = 0.03     # ~4m round trip is the HC SR04 rated max range
     TRIGGER_PULSE_S      = 0.00001  # 10us trigger pulse per datasheet
 
     WATER_TANK_CAPACITY_ML = 900.0
 
-    # Calibration: (distance_cm from sensor to water surface, volume_ml) pairs, any order. The bottle is not
+    # Calibration data as (distance_cm from sensor to water surface, volume_ml) pairs in any order. The bottle is not
     # a straight tube, so a table beats one line. Measure by pouring known amounts (0, 100, 300, ... 900 ml)
     # and noting the distance from /api/water/debug. Keep the full end >= ~2.5 cm from the sensor (it
-    # can't measure closer than ~2 cm). Measured: empty = 10.05 cm; the full end is still an estimate.
+    # can't measure closer than ~2 cm). Measured empty is 10.05 cm and the full end is still an estimate.
     WATER_CALIBRATION = [
         (3.6,  900.0),
         (10.0,   0.0),
     ]
 
-    # Thresholds in ml for get_water() (0 = LOW, 1 = OK, 2 = FULL); no hysteresis here, since
+    # Thresholds in ml for get_water() (0 = LOW, 1 = OK, 2 = FULL). There is no hysteresis here, since
     # control.py's throttling handles repeat triggers.
     WATER_LOW_ML  = 150.0
     WATER_FULL_ML = 850.0
 
-    # Each reading takes the MEDIAN of this many pings (the narrow bottle gives stray echoes);
-    # the HC-SR04 needs ~60 ms between pings.
+    # Each reading takes the MEDIAN of this many pings (the narrow bottle gives stray echoes) and
+    # the HC SR04 needs ~60 ms between pings.
     WATER_SAMPLES    = 5
     WATER_PING_GAP_S = 0.07
 
-    # Echoes closer than this are in the HC-SR04's blind zone and are treated as FULL.
+    # Echoes closer than this are in the HC SR04's blind zone and are treated as FULL.
     WATER_MIN_VALID_CM = 2.0
 
     def __init__(self):
@@ -405,24 +398,23 @@ class Sensor:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
 
-        # One lock per physical sensor: the DHT22 and HC-SR04 are bit-banged GPIO timing loops that corrupt
+        # One lock per physical sensor, because the DHT22 and HC SR04 are bit banged GPIO timing loops that corrupt
         # each other if two threads hit them at once, and app.py and control.py both read them.
         self._dht_lock      = threading.Lock()
         self._onewire_lock  = threading.Lock()
-        self._onewire_fail_since = None   # time the current failure streak began
+        self._onewire_fail_since = None
         self._last_onewire_reset = 0.0
         self._water_lock    = threading.Lock()
 
         # The DHT22 is powered through an IRLZ44N so it can be rebooted by cutting power (see
-        # _power_cycle_dht()); power it up and let it boot before creating the driver.
+        # _power_cycle_dht()). Power it up and let it boot before creating the driver.
         GPIO.setup(self.DHT22_POWER_PIN, GPIO.OUT, initial=GPIO.HIGH)
         time.sleep(self.DHT_POWER_ON_SETTLE_S)
         self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
-        # Last good DHT22 reading: _dht_loop updates it and get_humidity() serves it.
+        # Last good DHT22 reading, which _dht_loop updates and get_humidity() serves.
         self._dht_cache_lock    = threading.Lock()
         self._last_humidity     = None
         self._last_humidity_ts  = 0.0
-        # Auto-recovery bookkeeping (see _power_cycle_dht()).
         self._dht_consecutive_fails   = 0
         self._last_dht_err_log_ts     = 0.0
         self._last_dht_power_cycle_ts = 0.0
@@ -455,7 +447,7 @@ class Sensor:
         self._last_scd40_reinit_attempt = time.time()
 
         self.heartbeat_sensors = [None] * self.NUM_EGGS
-        self._mux = None  # created lazily by _get_mux(); kept so rescans reuse it
+        self._mux = None  # created lazily by _get_mux() and kept so rescans reuse it
         if self.i2c is not None:
             self._setup_multiplexed_heartbeats()
         else:
@@ -472,9 +464,9 @@ class Sensor:
                      "poll_hz": None, "overflows": 0, "gap_filled_pct": 0.0}
             for egg_id in range(self.NUM_EGGS)
         }
-        # Per-egg one-shot "beat since last read" flags, consumed by get_and_clear_beat_flags().
+        # One shot "beat since last read" flag for each egg, consumed by get_and_clear_beat_flags().
         self._beat_flags = [False] * self.NUM_EGGS
-        # Per-egg running beat count; reading it consumes nothing, so any number of dashboards can poll it.
+        # Running beat count for each egg. Reading it consumes nothing, so any number of dashboards can poll it.
         self._beat_counts = [0] * self.NUM_EGGS
 
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
@@ -483,15 +475,13 @@ class Sensor:
         self._hb_absent_since = [None for _ in range(self.NUM_EGGS)]
         self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
 
-        # Hot-plug bookkeeping (see _rescan_heartbeat_sensors / the poll loop)
         self._hb_last_ok     = [time.time() for _ in range(self.NUM_EGGS)]
         self._hb_fail_logged = [False for _ in range(self.NUM_EGGS)]
         self._last_hb_rescan = time.time()
 
-        # Calibration capture state (see calibrate_heartbeat()).
         self._cal_active  = False
-        self._cal_samples = {}   # egg_id -> [(amplitude, perfusion_index), ...] while present
-        self._cal_polls   = {}   # egg_id -> total samples seen in the window
+        self._cal_samples = {}   # egg_id maps to [(amplitude, perfusion_index), ...] while present
+        self._cal_polls   = {}   # egg_id maps to total samples seen in the window
         self._cal_lock    = threading.Lock()
         self.calibration_status = {"state": "idle"}
 
@@ -501,7 +491,6 @@ class Sensor:
         )
         self._heartbeat_thread.start()
 
-        # Water level: TRIG is pulsed to fire a ping and ECHO is timed to get the distance; read live in get_water().
         self._water_sensor_ready = False
         try:
             GPIO.setup(self.TRIG_PIN, GPIO.OUT)
@@ -644,7 +633,6 @@ class Sensor:
         while not self._heartbeat_stop.is_set():
             now = time.time()
 
-            # Keep looking for sensors that aren't mounted (hot-plug).
             if now - self._last_hb_rescan >= HEARTBEAT_RESCAN_INTERVAL_S:
                 self._last_hb_rescan = now
                 try:
@@ -668,7 +656,6 @@ class Sensor:
                             "Heartbeat sensor read failed for egg #%d: %s", egg_id, exc
                         )
                     if now - self._hb_last_ok[egg_id] >= HEARTBEAT_DROP_AFTER_S:
-                        # Silent too long: unmount it; the rescan re-mounts it when it answers.
                         logger.error(
                             "Heartbeat sensor for egg #%d stopped responding -- "
                             "unmounting it; will keep scanning for it", egg_id
@@ -682,19 +669,19 @@ class Sensor:
                     self._hb_fail_logged[egg_id] = False
                     logger.info("Heartbeat sensor for egg #%d is responding again", egg_id)
 
-                # Guard the whole per-egg body: an uncaught exception here would silently kill the daemon thread
+                # Guard the whole body for each egg, because an uncaught exception here would silently kill the daemon thread
                 # and stop polling for every egg.
                 try:
                     if not samples:
                         continue
                     ir_raw = samples[-1]
                     if ir_raw == 0:
-                        # 0 means "no new FIFO sample", not an IR reading; feeding it to the detector reset it every cycle
+                        # 0 means "no new FIFO sample" and is not an IR reading. Feeding it to the detector reset it every cycle
                         # and stopped the AGC ramp. Skip this egg until the next poll.
                         continue
 
                     detector = self._pulse_detectors[egg_id]
-                    # The peak detector still tracks DC level for presence and the AGC; its beat/BPM output is unused.
+                    # The peak detector still tracks DC level for presence and the AGC, but its beat/BPM output is unused.
                     detector.present_threshold = max(
                         TARGET_DC_THRESHOLD,
                         PRESENT_COUNTS_PER_LED_STEP * self._ir_amps[egg_id],
@@ -719,7 +706,7 @@ class Sensor:
                     if self._cal_active:
                         self._record_calibration_sample(egg_id, present, detector)
 
-                    # Target gone: after a short debounce, restore default LED power so an empty sensor doesn't read as present.
+                    # When the target is gone, after a short debounce restore default LED power so an empty sensor doesn't read as present.
                     if present:
                         self._hb_absent_since[egg_id] = None
                     else:
@@ -762,8 +749,8 @@ class Sensor:
                             self._beat_counts[egg_id] += max(1, n_beats)
 
                     if beat:
-                        # Fires once per confirmed heartbeat (~2.5 lines/s per egg), so DEBUG, not INFO:
-                        # at INFO it was >1M lines/day of small writes to the SD card.
+                        # Fires once per confirmed heartbeat (~2.5 lines/s per egg), so DEBUG and not INFO.
+                        # At INFO it was >1M lines/day of small writes to the SD card.
                         logger.debug(
                             "[heartbeat] egg #%d BEAT  ir=%d  dc=%.0f  "
                             "amplitude=%.0f  bpm=%s",
@@ -787,7 +774,6 @@ class Sensor:
                             self._ir_amps[egg_id],
                         )
 
-                    # AGC
                     if (
                         now - self._last_agc[egg_id] >= AGC_INTERVAL_SEC
                         and detector.dc is not None
@@ -828,10 +814,10 @@ class Sensor:
                                     )
                             except AttributeError:
                                 # Some max30105 driver versions don't expose
-                                # these setters -- AGC just becomes a no-op.
+                                # these setters, so AGC just becomes a no op.
                                 pass
                             except Exception:
-                                # An uncaught I2C error here once killed the whole heartbeat thread; log it and retry next AGC_INTERVAL_SEC.
+                                # An uncaught I2C error here once killed the whole heartbeat thread, so log it and retry next AGC_INTERVAL_SEC.
                                 logger.exception(
                                     "Failed to update LED amplitude for egg #%d", egg_id
                                 )
@@ -843,27 +829,27 @@ class Sensor:
 
             time.sleep(HEARTBEAT_POLL_INTERVAL)
 
-    # DHT22 data pin: GPIO27 (header pin 13), board.D27.
+    # DHT22 data pin is GPIO27 (header pin 13), board.D27.
     DHT22_PIN = board.D27
 
-    # DHT22 power switch: GPIO6 (pin 31) -> 220 ohm -> IRLZ44N gate, with a 10k pull-down so the sensor
-    # stays off during boot/shutdown. Low-side switch: 3.3V -> DHT22 VCC, DHT22 GND -> IRLZ44N drain,
-    # source -> Pi GND (data pin and its 4.7k-10k pull-up unchanged). GPIO HIGH = powered.
+    # DHT22 power switch. GPIO6 (pin 31) goes through a 220 ohm resistor to the IRLZ44N gate, with a 10k pull down so the sensor
+    # stays off during boot/shutdown. It is a low side switch with 3.3V going to DHT22 VCC, DHT22 GND going to the IRLZ44N drain,
+    # and the source going to Pi GND (data pin and its pull up of 4.7k to 10k unchanged). GPIO HIGH = powered.
     DHT22_POWER_PIN = 6
 
-    DHT_POLL_INTERVAL_S = 30   # how often the DHT22 is read
+    DHT_POLL_INTERVAL_S = 30
     # Keep serving the last good humidity this long so a few bad reads or a power cycle don't drop it to None.
     DHT_MAX_STALE_S = 150
-    # This many failed polls in a row (3 x 30 s) = sensor wedged: reboot it through the MOSFET.
+    # This many failed polls in a row (3 x 30 s) means the sensor is wedged, so reboot it through the MOSFET.
     # A single checksum error is normal and does not count.
     DHT_FAILS_BEFORE_POWER_CYCLE = 3
     # DHT22 reads often fail on timing alone, so each poll tries DHT_READ_ATTEMPTS times, DHT_RETRY_GAP_S
-    # apart (it needs >= 2 s between reads); only an all-attempts failure counts toward the power-cycle logic.
+    # apart (it needs at least 2 s between reads). Only a failure of all attempts counts toward the power cycle logic.
     DHT_READ_ATTEMPTS = 5
     DHT_RETRY_GAP_S   = 2.5
     DHT_POWER_OFF_S = 2.0              # how long power is cut (lets VCC fully collapse)
-    DHT_POWER_ON_SETTLE_S = 2.0        # boot time after power returns, before reading
-    DHT_POWER_CYCLE_MIN_INTERVAL_S = 60  # never reboot more often than this
+    DHT_POWER_ON_SETTLE_S = 2.0
+    DHT_POWER_CYCLE_MIN_INTERVAL_S = 60
 
     def _power_cycle_dht(self):
         """
@@ -915,7 +901,7 @@ class Sensor:
                 if humidity is not None:
                     return humidity
             except RuntimeError as exc:
-                # Normal now and then; logged at most every 30 s.
+                # Normal now and then, so logged at most every 30 s.
                 if (attempt == self.DHT_READ_ATTEMPTS - 1
                         and time.time() - self._last_dht_err_log_ts >= 30):
                     self._last_dht_err_log_ts = time.time()
@@ -957,16 +943,16 @@ class Sensor:
                 return self._last_humidity
         return None
 
-    # A DS18B20 read can fail its CRC or return 85.0 (power-on-reset value) after a power dip or noise,
+    # A DS18B20 read can fail its CRC or return 85.0 (the power on reset value) after a power dip or noise,
     # so retry and reject impossible values.
     ONEWIRE_READ_ATTEMPTS = 3
     ONEWIRE_RETRY_GAP_S = 0.2
     ONEWIRE_POWER_ON_RESET_C = 85.0
     ONEWIRE_VALID_MIN_C = -40.0
     ONEWIRE_VALID_MAX_C = 80.0
-        # No valid DS18B20 reading for this long = bus wedged: reload the 1-Wire kernel modules.
+        # No valid DS18B20 reading for this long means the bus is wedged, so reload the 1 Wire kernel modules.
     ONEWIRE_FAIL_S_BEFORE_RESET = 30.0
-    ONEWIRE_RESET_INTERVAL_S    = 120.0   # don't reload more often than this
+    ONEWIRE_RESET_INTERVAL_S    = 120.0
 
     def get_temperature(self):
         """DS18B20 temperature in C, or None. If there has been no valid reading for
@@ -1006,7 +992,7 @@ class Sensor:
                 with self._onewire_lock:
                     device_folders = glob.glob(self.ONE_WIRE_BASE_DIR + "28*")
                     if not device_folders:
-                        return None   # not detected at all; retrying won't help
+                        return None   # not detected at all so retrying won't help
                     with open(device_folders[0] + "/w1_slave", "r") as f:
                         lines = f.readlines()
 
@@ -1416,7 +1402,7 @@ class Sensor:
         except Exception:
             logger.exception("Failed to release DHT22")
         try:
-            GPIO.output(self.DHT22_POWER_PIN, GPIO.LOW)   # power the DHT22 down
+            GPIO.output(self.DHT22_POWER_PIN, GPIO.LOW)
             GPIO.cleanup(self.DHT22_POWER_PIN)
         except Exception:
             logger.exception("Failed to release DHT22 power pin")

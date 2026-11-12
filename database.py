@@ -12,15 +12,12 @@ import sys
 
 from loguru import logger
 
-# Same database file as app.py (override with the INCUBATOR_DB environment variable).
 DB_FILE = os.environ.get(
     "INCUBATOR_DB",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "incubator.db"),
 )
 
-
 def init_db():
-    """Creates the log table if it doesn't exist."""
     with sqlite3.connect(DB_FILE) as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS incubator_logs
@@ -30,10 +27,7 @@ def init_db():
                 log_message TEXT)"""
         )
 
-
 def db_logger_sink(message):
-    """Loguru sink: writes each record to SQLite (one short-lived connection per
-    message, which plays nicely with enqueue=True's background thread)."""
     record = message.record
     try:
         with sqlite3.connect(DB_FILE, timeout=10) as conn:
@@ -45,8 +39,8 @@ def db_logger_sink(message):
         print(f"Failed to write log to database: {exc}", file=sys.stderr)
 
 
+#Console sink + SQLite sink. Safe to call once at startup
 def setup_db_logging(console_level="INFO", db_level="INFO"):
-    """Console sink + SQLite sink. Safe to call once at startup."""
     init_db()
     logger.remove()
     logger.add(
@@ -56,7 +50,6 @@ def setup_db_logging(console_level="INFO", db_level="INFO"):
     )
     logger.add(db_logger_sink, level=db_level, enqueue=True)
     return logger
-
 
 if __name__ == "__main__":
     log = setup_db_logging()
