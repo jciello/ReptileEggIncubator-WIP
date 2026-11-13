@@ -380,9 +380,13 @@ class Sensor:
         (10.0,   0.0),
     ]
 
-    # Thresholds in ml for get_water() (0 = LOW, 1 = OK, 2 = FULL). There is no hysteresis here, since
-    # control.py's throttling handles repeat triggers.
-    WATER_LOW_ML  = 150.0
+    # get_water() levels (0 = LOW, 1 = OK, 2 = FULL). There is no hysteresis here, since control.py's
+    # throttling handles repeat triggers.
+    # LOW is decided by DISTANCE: the sensor faces down at the water, so the surface getting farther away means
+    # less water. At or beyond WATER_LOW_CM the level reads LOW (warning), and it keeps reading LOW for every
+    # farther distance. Set it to the distance you calibrated as "low", e.g. 10.0.
+    WATER_LOW_CM  = 10.0
+    # FULL is still decided by volume.
     WATER_FULL_ML = 850.0
 
     # Each reading takes the MEDIAN of this many pings (the narrow bottle gives stray echoes) and
@@ -1341,19 +1345,33 @@ class Sensor:
             return self.WATER_TANK_CAPACITY_ML
         return self._water_distance_to_ml(distance_cm)
 
-    def get_water(self):
-        """
-        Water level of the inverted bottle: 0 (LOW) if volume <= WATER_LOW_ML, 2 (FULL) if >= WATER_FULL_ML,
-        1 (OK) otherwise, or None if the pins are not set up or no echo came back.
-        """
-        ml = self.get_water_ml()
-        if ml is None:
-            return None
-        if ml <= self.WATER_LOW_ML:
+    def _classify_water(self, distance_cm):
+        """0 (LOW) if the surface is at or beyond WATER_LOW_CM, 2 (FULL) if >= WATER_FULL_ML, else 1 (OK)."""
+        if distance_cm >= self.WATER_LOW_CM:
             return 0
-        if ml >= self.WATER_FULL_ML:
+        if distance_cm < self.WATER_MIN_VALID_CM:
+            return 2   # blind zone reads as full
+        if self._water_distance_to_ml(distance_cm) >= self.WATER_FULL_ML:
             return 2
         return 1
+
+    def get_water(self):
+        """
+        Water level of the inverted bottle: 0 (LOW) once the water surface is WATER_LOW_CM or farther from the
+        sensor, 2 (FULL) if volume >= WATER_FULL_ML, 1 (OK) otherwise, or None if the pins are not set up or
+        no echo came back.
+        """
+        if not self._water_sensor_ready:
+            return None
+        try:
+            with self._water_lock:
+                distance_cm = self._read_water_distance_cm()
+        except Exception:
+            logger.exception("Failed to read HC-SR04 water level sensor")
+            return None
+        if distance_cm is None:
+            return None
+        return self._classify_water(distance_cm)
 
     def get_water_debug(self):
         """
@@ -1377,7 +1395,7 @@ class Sensor:
                 ml = self.WATER_TANK_CAPACITY_ML
             else:
                 ml = self._water_distance_to_ml(distance)
-            level = "LOW" if ml <= self.WATER_LOW_ML else "FULL" if ml >= self.WATER_FULL_ML else "OK"
+            level = {0: "LOW", 1: "OK", 2: "FULL"}[self._classify_water(distance)]
         return {
             "ready": True,
             "raw_pings_cm": raw,
@@ -1385,7 +1403,7 @@ class Sensor:
             "estimated_ml": None if ml is None else round(ml, 1),
             "level": level,
             "calibration": self.WATER_CALIBRATION,
-            "low_ml": self.WATER_LOW_ML,
+            "low_cm": self.WATER_LOW_CM,
             "full_ml": self.WATER_FULL_ML,
         }
 
