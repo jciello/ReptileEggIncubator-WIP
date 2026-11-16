@@ -377,7 +377,7 @@ class Sensor:
     # can't measure closer than ~2 cm). Measured empty is 10.05 cm and the full end is still an estimate.
     WATER_CALIBRATION = [
         (3.6,  900.0),
-        (20.0,   0.0),
+        (10.0,   0.0),
     ]
 
     # get_water() levels (0 = LOW, 1 = OK, 2 = FULL). There is no hysteresis here, since control.py's
@@ -385,7 +385,7 @@ class Sensor:
     # LOW is decided by DISTANCE: the sensor faces down at the water, so the surface getting farther away means
     # less water. At or beyond WATER_LOW_CM the level reads LOW (warning), and it keeps reading LOW for every
     # farther distance. Set it to the distance you calibrated as "low", e.g. 20.0.
-    WATER_LOW_CM  = 20.0
+    WATER_LOW_CM  = 10.0
     # FULL is still decided by volume.
     WATER_FULL_ML = 850.0
 
