@@ -125,7 +125,7 @@ SCD40_FAILS_BEFORE_RESET = 3
 
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
-SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's 60 s poll interval
+SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's ENV_POLL_INTERVAL and DB_WRITE_INTERVAL
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
 # and a line on every confirmed beat.

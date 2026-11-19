@@ -4,6 +4,7 @@ Description: The main file in starting the web server and handling API requests.
 """
 
 import atexit
+import collections
 import logging
 import math
 import os
@@ -165,15 +166,27 @@ _state = {
     "humidity": None,
     "co2":      None,
     "water":    None,
+    "temp_stalled": False,   # True when the temperature has sat at one value for TEMP_STALL_WINDOW_S and is not at the setpoint
 }
 _state_lock = threading.Lock()
+_state_updated = 0.0        # time.time() of the last finished sensor poll
+_eggs_alive_latest = None   # refreshed on every poll, logged to the DB by _db_loop
+
+# "Unable to reach temp setpoint" detection. The temperature has to stay at one value (readings within
+# TEMP_STALL_TOLERANCE_C of each other) for the whole window, and sit more than SETPOINT_REACHED_TOL_C from the setpoint:
+# a steady reading right at the setpoint is the controller doing its job, not a fault.
+TEMP_STALL_WINDOW_S     = 10 * 60
+TEMP_STALL_TOLERANCE_C  = 0.15
+SETPOINT_REACHED_TOL_C  = 0.5
+_temp_history = collections.deque()   # (time.time(), temp), only the last TEMP_STALL_WINDOW_S plus a little
 
 sensor = Sensor()
 control = Control(sensor=sensor)
 atexit.register(sensor.cleanup)
 
 #background thread settings that control how often the sensors are read and logged, and how often the database is purged
-ENV_POLL_INTERVAL       = 60  # temp, humidity, CO2 and water are read and logged once a minute
+ENV_POLL_INTERVAL       = 5   # temp, humidity, CO2 and water are re-read this often and /api/data (the dashboard) updates every time
+DB_WRITE_INTERVAL       = 30  # the database gets one environment row this often, separately from the polling above
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5
@@ -224,6 +237,27 @@ def _guarded(name, fn):
         return None
     return box.get("value")
 
+def _temp_stalled(temp):
+    """Record this reading and say whether the temperature has been stuck away from the setpoint for 10 minutes."""
+    now = time.time()
+    if temp is None:                 # sensor offline: nothing to judge, start over once it is back
+        _temp_history.clear()
+        return False
+    _temp_history.append((now, temp))
+    while _temp_history and now - _temp_history[0][0] > TEMP_STALL_WINDOW_S + 2 * ENV_POLL_INTERVAL:
+        _temp_history.popleft()
+    if now - _temp_history[0][0] < TEMP_STALL_WINDOW_S:
+        return False                 # not 10 minutes of readings yet
+    values = [t for _, t in _temp_history]
+    if max(values) - min(values) > TEMP_STALL_TOLERANCE_C:
+        return False                 # the temperature is still moving
+    try:
+        setpoint = control.get_settings_snapshot().get("setpoint")
+    except Exception:
+        return False
+    return setpoint is not None and abs(temp - setpoint) > SETPOINT_REACHED_TOL_C
+
+
 def _read_sensors():
     """
     Water Levels:
@@ -241,8 +275,11 @@ def _read_sensors():
         "co2":      _guarded("co2", lambda: _co2_retry_read(sensor.get_co2, attempts=3, delay_s=1.0)),
         "water":    water_status,
     }
+    new["temp_stalled"] = _temp_stalled(new["temp"])
+    global _state_updated
     with _state_lock:
         _state.update(new)
+        _state_updated = time.time()
         snapshot = dict(_state)
     return snapshot
 
@@ -290,22 +327,48 @@ def _count_eggs_alive():
 # Two independent loops so one slow job can't hold up the other. Each iteration is wrapped in try/except
 # so an unexpected error is logged and retried instead of silently killing the thread
 def _env_loop():
-    """Temp / humidity / CO2 / water: read, publish to /api/data, and log to the DB."""
+    """Temp / humidity / CO2 / water: read every ENV_POLL_INTERVAL and publish to /api/data (the dashboard).
+    Nothing is written to the database here -- see _db_loop."""
+    global _eggs_alive_latest
     next_run = 0.0
     while True:
         now = time.time()
         if now >= next_run:
             next_run = now + ENV_POLL_INTERVAL
             try:
-                snapshot = _read_sensors()
+                _read_sensors()
                 try:
-                    snapshot["eggs_alive"] = _count_eggs_alive()
+                    _eggs_alive_latest = _count_eggs_alive()
                 except Exception:
                     log.exception("Counting live eggs failed")
-                    snapshot["eggs_alive"] = None
-                write_reading(snapshot)
+                    _eggs_alive_latest = None
             except Exception:
                 log.exception("Environment poll failed -- will retry in %ds", ENV_POLL_INTERVAL)
+        time.sleep(LOOP_TICK)
+
+
+def _db_loop():
+    """Logs the latest environment readings to the database every DB_WRITE_INTERVAL, independent of how
+    often the sensors are polled. If the polling loop has stopped delivering fresh data, the row is
+    written with empty readings instead of repeating stale values."""
+    next_write = time.time() + 10   # give the first sensor poll time to finish
+    while True:
+        now = time.time()
+        if now >= next_write:
+            next_write = now + DB_WRITE_INTERVAL
+            try:
+                with _state_lock:
+                    snapshot = dict(_state)
+                    age = now - _state_updated
+                if age > 3 * DB_WRITE_INTERVAL:
+                    log.warning("Sensor data is %.0f s old -- logging empty readings", age)
+                    snapshot = {k: None for k in snapshot}
+                    snapshot["eggs_alive"] = None
+                else:
+                    snapshot["eggs_alive"] = _eggs_alive_latest
+                write_reading(snapshot)
+            except Exception:
+                log.exception("Database logging failed -- will retry in %ds", DB_WRITE_INTERVAL)
         time.sleep(LOOP_TICK)
 
 
@@ -395,6 +458,8 @@ _env_thread = threading.Thread(target=_env_loop, name="env-loop", daemon=True)
 _env_thread.start()
 _pulse_thread = threading.Thread(target=_pulse_loop, name="pulse-loop", daemon=True)
 _pulse_thread.start()
+_db_thread = threading.Thread(target=_db_loop, name="db-loop", daemon=True)
+_db_thread.start()
 log.info("Sensor polling threads started")
 
 # No static folder, to avoid exposing sensitive files
@@ -520,7 +585,7 @@ def api_history():
 
 LOG_MAX_HOURS = 24 * RETENTION_DAYS   # matches how long rows are kept
 LOG_MAX_ROWS  = 20000                 # cap per request so the page/PDF stay usable
-LOG_BUCKETS   = {60, 300, 3600}       # averaged per N seconds, no raw rows
+LOG_BUCKETS   = {30, 60, 300, 3600}   # averaged per N seconds (30 = one row per database write)
 
 
 @app.route("/api/log")

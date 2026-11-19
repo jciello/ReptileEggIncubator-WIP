@@ -45,6 +45,9 @@
             animation: egg-beat-flash 0.5s ease-in-out;
         }
 
+        /* Something is detected on the sensor but no heartbeat yet: static yellow egg, no pulse */
+        .egg-yellow { color: #e0a800; }
+
         .glass-inlay {
             background: var(--bg-level-2);
             border: 1px solid var(--border);
@@ -230,6 +233,10 @@
 <p class="font-body-md text-on-surface-variant">Please refill the incubator's water tank NOW.</p>
 </div>
 </div>
+<div id="temp-stall-badge" class="hidden fixed top-2 left-2 z-40 flex items-center gap-1 font-label-caps text-xs tracking-wide py-1 px-3 rounded-full shadow-md pointer-events-none" style="background:#e0a800;color:#3a2b00;">
+<span class="material-symbols-outlined text-base">device_thermostat</span>
+<span>Unable to reach temp setpoint</span>
+</div>
 <div id="water-warning-badge" class="hidden fixed bottom-6 right-6 z-40 flex items-center gap-2 bg-error text-on-error font-label-caps text-xs tracking-wide py-2 px-4 rounded-full shadow-lg cursor-pointer">
 <span class="material-symbols-outlined text-base">water_drop</span>
 <span>Low Water</span>
@@ -303,24 +310,21 @@
 <div class="flex gap-lg">
 <span class="flex items-center gap-xs font-label-caps text-sm text-secondary"><div id="sensor-status-led" class="sensor-led w-2 h-2 rounded-full bg-surface-variant transition-all duration-300"></div> SENSOR_01</span>
 <span class="flex items-center gap-xs font-label-caps text-sm text-primary"><div class="w-2 h-2 bg-primary/30 rounded-sm"></div> OPTIMAL</span>
+<span class="flex items-center gap-xs font-label-caps text-sm" style="color:#1565c0"><div style="width:20px;height:3px;background:#1565c0"></div> SETPOINT</span>
 <a href="/log" id="btn-data-log" class="flex items-center gap-xs font-label-caps text-sm text-on-primary-container bg-primary-container hover:bg-primary rounded-xl px-md py-1 transition-all active:scale-95" title="Open data log">
 <span class="material-symbols-outlined text-base">list_alt</span> DATA LOG</a>
 </div>
 </div>
 <div class="flex-1 glass-inlay rounded-xl relative p-lg flex flex-col min-h-0 border-outline-variant/30">
-<div class="flex-1 relative mb-md">
-<div class="absolute inset-0 flex flex-col justify-between opacity-30">
-<div class="h-px bg-outline-variant w-full"></div>
-<div class="h-px bg-outline-variant w-full"></div>
-<div class="h-px bg-outline-variant w-full"></div>
-<div class="h-px bg-outline-variant w-full"></div>
-<div class="h-px bg-outline-variant w-full"></div>
-</div>
-<div class="absolute inset-x-0 top-1/4 h-1/2 bg-primary/5 border-y border-primary/20"></div>
-<div class="absolute inset-0" id="graph-points">
+<div class="flex-1 flex min-h-0">
+<div id="graph-y-axis" class="relative w-20 shrink-0 font-data-mono text-on-surface-variant" style="font-size:19px;"></div>
+<div class="flex-1 relative border-l-2 border-b-2 border-outline-variant">
+<div class="absolute inset-0" id="graph-points"></div>
 </div>
 </div>
-<div class="hidden flex justify-between font-data-mono text-xs text-on-surface-variant pt-md border-t border-outline-variant/30" id="graph-axis-labels">
+<div class="flex shrink-0" style="padding-top:8px;">
+<div class="w-20 shrink-0"></div>
+<div id="graph-axis-labels" class="relative flex-1 font-data-mono text-on-surface-variant" style="height:34px;font-size:19px;"></div>
 </div>
 </div>
 <button id="btn-play" class="absolute bottom-xl right-xl w-14 h-14 bg-primary-container text-on-primary-container rounded-xl flex items-center justify-center hover:bg-primary transition-all shadow-xl active:scale-95 duration-150">
@@ -644,6 +648,17 @@
   var lastHumidity = null;
   var lastCo2 = null;
   var lastWater = null;
+  var tempStalled = false; // server says the temperature has been stuck away from the setpoint for 10 minutes
+
+  function setTempStalled(stalled) {
+    stalled = !!stalled;
+    var badge = document.getElementById("temp-stall-badge");
+    if (badge) badge.classList.toggle("hidden", !stalled);
+    if (stalled !== tempStalled) {
+      tempStalled = stalled;
+      renderWarnings();
+    }
+  }
 
   // Each gauge/reading has its own sensor, so each gets its own timeout
   var SENSOR_TIMEOUT_MS = 12000; // no fresh reading within this window = treat as dead/disconnected
@@ -672,6 +687,7 @@
         if (elValTemp) elValTemp.textContent = "--";
         if (elArcTemp) elArcTemp.style.strokeDashoffset = "264%";
         lastTemp = null;
+        setTempStalled(false);
         if (elIdleValTemp) elIdleValTemp.textContent = "--";
         setIdleTileStatus(elIdleTileTemp, true);
         break;
@@ -721,6 +737,10 @@
         (tempRangeMin !== null && lastTemp < tempRangeMin ? "Temperature too LOW (" : "Temperature too HIGH (")
         + lastTemp.toFixed(1) + "\u00b0C)"
       );
+    }
+
+    if (tempStalled) {
+      warnings.push("Unable to reach temp setpoint");
     }
 
     if (sensorIsDead("humidity")) {
@@ -888,6 +908,7 @@
 
   // update function, called after every successful /api/data fetch.
   function applyData(data) {
+    setTempStalled(data.temp !== undefined && data.temp !== null && data.temp_stalled);
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
@@ -943,7 +964,7 @@
   }
 
   poll();
-  setInterval(poll, 5000);
+  setInterval(poll, 2000); // the server re-reads the sensors every 5 s; checking every 2 s shows each new reading within ~2 s
 
   // settings, it load from DB on open and save to DB on Save button
   var setpoint     = 20;
@@ -952,7 +973,7 @@
   // server has finished saving the new one.
   var lastLocalSaveAt = 0;
   var elSetpoint   = document.getElementById("val-setpoint");
-  var optimalBand  = document.querySelector(".absolute.inset-x-0");
+  var optBand = null; // {min, max} of the optimal temperature range, drawn inside the graph
 
   // Temporary preset bounds baseline map. Adjust these numbers as you like later.
   var SPECIES_PRESETS = {
@@ -964,16 +985,8 @@
   };
 
   function applyOptimalBand(tempMin, tempMax) {
-    var SCALE_MAX = 50;
-    tempMin = Math.min(Math.max(tempMin, 0), SCALE_MAX);
-    tempMax = Math.min(Math.max(tempMax, 0), SCALE_MAX);
-    var topPct    = (tempMax / SCALE_MAX) * 100;
-    var heightPct = ((tempMax - tempMin) / SCALE_MAX) * 100;
-    if (optimalBand) {
-      optimalBand.style.top    = (100 - topPct) + "%";
-      optimalBand.style.height = heightPct + "%";
-      optimalBand.style.bottom = "auto";
-    }
+    optBand = (isFinite(tempMin) && isFinite(tempMax) && tempMax > tempMin) ? { min: tempMin, max: tempMax } : null;
+    if (typeof elGraphPoints !== "undefined" && elGraphPoints) plotHistory();
   }
 
   function updateSetpointAPI() {
@@ -1235,7 +1248,7 @@
     "background:var(--color-surface-container-highest,#e1e3e4)",
     "color:var(--color-on-surface,#191c1d)",
     "border:1px solid var(--color-outline-variant,#c0cab9)",
-    "border-radius:8px", "padding:6px 10px", "font-size:11px",
+    "border-radius:10px", "padding:10px 16px", "font-size:19px",
     "font-family:'JetBrains Mono',monospace", "white-space:nowrap",
     "z-index:50", "box-shadow:0 4px 12px rgba(0,0,0,0.08)",
     "transform:translate(-50%,-110%)", "transition:opacity 0.1s"
@@ -1277,73 +1290,197 @@
     return parts.join("  —  ");
   }
 
+  var elGraphAxis = document.getElementById("graph-axis-labels");
+  var elGraphY    = document.getElementById("graph-y-axis");
+  var SETPOINT_COLOR = "#1565c0";
+  var lastHistory = [];
+  var SVG_NS = "http://www.w3.org/2000/svg";
+
+  function svgEl(name, attrs) {
+    var el = document.createElementNS(SVG_NS, name);
+    for (var k in attrs) el.setAttribute(k, attrs[k]);
+    return el;
+  }
+
+  // The y-axis always has Y_LABELS labels (Y_LABELS - 1 equal intervals). This picks the smallest "nice" step
+  // whose full range covers the data plus headroom.
+  var Y_LABELS = 10;
+  function niceStep(range) {
+    var c = [0.5, 1, 2, 2.5, 5, 10, 20];
+    for (var i = 0; i < c.length; i++) if (range <= (Y_LABELS - 1) * c[i]) return c[i];
+    return 20;
+  }
+
+  // With a long window the 5 minute points would overlap, so neighbouring points are averaged into
+  // groups wide enough that the dots stay readable. Zooming back to a short window gives the raw points again.
+  function aggregatePoints(pts, groupMs) {
+    var groups = {}, order = [];
+    pts.forEach(function (p) {
+      var t = new Date(p.ts + "Z").getTime();
+      var k = Math.floor(t / groupMs);
+      if (!groups[k]) { groups[k] = { n: 0, t: 0, temp: 0, hn: 0, hum: 0, cn: 0, co2: 0 }; order.push(k); }
+      var g = groups[k];
+      g.n++; g.t += t; g.temp += p.temp;
+      if (p.humidity !== null && p.humidity !== undefined) { g.hn++; g.hum += p.humidity; }
+      if (p.co2 !== null && p.co2 !== undefined)           { g.cn++; g.co2 += p.co2; }
+    });
+    return order.map(function (k) {
+      var g = groups[k];
+      return {
+        ts: new Date(g.t / g.n).toISOString().slice(0, 19),
+        temp: g.temp / g.n,
+        humidity: g.hn ? g.hum / g.hn : null,
+        co2: g.cn ? g.co2 / g.cn : null
+      };
+    });
+  }
+
+  // Draws the whole graph. Both axes follow the data: the x-axis is a rolling window that ends now (it slides
+  // as time passes) and the y-axis rescales to the points currently in that window plus the setpoint.
+  // Pass new points to replace the data, or call with no argument to redraw.
   function plotHistory(points) {
+    if (points) lastHistory = points;
     hideTooltip();
     elGraphPoints.innerHTML = "";
-    if (!points || points.length === 0) return;
+    elGraphY.innerHTML = "";
+    elGraphAxis.innerHTML = "";
 
-    // X position comes from each point's real timestamp across a rolling
-    // 24h window ending "now", instead of its index in the array.
+    // X range: rolling window ending now
     var windowEnd   = Date.now();
-    var windowStart = windowEnd - HISTORY_HOURS * 60 * 60 * 1000;
-    function xPct(p) {
-      var t = new Date(p.ts + "Z").getTime();
-      return Math.min(Math.max((t - windowStart) / (windowEnd - windowStart) * 100, 0), 100);
+    var windowSpan  = HISTORY_HOURS * 60 * 60 * 1000;
+    var windowStart = windowEnd - windowSpan;
+    function xPctT(t) { return Math.min(Math.max((t - windowStart) / (windowEnd - windowStart) * 100, 0), 100); }
+    function xPct(p) { return xPctT(new Date(p.ts + "Z").getTime()); }
+
+    // Only points inside the window, thinned out to fit the plot width
+    var inWindow = lastHistory.filter(function (p) {
+      return p.temp !== null && p.temp !== undefined && new Date(p.ts + "Z").getTime() >= windowStart;
+    });
+    var plotW   = elGraphPoints.clientWidth || 800;
+    var maxDots = Math.max(8, Math.floor(plotW / 34));
+    var BUCKET  = 5 * 60 * 1000;
+    var groupMs = Math.max(BUCKET, Math.ceil(windowSpan / maxDots / BUCKET) * BUCKET);
+    var pts = aggregatePoints(inWindow, groupMs);
+
+    // Y range follows the visible data and the setpoint, with headroom, snapped to whole tick steps
+    var vals = pts.map(function (p) { return p.temp; });
+    vals.push(setpoint);
+    if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
+    var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    var span = Math.max(hi - lo, 4);            // never zoom in tighter than ~4 degrees of data
+    var padv = span * 0.3;                      // headroom above and below
+    var step = niceStep(span + 2 * padv);
+    var yMin = Math.round((lo + hi) / 2 / step - (Y_LABELS - 1) / 2) * step;   // centre the data on the axis
+    var yMax = yMin + (Y_LABELS - 1) * step;
+    while (lo - padv / 2 < yMin) { yMin -= step; yMax -= step; }               // keep all data and the setpoint inside
+    while (hi + padv / 2 > yMax) { yMin += step; yMax += step; }
+    function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
+
+    var svg = svgEl("svg", { "class": "absolute inset-0", width: "100%", height: "100%", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
+    svg.style.overflow = "visible";
+    svg.style.pointerEvents = "none";
+    function line(x1, y1, x2, y2, stroke, w, op) {
+      var l = svgEl("line", { x1: x1, y1: y1, x2: x2, y2: y2, stroke: stroke, "stroke-width": w, "vector-effect": "non-scaling-stroke" });
+      if (op) l.setAttribute("stroke-opacity", op);
+      return l;
     }
 
-    // Collect valid coordinates first so we can draw a connecting line beneath the dots
-    var linePoints = [];
-    points.forEach(function (p, i) {
-      if (p.temp === null || p.temp === undefined) return;
-      var leftPct   = xPct(p);
-      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
-      linePoints.push({ x: leftPct, y: 100 - bottomPct });
+    // Optimal band (clipped to the visible range)
+    if (optBand) {
+      var bTop = yPct(Math.min(optBand.max, yMax)), bBot = yPct(Math.max(optBand.min, yMin));
+      if (bBot > bTop) {
+        svg.appendChild(svgEl("rect", { x: 0, y: bTop, width: 100, height: bBot - bTop, fill: "var(--color-primary,#0d6016)", "fill-opacity": 0.08 }));
+      }
+    }
+
+    // Y ticks: horizontal gridline + temperature label
+    var plotH = elGraphPoints.clientHeight || 300;
+    var yFont = Math.max(12, Math.min(19, Math.floor(plotH / (Y_LABELS - 1) * 0.8)));
+    var n = Math.round((yMax - yMin) / step);
+    for (var i = 0; i <= n; i++) {
+      var v = yMin + i * step;
+      var y = yPct(v);
+      svg.appendChild(line(0, y, 100, y, "var(--color-outline-variant,#c0cab9)", 1, 0.6));
+      var yl = document.createElement("div");
+      yl.style.cssText = "position:absolute;right:12px;transform:translateY(-50%);white-space:nowrap;font-size:" + yFont + "px;top:" + y + "%";
+      yl.textContent = v.toFixed(step % 1 !== 0 ? 1 : 0) + "\u00b0";
+      elGraphY.appendChild(yl);
+    }
+
+    // X ticks: one label per hour, so a 12 hour window shows all 12 hours (a longer window widens the step to keep ~12 labels)
+    var MIN = 60 * 1000;
+    var TICK_MS = Math.max(1, Math.ceil(HISTORY_HOURS / 12)) * 60 * MIN;
+    // shrink the label text if the plot is narrow so 12 labels never overlap (~5 characters each)
+    var xFont = Math.min(19, Math.floor(plotW / 12 * 0.95 / 3));
+    // snap to local clock time so the labels land on the hour
+    var tzOffset = new Date(windowStart).getTimezoneOffset() * MIN;
+    var firstTick = Math.ceil((windowStart - tzOffset) / TICK_MS) * TICK_MS + tzOffset;
+    for (var t = firstTick; t <= windowEnd; t += TICK_MS) {
+      var x = xPctT(t);
+      svg.appendChild(line(x, 0, x, 100, "var(--color-outline-variant,#c0cab9)", 1, 0.35));
+      var xl = document.createElement("div");
+      xl.style.cssText = "position:absolute;top:4px;transform:translateX(-50%);white-space:nowrap;font-size:" + xFont + "px;left:" + x + "%";
+      xl.textContent = new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+      elGraphAxis.appendChild(xl);
+    }
+
+    // Temp min / max edges of the optimal band: dashed lines, tagged on the right
+    var minMaxTags = [];
+    if (optBand) {
+      [{ v: optBand.max, name: "MAX", below: true }, { v: optBand.min, name: "MIN", below: false }].forEach(function (e) {
+        var ey = yPct(e.v);
+        var dl = line(0, ey, 100, ey, "var(--color-primary,#0d6016)", 2, 0.7);
+        dl.setAttribute("stroke-dasharray", "10 8");
+        svg.appendChild(dl);
+        minMaxTags.push({ y: ey, text: e.name + " " + (Math.round(e.v * 10) / 10) + "\u00b0C", below: e.below });
+      });
+    }
+
+    // Setpoint: solid straight line across the full width
+    var spY = yPct(setpoint);
+    svg.appendChild(line(0, spY, 100, spY, SETPOINT_COLOR, 4));
+
+    // Temperature line
+    if (pts.length > 1) {
+      svg.appendChild(svgEl("polyline", {
+        points: pts.map(function (p) { return xPct(p) + "," + yPct(p.temp); }).join(" "),
+        fill: "none", stroke: "var(--color-secondary,#456642)", "stroke-width": 4,
+        "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke"
+      }));
+    }
+    elGraphPoints.appendChild(svg);
+
+    // Setpoint tag, left end of the line
+    var tag = document.createElement("div");
+    tag.style.cssText = "position:absolute;left:10px;pointer-events:none;font-family:'JetBrains Mono',monospace;font-size:18px;font-weight:700;color:" + SETPOINT_COLOR + ";top:" + spY + "%;" +
+      (spY < 10 ? "margin-top:6px;" : "transform:translateY(-100%);margin-top:-4px;");
+    tag.textContent = "SET " + setpoint + "\u00b0C";
+    elGraphPoints.appendChild(tag);
+
+    minMaxTags.forEach(function (m) {
+      var mt = document.createElement("div");
+      mt.style.cssText = "position:absolute;right:10px;pointer-events:none;font-family:'JetBrains Mono',monospace;font-size:17px;font-weight:700;color:var(--color-primary,#0d6016);top:" + m.y + "%;" +
+        (m.below ? "margin-top:4px;" : "transform:translateY(-100%);margin-top:-4px;");
+      mt.textContent = m.text;
+      elGraphPoints.appendChild(mt);
     });
 
-    if (linePoints.length > 1) {
-      var svgNS = "http://www.w3.org/2000/svg";
-      var svg = document.createElementNS(svgNS, "svg");
-      svg.setAttribute("class", "absolute inset-0");
-      svg.setAttribute("width", "100%");
-      svg.setAttribute("height", "100%");
-      svg.setAttribute("viewBox", "0 0 100 100");
-      svg.setAttribute("preserveAspectRatio", "none");
-      svg.style.overflow = "visible";
-      svg.style.pointerEvents = "none";
-
-      var polyline = document.createElementNS(svgNS, "polyline");
-      polyline.setAttribute(
-        "points",
-        linePoints.map(function (pt) { return pt.x + "," + pt.y; }).join(" ")
-      );
-      polyline.setAttribute("fill", "none");
-      polyline.setAttribute("stroke", "var(--color-secondary,#456642)");
-      polyline.setAttribute("stroke-width", "2");
-      polyline.setAttribute("stroke-linejoin", "round");
-      polyline.setAttribute("stroke-linecap", "round");
-      polyline.setAttribute("vector-effect", "non-scaling-stroke");
-      svg.appendChild(polyline);
-      elGraphPoints.appendChild(svg);
-    }
-
-    points.forEach(function (p, i) {
-      if (p.temp === null || p.temp === undefined) return;
-      var leftPct   = xPct(p);
-      var bottomPct = Math.min(Math.max((p.temp / 50) * 100, 2), 95);
-
+    // Dots
+    pts.forEach(function (p) {
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
-      dot.style.left = leftPct + "%";
-      dot.style.top  = (100 - bottomPct) + "%";
-      dot.style.width  = "16px";
-      dot.style.height = "16px";
+      dot.style.left   = xPct(p) + "%";
+      dot.style.top    = yPct(p.temp) + "%";
+      dot.style.width  = "36px";
+      dot.style.height = "36px";
 
       var inner = document.createElement("div");
-      inner.className = "w-2 h-2 bg-secondary rounded-full transition-transform duration-100";
+      inner.className = "rounded-full transition-transform duration-100";
+      inner.style.cssText = "width:22px;height:22px;background:var(--color-secondary,#456642);border:3px solid var(--color-surface-container-lowest,#fff);box-sizing:border-box;";
       dot.appendChild(inner);
 
       dot.addEventListener("mouseenter", function () {
-        inner.style.transform = "scale(2)";
+        inner.style.transform = "scale(1.4)";
         inner.style.background = "var(--color-primary,#0d6016)";
         showTooltip(dot, formatTooltip(p));
       });
@@ -1352,31 +1489,22 @@
         inner.style.background = "";
         hideTooltip();
       });
-
       elGraphPoints.appendChild(dot);
     });
   }
 
-  var elGraphAxis = document.getElementById("graph-axis-labels");
+  // Kept as the name the refresh code calls: just redraws (slides the window, rebuilds the x labels).
+  function updateGraphAxisLabels() { plotHistory(); }
 
-  // Labels the axis with one mark per hour, each snapped to the top of the hour, spanning the full rolling 24 hour window.
-  function updateGraphAxisLabels() {
-    if (!elGraphAxis) return;
-    var now = new Date();
-    now.setMinutes(0, 0, 0); // snap to the top of the current hour so every label lands on the hour
-    var STEP_HOURS = 1;
-    var STEPS = 24 / STEP_HOURS; // 25 labels total, 1 hour apart
-    var html = "";
-    for (var i = STEPS; i >= 0; i--) {
-      var d = new Date(now.getTime() - i * STEP_HOURS * 60 * 60 * 1000);
-      html += "<span class=\"whitespace-nowrap\">" + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) + "</span>";
-    }
-    elGraphAxis.innerHTML = html;
-  }
+  // Redraw when the setpoint changes (buttons, settings, or another device), and keep the 1 hour window sliding
+  new MutationObserver(function () { plotHistory(); })
+    .observe(elSetpoint, { childList: true, characterData: true, subtree: true });
+  setInterval(function () { plotHistory(); }, 30000);
+  window.addEventListener("resize", function () { plotHistory(); });
 
-  // Pulls the last 24 hours of history and redraws the graph. Called once on load, then run again on a timer so new
+  // Pulls the last HISTORY_HOURS of history and redraws the graph. Called once on load, then run again on a timer so new
   // 5 minute buckets show up without needing a page refresh.
-  var HISTORY_HOURS = 24; // rolling 24h window (declared before plotHistory runs)
+  var HISTORY_HOURS = 12; // rolling window in hours, 24 max (the server keeps 24 h); declared before plotHistory runs
   var historyReqId = 0;
   function loadHistory() {
     var myId = ++historyReqId;
@@ -1409,6 +1537,11 @@
   loadHistory();
   scheduleHistoryRefresh();
 
+  // The newest bucket changes with every new reading (every 30 s), so reload the history that often
+  // instead of only at 5 minute bucket boundaries.
+  var HISTORY_REFRESH_MS = 30 * 1000;
+  setInterval(function () { if (!document.hidden) loadHistory(); }, HISTORY_REFRESH_MS);
+
   // Browsers throttle/pause on background tabs, so the graph can freeze if the user switches away for a while. 
   // This event listener refreshes the graph when the user returns to the tab, so they see the latest data
   document.addEventListener("visibilitychange", function () {
@@ -1431,9 +1564,7 @@
     } else {
       graphCard.className = graphCard.dataset.origClass;
     }
-    // Axis labels are only legible on the fullscreen mode, 
-    // keeps them hidden while the graph is minimized
-    if (elGraphAxis) elGraphAxis.classList.toggle("hidden", !graphExpanded);
+    setTimeout(function () { plotHistory(); }, 50); // re-fit after the card changed size
   });
 
   var eggGrid = document.getElementById("egg-grid");
@@ -1450,24 +1581,21 @@
 
     var html = "";
     sensors.forEach(function (s) {
-      var active = !!s.finger_on;
-      var color  = active ? "primary" : "error";
-      var label  = active && s.bpm !== null && s.bpm !== undefined ? Math.round(s.bpm) + "" : "—";
-      var fill   = active ? "1" : "0";
-      var beatClass = s.beat ? " egg-beat" : "";
+      var detected = !!s.finger_on;
+      var beating  = detected && s.bpm !== null && s.bpm !== undefined && s.bpm > 0;
 
-      var rings = active
-        ? '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer opacity-20"></div>'
-        + '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full pulse-layer pulse-delay-1 opacity-20"></div>'
-        : '<div class="absolute inset-0 border-2 border-' + color + ' rounded-full opacity-40"></div>';
+      // beating: green + pulse | detected but no beating: yellow, no pulse | nothing detected: red
+      var colorClass = beating ? "text-primary" : detected ? "egg-yellow" : "text-error";
+      var label      = beating ? Math.round(s.bpm) + "" : "\u2014";
+      var fill       = detected ? "1" : "0";
+      var beatClass  = (beating && s.beat) ? " egg-beat" : "";
 
       html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
-            + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 text-' + color + beatClass + '">'
-            + rings
+            + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 ' + colorClass + beatClass + '">'
             + '<span class="material-symbols-outlined ' + iconTextSize + '" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
-            + '<span class="font-data-mono ' + labelTextSize + ' text-' + color + ' mt-1">' + label + '</span>'
+            + '<span class="font-data-mono ' + labelTextSize + ' ' + colorClass + ' mt-1">' + label + '</span>'
             + '</div>';
     });
     return html;
