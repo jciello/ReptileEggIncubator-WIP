@@ -1357,9 +1357,10 @@
       return p.temp !== null && p.temp !== undefined && new Date(p.ts + "Z").getTime() >= windowStart;
     });
     var plotW   = elGraphPoints.clientWidth || 800;
-    var maxDots = Math.max(8, Math.floor(plotW / 34));
+    // Same grouping at every size: the dots and their temperatures must not change when the card is expanded
+    var MAX_DOTS = 24;
     var BUCKET  = 5 * 60 * 1000;
-    var groupMs = Math.max(BUCKET, Math.ceil(windowSpan / maxDots / BUCKET) * BUCKET);
+    var groupMs = Math.max(BUCKET, Math.ceil(windowSpan / MAX_DOTS / BUCKET) * BUCKET);
     var pts = aggregatePoints(inWindow, groupMs);
 
     // Y range follows the visible data and the setpoint, with headroom, snapped to whole tick steps

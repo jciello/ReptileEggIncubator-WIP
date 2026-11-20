@@ -118,13 +118,15 @@ HEARTBEAT_DROP_AFTER_S      = 5.0
 SCD40_INIT_MAX_ATTEMPTS  = 3
 SCD40_INIT_RETRY_DELAY_S = 1.0
 
-# If startup still fails, get_co2() retries every this many seconds (see _maybe_reinit_scd40()),
+# If startup still fails, the SCD40 reader thread retries every this many seconds (see _maybe_reinit_scd40()),
 # so CO2 can recover without restarting the app.
 SCD40_REINIT_INTERVAL_S = 60.0
 SCD40_FAILS_BEFORE_RESET = 3
 
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
+SCD40_POLL_INTERVAL_S = 5.0   # the reader thread asks the SCD40 for a sample this often (it makes one every ~5 s)
+SCD40_LOCK_TIMEOUT_S  = 5.0   # longest the reader waits for the shared I2C bus before skipping that read
 SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's ENV_POLL_INTERVAL and DB_WRITE_INTERVAL
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
@@ -440,6 +442,9 @@ class Sensor:
         self._last_co2    = None
         self._last_co2_ts = 0.0
         self._scd40_read_fails = 0
+        self._last_scd40_lock_warn = 0.0
+        self._last_scd40_hang_warn = 0.0
+        self._scd40_last_cycle = time.time()
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -494,6 +499,12 @@ class Sensor:
             target=self._heartbeat_loop, daemon=True
         )
         self._heartbeat_thread.start()
+
+        # The SCD40 is read on its own thread and get_co2() only serves the cache (like the DHT22), so a slow or hung
+        # I2C call can never block app.py's poll or control.py's loop.
+        self._scd40_stop = threading.Event()
+        self._scd40_thread = threading.Thread(target=self._scd40_loop, name="scd40-loop", daemon=True)
+        self._scd40_thread.start()
 
         self._water_sensor_ready = False
         try:
@@ -1055,27 +1066,29 @@ class Sensor:
         if self._init_scd40(attempts=1, delay_s=0.0):
             logger.info("SCD40 recovered and reinitialized")
 
-    def get_co2(self):
+    def _read_co2_once(self):
         """
-        Ambient CO2 in ppm, or None if unavailable.
-
-        The SCD40 produces a sample every ~5 s and the driver's .CO2 property returns the cached one in between.
-        Don't gate on .data_ready: it is consumed by whichever thread reads first, so with two polling loops
-        most calls got None. A short last-good fallback covers one-off I2C hiccups.
+        One SCD40 read over I2C; only the _scd40_loop thread calls this. The SCD40 produces a sample every ~5 s and
+        the driver's .CO2 property returns the cached one in between. Don't gate on .data_ready: it is consumed by
+        whichever thread reads first. Updates the cache on success.
         """
         if self.scd40 is None:
             self._maybe_reinit_scd40()
             if self.scd40 is None:
-                return None
-        
+                return
+
+        # Never wait forever for the shared bus
+        if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
+            now = time.time()
+            if now - self._last_scd40_lock_warn >= 60:
+                self._last_scd40_lock_warn = now
+                logger.warning("SCD40: the I2C bus was busy for %.0f s -- skipping this read", SCD40_LOCK_TIMEOUT_S)
+            return
         try:
-            with self._i2c_lock:
+            try:
                 co2 = self.scd40.CO2  # None until the first sample arrives
-            self._scd40_read_fails = 0
-            if co2 is not None:
-                self._last_co2    = co2
-                self._last_co2_ts = time.time()
-                return co2
+            finally:
+                self._i2c_lock.release()
         except Exception:
             self._scd40_read_fails += 1
             logger.exception("Failed to read CO2 (%d/%d)",
@@ -1086,10 +1099,35 @@ class Sensor:
                 self._scd40_read_fails = 0
                 self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
                 self._maybe_reinit_scd40()
+            return
+        self._scd40_read_fails = 0
+        if co2 is not None:
+            self._last_co2    = co2
+            self._last_co2_ts = time.time()
 
-        if (self._last_co2 is not None
-                and time.time() - self._last_co2_ts < SCD40_MAX_STALE_S):
+    def _scd40_loop(self):
+        """Background thread: reads the SCD40 every SCD40_POLL_INTERVAL_S and keeps the cache fresh."""
+        while not self._scd40_stop.is_set():
+            try:
+                self._read_co2_once()
+            except Exception:
+                logger.exception("SCD40 poll failed")
+            self._scd40_last_cycle = time.time()
+            self._scd40_stop.wait(SCD40_POLL_INTERVAL_S)
+
+    def get_co2(self):
+        """
+        Latest SCD40 CO2 in ppm from the reader thread's cache, or None if there has been no good reading for
+        SCD40_MAX_STALE_S. Never touches the I2C bus, so it is cheap and safe to call from any thread.
+        """
+        now = time.time()
+        if self._last_co2 is not None and now - self._last_co2_ts < SCD40_MAX_STALE_S:
             return self._last_co2
+        # No fresh value: if the reader thread has not even finished a cycle lately, one of its I2C calls is hung
+        if now - self._scd40_last_cycle > 30 and now - self._last_scd40_hang_warn >= 60:
+            self._last_scd40_hang_warn = now
+            logger.error("SCD40 reader thread has not finished a read in %.0f s -- an I2C call is probably hung "
+                         "(check the SCD40/I2C wiring and power)", now - self._scd40_last_cycle)
         return None
 
     def get_heartbeat(self, egg_id):
@@ -1411,6 +1449,9 @@ class Sensor:
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
         self._heartbeat_stop.set()
         self._heartbeat_thread.join(timeout=2)
+
+        self._scd40_stop.set()
+        self._scd40_thread.join(timeout=2)
 
         self._dht_stop.set()
         self._dht_thread.join(timeout=5)

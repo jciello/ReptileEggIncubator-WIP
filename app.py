@@ -171,6 +171,7 @@ _state = {
 _state_lock = threading.Lock()
 _state_updated = 0.0        # time.time() of the last finished sensor poll
 _eggs_alive_latest = None   # refreshed on every poll, logged to the DB by _db_loop
+_last_water_poll = 0.0      # time.time() of the last HC-SR04 read
 
 # "Unable to reach temp setpoint" detection. The temperature has to stay at one value (readings within
 # TEMP_STALL_TOLERANCE_C of each other) for the whole window, and sit more than SETPOINT_REACHED_TOL_C from the setpoint:
@@ -187,6 +188,7 @@ atexit.register(sensor.cleanup)
 #background thread settings that control how often the sensors are read and logged, and how often the database is purged
 ENV_POLL_INTERVAL       = 5   # temp, humidity, CO2 and water are re-read this often and /api/data (the dashboard) updates every time
 DB_WRITE_INTERVAL       = 30  # the database gets one environment row this often, separately from the polling above
+WATER_POLL_INTERVAL     = 30  # the HC-SR04 is a bit-banged timing loop, so it is pinged less often than the rest
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5
@@ -266,15 +268,18 @@ def _read_sensors():
     2 = at/within the full threshold ("FULL").
     None = no echo received / GPIO pins never set up ("no sensor").
     """
-    water_level = _guarded("water", sensor.get_water)
-    water_status = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
-
+    global _last_water_poll
     new = {
         "temp":     _guarded("temperature", sensor.get_temperature),
         "humidity": _guarded("humidity", sensor.get_humidity),
-        "co2":      _guarded("co2", lambda: _co2_retry_read(sensor.get_co2, attempts=3, delay_s=1.0)),
-        "water":    water_status,
+        "co2":      _guarded("co2", sensor.get_co2),   # served from the SCD40 reader thread's cache, so no retries needed here
     }
+    # The water probe is a busy-wait timing loop that competes with the bit-banged DHT22 for the CPU, so it is
+    # only pinged every WATER_POLL_INTERVAL; in between, the previous water value stays in _state.
+    if time.time() - _last_water_poll >= WATER_POLL_INTERVAL:
+        _last_water_poll = time.time()
+        water_level = _guarded("water", sensor.get_water)
+        new["water"] = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
     new["temp_stalled"] = _temp_stalled(new["temp"])
     global _state_updated
     with _state_lock:
