@@ -85,6 +85,12 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_pulse_ts ON pulse_readings (ts);
 
+            -- when each egg was put in (epoch seconds), for the "days in incubator" counter
+            CREATE TABLE IF NOT EXISTS egg_added (
+                channel   INTEGER PRIMARY KEY,   -- egg_id (0-7)
+                added_at  INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -337,6 +343,80 @@ def _count_eggs_alive():
     return alive if mounted else None
 
 
+# ---- "Days in incubator" counter ------------------------------------------------------------------
+# An egg's clock starts the first time its heartbeat sensor detects something and is kept in the database, so it
+# survives restarts. If the sensor stops detecting anything for EGG_REMOVED_AFTER_S the egg is treated as removed and
+# its clock is cleared, so a short dropout or briefly taking the egg out to look at it does not reset the count.
+# The start can be corrected by hand from the dashboard (POST /api/eggs/<channel>/added).
+EGG_REMOVED_AFTER_S = 60 * 60
+_egg_added = {}           # channel -> epoch seconds the egg was added
+_egg_absent_since = {}    # channel -> epoch seconds the sensor last stopped detecting anything
+_egg_added_lock = threading.Lock()
+
+
+def _load_egg_added():
+    try:
+        with get_db() as conn:
+            rows = conn.execute("SELECT channel, added_at FROM egg_added").fetchall()
+        with _egg_added_lock:
+            _egg_added.clear()
+            _egg_added.update({r["channel"]: r["added_at"] for r in rows})
+    except Exception:
+        log.exception("Could not load the egg start dates")
+
+
+def _set_egg_added(channel, added_at):
+    """Store when an egg was added (epoch seconds), or pass None to clear it."""
+    with get_db() as conn:
+        if added_at is None:
+            conn.execute("DELETE FROM egg_added WHERE channel = ?", (channel,))
+        else:
+            conn.execute(
+                "INSERT INTO egg_added (channel, added_at) VALUES (?, ?) "
+                "ON CONFLICT(channel) DO UPDATE SET added_at = excluded.added_at",
+                (channel, int(added_at)),
+            )
+    with _egg_added_lock:
+        if added_at is None:
+            _egg_added.pop(channel, None)
+        else:
+            _egg_added[channel] = int(added_at)
+
+
+def _days_in(channel):
+    """Whole days since the egg was added (0 on the first day), or None if the egg has no start date."""
+    with _egg_added_lock:
+        added = _egg_added.get(channel)
+    if added is None:
+        return None
+    return max(0, int((time.time() - added) // 86400))
+
+
+def _track_egg_added():
+    now = time.time()
+    for egg_id in range(Sensor.NUM_EGGS):
+        if sensor.heartbeat_sensors[egg_id] is None:
+            continue                      # sensor not mounted right now: say nothing about the egg
+        status = sensor.get_heartbeat_status(egg_id)
+        if not status:
+            continue
+        if status["present"]:
+            _egg_absent_since.pop(egg_id, None)
+            with _egg_added_lock:
+                known = egg_id in _egg_added
+            if not known:
+                _set_egg_added(egg_id, now)
+                log.info("Egg %d detected -- day counter started", egg_id)
+        else:
+            since = _egg_absent_since.setdefault(egg_id, now)
+            with _egg_added_lock:
+                known = egg_id in _egg_added
+            if known and now - since >= EGG_REMOVED_AFTER_S:
+                _set_egg_added(egg_id, None)
+                _egg_absent_since.pop(egg_id, None)
+                log.info("Egg %d not detected for %d min -- day counter cleared", egg_id, EGG_REMOVED_AFTER_S // 60)
+
+
 # Two independent loops so one slow job can't hold up the other. Each iteration is wrapped in try/except
 # so an unexpected error is logged and retried instead of silently killing the thread
 def _env_loop():
@@ -355,6 +435,10 @@ def _env_loop():
                 except Exception:
                     log.exception("Counting live eggs failed")
                     _eggs_alive_latest = None
+                try:
+                    _track_egg_added()
+                except Exception:
+                    log.exception("Updating the egg day counters failed")
             except Exception:
                 log.exception("Environment poll failed -- will retry in %ds", ENV_POLL_INTERVAL)
         time.sleep(LOOP_TICK)
@@ -411,6 +495,7 @@ def _pulse_loop():
 
 
 init_db()
+_load_egg_added()
 
 def _load_persisted_settings():
     try:
@@ -523,8 +608,28 @@ def api_pulse():
             "overflows": status.get("overflows"),
             "gap_filled_pct": status.get("gap_filled_pct"),
             "beat_seq":   beat_counts[egg_id],
+            "days_in":    _days_in(egg_id),   # whole days since the egg was added, None if unknown
         })
     return jsonify({"sensors": sensors})
+
+
+@app.route("/api/eggs/<int:channel>/added", methods=["POST"])
+def api_egg_added(channel):
+    """Correct an egg's start date by hand. Body: {"days_ago": N} (0 = today) or {"clear": true}."""
+    if not 0 <= channel < Sensor.NUM_EGGS:
+        return jsonify({"error": "invalid egg"}), 400
+    data = request.get_json(silent=True) or {}
+    if data.get("clear"):
+        _set_egg_added(channel, None)
+    else:
+        try:
+            days = int(data.get("days_ago"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "days_ago must be a whole number"}), 400
+        if not 0 <= days <= 400:
+            return jsonify({"error": "days_ago must be between 0 and 400"}), 400
+        _set_egg_added(channel, time.time() - days * 86400)
+    return jsonify({"channel": channel, "days_in": _days_in(channel)})
 
 
 @app.route("/api/heartbeat/reset", methods=["POST"])

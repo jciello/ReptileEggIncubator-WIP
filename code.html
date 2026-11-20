@@ -1580,6 +1580,7 @@
     var iconSize     = large ? "w-20 h-24" : "w-24 h-28";
     var iconTextSize = large ? "text-[64px]" : "text-[80px]";
     var labelTextSize = large ? "text-xl"  : "text-[22px]";
+    var dayTextSize   = large ? "text-[16px]" : "text-[20px]";
 
     var html = "";
     sensors.forEach(function (s) {
@@ -1592,7 +1593,12 @@
       var fill       = detected ? "1" : "0";
       var beatClass  = (beating && s.beat) ? " egg-beat" : "";
 
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" title="Egg ' + s.channel + '">'
+      // days since the egg was added; a blank line keeps the rows aligned for eggs without a start date
+      var hasDays = s.days_in !== null && s.days_in !== undefined;
+      var dayText = hasDays ? "Day " + s.days_in : "&nbsp;";
+
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" data-channel="' + s.channel + '" data-days="' + (hasDays ? s.days_in : "") + '" title="Egg ' + s.channel + ' (tap to set how many days ago it was added)">'
+            + '<span class="font-data-mono ' + dayTextSize + ' text-on-surface-variant mb-1" style="min-height:1.4em;">' + dayText + '</span>'
             + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 ' + colorClass + beatClass + '">'
             + '<span class="material-symbols-outlined ' + iconTextSize + '" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
@@ -1630,6 +1636,28 @@
         console.warn("[incubator] /api/pulse fetch failed:", err);
       });
   }
+
+  // Tap an egg in the main panel to correct how many days ago it was added (e.g. for eggs put in before the counter existed)
+  eggGrid.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-channel]");
+    if (!el) return;
+    var channel = parseInt(el.getAttribute("data-channel"), 10);
+    var current = el.getAttribute("data-days");
+    var answer = window.prompt("Egg " + channel + ": how many days ago was it added?\n(0 = today)", current === "" ? "0" : current);
+    if (answer === null) return;
+    var days = parseInt(answer, 10);
+    if (isNaN(days) || days < 0 || days > 400) {
+      window.alert("Please enter a whole number from 0 to 400.");
+      return;
+    }
+    fetch("/api/eggs/" + channel + "/added", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ days_ago: days })
+    }).then(pollPulse).catch(function (err) {
+      console.warn("[incubator] saving egg start date failed:", err);
+    });
+  });
 
   pollPulse();
   setInterval(pollPulse, 2000);
