@@ -63,6 +63,8 @@ def init_db():
                 co2       INTEGER,
                 water     TEXT,
                 eggs_alive INTEGER,  -- eggs with a recent heartbeat (NULL = no heartbeat sensors)
+                peltier   TEXT,      -- 'heating' / 'cooling' / 'idle' at the time of the reading
+                vent      TEXT,      -- 'open' / 'closed' at the time of the reading
                 -- settings in effect when this reading was taken (NULL = not recorded / check disabled)
                 setpoint     REAL,
                 temp_min     REAL,
@@ -100,6 +102,10 @@ def init_db():
         cols = {row[1] for row in conn.execute("PRAGMA table_info(readings)")}
         if "eggs_alive" not in cols:
             conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
+        # Older databases get the actuator status columns too; old rows stay NULL.
+        for col in ("peltier", "vent"):
+            if col not in cols:
+                conn.execute("ALTER TABLE readings ADD COLUMN %s TEXT" % col)
         # Older databases need the settings columns for each reading added, and old rows stay NULL.
         for col in READING_SETTING_COLS:
             if col not in cols:
@@ -116,9 +122,9 @@ def write_reading(state: dict):
     try:
         with get_db() as conn:
             conn.execute(
-                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive, "
+                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive, peltier, vent, "
                 + ", ".join(READING_SETTING_COLS) + ") "
-                "VALUES (?, ?, ?, ?, ?, ?, " + ", ".join("?" * len(READING_SETTING_COLS)) + ")",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, " + ", ".join("?" * len(READING_SETTING_COLS)) + ")",
                 (
                     _utcnow().isoformat(timespec="seconds"),
                     state.get("temp"),
@@ -126,6 +132,8 @@ def write_reading(state: dict):
                     state.get("co2"),
                     state.get("water"),
                     state.get("eggs_alive"),
+                    state.get("peltier"),
+                    state.get("vent"),
                 )
                 + tuple(limits.get(c) for c in READING_SETTING_COLS),
             )
@@ -371,6 +379,10 @@ def _db_loop():
                     snapshot["eggs_alive"] = None
                 else:
                     snapshot["eggs_alive"] = _eggs_alive_latest
+                try:   # actuator status comes from the controller, not the sensors, so it is logged even when sensor data is stale
+                    snapshot.update(control.get_status_snapshot())
+                except Exception:
+                    log.exception("Could not read peltier/vent status for the log row")
                 write_reading(snapshot)
             except Exception:
                 log.exception("Database logging failed -- will retry in %ds", DB_WRITE_INTERVAL)
@@ -617,9 +629,9 @@ def api_log():
         with get_db() as conn:
             if table == "env":
                 # MAX(id) makes SQLite take the bare columns (water and the settings) from the
-                # newest row of each bucket, so a bucket shows the limits in force at its end.
+                # newest row of each bucket, so a bucket shows the limits and the peltier/vent status at its end.
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
-                       "AVG(humidity) AS humidity, AVG(co2) AS co2, water, "
+                       "AVG(humidity) AS humidity, AVG(co2) AS co2, water, peltier, vent, "
                        "AVG(eggs_alive) AS eggs_alive, "
                        "setpoint, temp_min, temp_max, humidity_min, humidity_max, co2_max, "
                        "MAX(id) AS _last "

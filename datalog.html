@@ -148,6 +148,8 @@
       { key: "humidity", label: "HUMIDITY (%)", fmt: num2 },
       { key: "co2",      label: "CO₂ (ppm)",    fmt: int0 },
       { key: "water",    label: "WATER",        fmt: txt },
+      { key: "peltier",  label: "PELTIER",      fmt: capTxt },
+      { key: "vent",     label: "VENT",         fmt: capTxt },
       { key: "eggs_alive", label: "EGGS ALIVE", fmt: int0 },
       { key: "setpoint",     label: "SETPOINT (°C)",  fmt: num2 },
       { key: "temp_min",     label: "TEMP MIN (°C)",  fmt: num2 },
@@ -190,6 +192,7 @@
   function num2(v)  { return v === null || v === undefined ? "" : String(Number(Number(v).toFixed(2))); }
   function int0(v)  { return v === null || v === undefined ? "" : String(Math.round(Number(v))); }
   function txt(v)   { return v === null || v === undefined ? "" : String(v); }
+  function capTxt(v) { v = txt(v); return v ? v.charAt(0).toUpperCase() + v.slice(1) : ""; }   // heating -> Heating
   function yesNo(v) { return v === null || v === undefined ? "" : (Number(v) ? "Yes" : "No"); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
 

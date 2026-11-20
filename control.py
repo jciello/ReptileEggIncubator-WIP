@@ -30,6 +30,8 @@ class Control:
     humidity or CO2 exceeds its max and deliberately ignores temperature.
     """
 
+    _drive_state = "IDLE"   # what the H-bridge is doing right now: HEATING / COOLING / IDLE (set by the drive helpers)
+
     RPWM_PIN = 12   # GPIO12 (pin 32) to IBT 2 RPWM (heating direction)
     LPWM_PIN = 13   # GPIO13 (pin 33) to IBT 2 LPWM (cooling direction)
     R_EN_PIN = 17   # GPIO17 (pin 11) to IBT 2 R_EN (enable heating side)
@@ -278,6 +280,13 @@ class Control:
                 "humidity_max": self.humidity_max,
                 "co2_max":      self.co2_max,
             }
+
+    def get_status_snapshot(self):
+        """What the actuators are doing right now (used by the data log): Peltier heating/cooling/idle, vent open/closed."""
+        return {
+            "peltier": self._drive_state.lower(),
+            "vent":    "open" if self._vent_open else "closed",
+        }
 
     def regulate_temp(self):
         """Read the temperature, update the PID and drive RPWM/LPWM; logs idle/heating/cooling."""
@@ -562,6 +571,7 @@ class Control:
         duty_cycle = self._clamp_duty_cycle(output)
         self.lpwm.ChangeDutyCycle(0)
         self.rpwm.ChangeDutyCycle(duty_cycle)
+        self._drive_state = "HEATING"
         return duty_cycle
 
     def _drive_cooling(self, output):
@@ -569,12 +579,14 @@ class Control:
         duty_cycle = self._clamp_duty_cycle(abs(output))
         self.rpwm.ChangeDutyCycle(0)
         self.lpwm.ChangeDutyCycle(duty_cycle)
+        self._drive_state = "COOLING"
         return duty_cycle
 
     def _outputs_off(self):
         """Zero both PWM channels -- no drive in either direction."""
         self.rpwm.ChangeDutyCycle(0)
         self.lpwm.ChangeDutyCycle(0)
+        self._drive_state = "IDLE"
 
     def _clamp_duty_cycle(self, value):
         return min(max(value, self.MIN_DUTY_CYCLE), self.MAX_DUTY_CYCLE)
