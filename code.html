@@ -337,7 +337,7 @@
 <div class="flex justify-between items-center mb-xl border-b border-outline-variant/30 pb-md">
 <h2 class="font-label-caps text-on-surface-variant text-base tracking-[0.2em] text-lg">PULSE SENSORS: LIVE</h2>
 </div>
-<div id="egg-grid" class="flex-1 grid grid-cols-8 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
+<div id="egg-grid" class="flex-1 grid grid-cols-4 gap-y-xl gap-x-md items-center justify-items-center overflow-y-auto py-lg">
 </div>
 </section>
 <section id="slide-tempctrl" class="slide-panel w-full shrink-0 snap-center lg:w-72 lg:shrink lg:snap-align-none overflow-y-auto bg-surface-container-lowest border border-outline-variant/30 rounded-xl p-lg flex flex-col min-h-0">
@@ -1573,12 +1573,13 @@
 
   function buildEggHtml(sensors, large) {
     if (!sensors || sensors.length === 0) {
-      return '<div class="col-span-8 text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
+      return '<div class="col-span-full text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
     }
 
-    var iconSize     = large ? "w-16 h-20" : "w-12 h-16";
-    var iconTextSize = large ? "text-4xl"  : "text-3xl";
-    var labelTextSize = large ? "text-lg"  : "text-[16px]";
+    // main panel: 4 eggs per row (2 rows), idle screen: 8 in one row
+    var iconSize     = large ? "w-20 h-24" : "w-24 h-28";
+    var iconTextSize = large ? "text-[64px]" : "text-[80px]";
+    var labelTextSize = large ? "text-xl"  : "text-[22px]";
 
     var html = "";
     sensors.forEach(function (s) {
