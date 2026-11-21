@@ -128,6 +128,10 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_POLL_INTERVAL_S = 5.0   # the reader thread asks the SCD40 for a sample this often (it makes one every ~5 s)
 SCD40_LOCK_TIMEOUT_S  = 5.0   # longest the reader waits for the shared I2C bus before skipping that read
 SCD40_MAX_STALE_S = 150.0   # must comfortably exceed app.py's ENV_POLL_INTERVAL and DB_WRITE_INTERVAL
+# The driver's .CO2 returns its cached value when no new sample is ready, so a sensor that has dropped out of
+# periodic measurement (brownout, or another process sending stop_periodic_measurement) looks "fine" but is frozen.
+# If no NEW sample arrives for this long, reinitialize it (which restarts periodic measurement).
+SCD40_NO_SAMPLE_RESTART_S = 30.0
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
 # and a line on every confirmed beat.
@@ -445,6 +449,7 @@ class Sensor:
         self._last_scd40_lock_warn = 0.0
         self._last_scd40_hang_warn = 0.0
         self._scd40_last_cycle = time.time()
+        self._scd40_last_sample = time.time()   # when the SCD40 last produced a NEW sample (not the driver's cached one)
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -1036,6 +1041,7 @@ class Sensor:
                 with self._i2c_lock:
                     self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
                     self.scd40.start_periodic_measurement()
+                self._scd40_last_sample = time.time()   # give the first sample (~5 s) time before the no-sample watchdog
                 if attempt > 1:
                     logger.info("SCD40 initialized on attempt %d/%d", attempt, attempts)
                 return True
@@ -1069,8 +1075,9 @@ class Sensor:
     def _read_co2_once(self):
         """
         One SCD40 read over I2C; only the _scd40_loop thread calls this. The SCD40 produces a sample every ~5 s and
-        the driver's .CO2 property returns the cached one in between. Don't gate on .data_ready: it is consumed by
-        whichever thread reads first. Updates the cache on success.
+        the driver's .CO2 property returns the cached one in between, so only a data_ready sample counts as new.
+        Only this thread may read the SCD40, since reading a sample clears data_ready. Updates the cache on a new
+        sample, and reinitializes the sensor if none arrives for SCD40_NO_SAMPLE_RESTART_S.
         """
         if self.scd40 is None:
             self._maybe_reinit_scd40()
@@ -1086,7 +1093,10 @@ class Sensor:
             return
         try:
             try:
-                co2 = self.scd40.CO2  # None until the first sample arrives
+                # Check data_ready ourselves: .CO2 silently returns the previous value when no new sample is ready,
+                # which used to refresh the cache timestamp and freeze the dashboard on one number.
+                ready = self.scd40.data_ready
+                co2 = self.scd40.CO2 if ready else None
             finally:
                 self._i2c_lock.release()
         except Exception:
@@ -1101,9 +1111,18 @@ class Sensor:
                 self._maybe_reinit_scd40()
             return
         self._scd40_read_fails = 0
+        now = time.time()
         if co2 is not None:
             self._last_co2    = co2
-            self._last_co2_ts = time.time()
+            self._last_co2_ts = now
+            self._scd40_last_sample = now
+        elif now - self._scd40_last_sample >= SCD40_NO_SAMPLE_RESTART_S:
+            logger.warning("SCD40 has produced no new sample in %.0f s -- it is probably no longer measuring; "
+                           "reinitializing it", now - self._scd40_last_sample)
+            self._scd40_last_sample = now   # don't retry every cycle if the reinit itself fails
+            self.scd40 = None
+            self._last_scd40_reinit_attempt = 0.0
+            self._maybe_reinit_scd40()
 
     def _scd40_loop(self):
         """Background thread: reads the SCD40 every SCD40_POLL_INTERVAL_S and keeps the cache fresh."""
