@@ -103,9 +103,11 @@ class MAX30105:
         Returns (ir_samples, overflowed): raw IR values oldest-first, and whether the FIFO had
         wrapped.
         """
-        wr = self._read_reg(_REG_FIFO_WR_PTR)
-        rd = self._read_reg(_REG_FIFO_RD_PTR)
-        overflowed = self._read_reg(_REG_FIFO_OVF_CTR) > 0
+        # WR_PTR (0x04), OVF_COUNTER (0x05) and RD_PTR (0x06) are neighbours, so one 3 byte read replaces three
+        # separate transactions. On a multiplexed bus every transaction also costs a channel select, so this roughly
+        # halves how long each egg holds the shared I2C bus.
+        ptrs = self._read_block(_REG_FIFO_WR_PTR, 3)
+        wr, overflowed, rd = ptrs[0], ptrs[1] > 0, ptrs[2]
         n = (wr - rd) & 0x1F
         if n == 0 and overflowed:
             n = 32

@@ -112,6 +112,13 @@ HEARTBEAT_RESCAN_INTERVAL_S = 50.0
 # A mounted sensor with no successful read for this long is unmounted (dropped from the dashboard
 # and egg count) until the rescan finds it again.
 HEARTBEAT_DROP_AFTER_S      = 5.0
+# A failing sensor can hold the shared I2C bus for the length of each timeout, which starves the CO2 sensor, so it is also
+# unmounted after this many failed reads in a row instead of waiting out the full time above.
+HEARTBEAT_DROP_AFTER_FAILS  = 3
+# A sensor that keeps dropping out is retried less and less often (doubling each time) up to this limit, so a broken one
+# does not keep tying up the bus. A sensor that stays healthy for HEARTBEAT_HEALTHY_AFTER_S starts over at the normal rate.
+HEARTBEAT_MAX_RETRY_S       = 300.0
+HEARTBEAT_HEALTHY_AFTER_S   = 120.0
 
 # The SCD40 may not be ready as soon as the I2C bus comes up, so a few spaced out attempts at startup
 # ride out a boot hiccup.
@@ -127,7 +134,8 @@ SCD40_FAILS_BEFORE_RESET = 3
 # keep serving the last good value for this long before reporting None.
 SCD40_POLL_INTERVAL_S = 60.0  # CO2 is read (and the dashboard value updates) this often; the SCD40 itself makes a sample every ~5 s
 SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long = the SCD40 lost its measurement mode (e.g. a power dip): restart it
-SCD40_LOCK_TIMEOUT_S  = 5.0   # longest the reader waits for the shared I2C bus before skipping that read
+SCD40_LOCK_TIMEOUT_S  = 5.0
+SCD40_BUSY_RETRY_S    = 3.0   # if the bus was busy, try again after this instead of waiting a whole poll interval   # longest the reader waits for the shared I2C bus before skipping that read
 SCD40_MAX_STALE_S = 150.0   # must exceed SCD40_POLL_INTERVAL_S by enough to ride out one missed read
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
@@ -352,6 +360,62 @@ class PulseDetector:
         return self.last_perfusion_index >= MIN_PERFUSION_INDEX
 
 
+class _FairLock:
+    """
+    First come, first served lock for the shared I2C bus.
+
+    A plain threading.Lock lets the fast heartbeat loop (which grabs the bus about 16 times every half second) keep
+    winning the race against the slower SCD40 reader, so the SCD40 could wait seconds for a turn. Here threads are
+    served in the order they asked, so nobody waits longer than the transactions queued ahead of them. It also
+    remembers who holds the bus and since when, which makes a "bus busy" warning say what the culprit was.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._queue = collections.deque()
+        self._busy = False
+        self._holder = None
+        self._held_since = 0.0
+
+    def acquire(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        ticket = object()
+        with self._cond:
+            self._queue.append(ticket)
+            while self._busy or self._queue[0] is not ticket:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    self._queue.remove(ticket)
+                    self._cond.notify_all()
+                    return False
+                self._cond.wait(remaining)
+            self._queue.popleft()
+            self._busy = True
+            self._holder = threading.current_thread().name
+            self._held_since = time.monotonic()
+            return True
+
+    def release(self):
+        with self._cond:
+            self._busy = False
+            self._holder = None
+            self._cond.notify_all()
+
+    def describe_holder(self):
+        with self._cond:
+            if not self._busy:
+                return "nobody"
+            return "%s for %.1f s" % (self._holder, time.monotonic() - self._held_since)
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
 class Sensor:
     """
     Wraps all incubator sensors: DHT22 humidity, DS18B20 temperature (1-Wire), SCD40 CO2 (I2C),
@@ -434,7 +498,7 @@ class Sensor:
 
         # One lock for every transaction on the shared I2C bus (the SCD40 and the muxed MAX30105s), which
         # the heartbeat thread, app.py's poll and control.py's loop all touch.
-        self._i2c_lock = threading.Lock()
+        self._i2c_lock = _FairLock()
 
         self.i2c = None
         self.scd40 = None
@@ -488,6 +552,10 @@ class Sensor:
 
         self._hb_last_ok     = [time.time() for _ in range(self.NUM_EGGS)]
         self._hb_fail_logged = [False for _ in range(self.NUM_EGGS)]
+        self._hb_fail_streak = [0 for _ in range(self.NUM_EGGS)]      # consecutive failed reads
+        self._hb_drop_count  = [0 for _ in range(self.NUM_EGGS)]      # drops since it last stayed healthy
+        self._hb_retry_after = [0.0 for _ in range(self.NUM_EGGS)]    # no remount attempts before this time
+        self._hb_mounted_at  = [time.time() for _ in range(self.NUM_EGGS)]
         self._last_hb_rescan = time.time()
 
         self._cal_active  = False
@@ -548,6 +616,27 @@ class Sensor:
                 "resolves.",
                 self.ONE_WIRE_BASE_DIR,
             )
+
+    def _mux_deselect_all(self):
+        """
+        Switch every multiplexer channel off, so nothing behind it (a failing sensor can hold its channel's lines low)
+        can disturb devices on the main bus such as the SCD40. A transaction that failed half way may have skipped the
+        normal deselect. Caller must hold self._i2c_lock. Never raises.
+        """
+        if self.i2c is None or self._mux is None:
+            return
+        try:
+            for _ in range(100):
+                if self.i2c.try_lock():
+                    break
+            else:
+                return
+            try:
+                self.i2c.writeto(0x70, bytes([0x00]))
+            finally:
+                self.i2c.unlock()
+        except Exception:
+            pass
 
     def _get_mux(self, quiet=False):
         """
@@ -631,12 +720,18 @@ class Sensor:
                 return
             if self.heartbeat_sensors[egg_id] is not None:
                 continue
+            if time.time() < self._hb_retry_after[egg_id]:
+                continue   # recently dropped for errors: give the bus a rest before trying again
             with self._i2c_lock:
                 sensor_instance = self._try_mount_heartbeat(egg_id, quiet=True)
+                if sensor_instance is None:
+                    self._mux_deselect_all()
             if sensor_instance is None:
                 continue
             self._reset_heartbeat_state(egg_id)
             self._hb_last_ok[egg_id]     = time.time()
+            self._hb_mounted_at[egg_id]  = time.time()
+            self._hb_fail_streak[egg_id] = 0
             self._hb_fail_logged[egg_id] = False
             self.heartbeat_sensors[egg_id] = sensor_instance
             logger.info("Heartbeat sensor for egg #%d connected", egg_id)
@@ -666,22 +761,36 @@ class Sensor:
                         samples, overflowed = sensor_instance.read_fifo()
                     t_read = time.time()
                 except Exception as exc:
+                    self._hb_fail_streak[egg_id] += 1
                     # One short line per failure streak, not a traceback per poll.
                     if not self._hb_fail_logged[egg_id]:
                         self._hb_fail_logged[egg_id] = True
                         logger.warning(
                             "Heartbeat sensor read failed for egg #%d: %s", egg_id, exc
                         )
-                    if now - self._hb_last_ok[egg_id] >= HEARTBEAT_DROP_AFTER_S:
+                    # Make sure the failed transaction did not leave this egg's mux channel switched on
+                    with self._i2c_lock:
+                        self._mux_deselect_all()
+                    if (self._hb_fail_streak[egg_id] >= HEARTBEAT_DROP_AFTER_FAILS
+                            or now - self._hb_last_ok[egg_id] >= HEARTBEAT_DROP_AFTER_S):
+                        self._hb_drop_count[egg_id] += 1
+                        retry_s = min(HEARTBEAT_MAX_RETRY_S,
+                                      HEARTBEAT_RESCAN_INTERVAL_S * 2 ** (self._hb_drop_count[egg_id] - 1))
+                        self._hb_retry_after[egg_id] = time.time() + retry_s
                         logger.error(
-                            "Heartbeat sensor for egg #%d stopped responding -- "
-                            "unmounting it; will keep scanning for it", egg_id
+                            "Heartbeat sensor for egg #%d stopped responding (%d failed reads) -- "
+                            "unmounting it; will look for it again in %.0f s", egg_id,
+                            self._hb_fail_streak[egg_id], retry_s
                         )
                         self.heartbeat_sensors[egg_id] = None
                         self._hb_fail_logged[egg_id] = False
+                        self._hb_fail_streak[egg_id] = 0
                         self._reset_heartbeat_state(egg_id)
                     continue
                 self._hb_last_ok[egg_id] = now
+                self._hb_fail_streak[egg_id] = 0
+                if now - self._hb_mounted_at[egg_id] >= HEARTBEAT_HEALTHY_AFTER_S:
+                    self._hb_drop_count[egg_id] = 0   # it has been fine for a while: back to the normal retry rate
                 if self._hb_fail_logged[egg_id]:
                     self._hb_fail_logged[egg_id] = False
                     logger.info("Heartbeat sensor for egg #%d is responding again", egg_id)
@@ -1078,17 +1187,19 @@ class Sensor:
         if self.scd40 is None:
             self._maybe_reinit_scd40()
             if self.scd40 is None:
-                return
+                return True
 
         # Never wait forever for the shared bus
         if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
             now = time.time()
             if now - self._last_scd40_lock_warn >= 60:
                 self._last_scd40_lock_warn = now
-                logger.warning("SCD40: the I2C bus was busy for %.0f s -- skipping this read", SCD40_LOCK_TIMEOUT_S)
-            return
+                logger.warning("SCD40: the I2C bus was busy for %.0f s (held by %s) -- will retry in %.0f s",
+                               SCD40_LOCK_TIMEOUT_S, self._i2c_lock.describe_holder(), SCD40_BUSY_RETRY_S)
+            return False
         try:
             try:
+                self._mux_deselect_all()   # nothing behind the multiplexer may be connected while we talk to the SCD40
                 # Only touch .CO2 when a fresh sample is waiting: the driver otherwise hands back its old cached value
                 # forever, which would hide an SCD40 that has stopped measuring. This thread is the only reader, so
                 # checking data_ready here is safe.
@@ -1105,7 +1216,7 @@ class Sensor:
                 self._scd40_read_fails = 0
                 self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
                 self._maybe_reinit_scd40()
-            return
+            return True
         self._scd40_read_fails = 0
         now = time.time()
         if co2 is not None:
@@ -1118,19 +1229,27 @@ class Sensor:
             self.scd40 = None
             self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
             self._maybe_reinit_scd40()
+        return True
 
     def _scd40_loop(self):
         """Background thread: reads the SCD40 every SCD40_POLL_INTERVAL_S and keeps the cache fresh."""
         while not self._scd40_stop.is_set():
+            bus_free = True
             try:
-                self._read_co2_once()
+                bus_free = self._read_co2_once() is not False
             except Exception:
                 logger.exception("SCD40 poll failed")
             self._scd40_last_cycle = time.time()
-            # Right after a (re)start there is no sample yet (the first one takes ~5 s), so look again soon
-            # instead of leaving CO2 blank for a whole interval.
+            # Look again soon (instead of waiting a whole interval) if the bus was busy, or right after a (re)start
+            # when the first sample (~5 s) has not arrived yet.
             first_sample_pending = self._last_co2_ts < self._scd40_init_ts
-            self._scd40_stop.wait(6.0 if first_sample_pending else SCD40_POLL_INTERVAL_S)
+            if not bus_free:
+                wait_s = SCD40_BUSY_RETRY_S
+            elif first_sample_pending:
+                wait_s = 6.0
+            else:
+                wait_s = SCD40_POLL_INTERVAL_S
+            self._scd40_stop.wait(wait_s)
 
     def get_co2(self):
         """
