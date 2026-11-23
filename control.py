@@ -101,7 +101,7 @@ class Control:
     WATER_VALVE_PULSE_S = 0.5
 
     # Wait after a pulse before checking humidity again
-    HUMIDITY_VALVE_COOLDOWN_S = 1800.0
+    HUMIDITY_VALVE_COOLDOWN_S = 3600.0   # 1 hour
 
     # Vent servo angles in degrees. If the SG90 strains at CLOSED, raise it 2 to 3 degrees.
     VENT_SERVO_CLOSED_ANGLE_DEG = 0
