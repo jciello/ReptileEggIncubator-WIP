@@ -183,9 +183,8 @@ _state = {
     "temp_stalled": False,   # True when the temperature has sat at one value for TEMP_STALL_WINDOW_S and is not at the setpoint
 }
 _state_lock = threading.Lock()
-_state_updated = 0.0        # time.time() of the last finished sensor poll
+_state_updated = float("-inf")   # time.monotonic() of the last finished sensor poll
 _eggs_alive_latest = None   # refreshed on every poll, logged to the DB by _db_loop
-_last_water_poll = 0.0      # time.time() of the last HC-SR04 read
 
 # "Unable to reach temp setpoint" detection. The temperature has to stay at one value (readings within
 # TEMP_STALL_TOLERANCE_C of each other) for the whole window, and sit more than SETPOINT_REACHED_TOL_C from the setpoint:
@@ -193,16 +192,16 @@ _last_water_poll = 0.0      # time.time() of the last HC-SR04 read
 TEMP_STALL_WINDOW_S     = 10 * 60
 TEMP_STALL_TOLERANCE_C  = 0.15
 SETPOINT_REACHED_TOL_C  = 0.5
-_temp_history = collections.deque()   # (time.time(), temp), only the last TEMP_STALL_WINDOW_S plus a little
+_temp_history = collections.deque()   # (time.monotonic(), temp), only the last TEMP_STALL_WINDOW_S plus a little
 
 sensor = Sensor()
 control = Control(sensor=sensor)
 atexit.register(sensor.cleanup)
 
 #background thread settings that control how often the sensors are read and logged, and how often the database is purged
-ENV_POLL_INTERVAL       = 5   # temp, humidity, CO2 and water are re-read this often and /api/data (the dashboard) updates every time
+ENV_POLL_INTERVAL       = 5   # /api/data (the dashboard) is refreshed this often. This only re-reads the sensor module's caches (cheap): the
+                              # hardware itself is read by background threads -- DS18B20 ~1 s, SCD40 CO2 10 s, HC-SR04 water 10 s, DHT22 humidity 30 s
 DB_WRITE_INTERVAL       = 30  # the database gets one environment row this often, separately from the polling above
-WATER_POLL_INTERVAL     = 30  # the HC-SR04 is a bit-banged timing loop, so it is pinged less often than the rest
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
 PULSE_DB_WRITE_INTERVAL = 5
@@ -224,15 +223,15 @@ def _co2_retry_read(getter, attempts, delay_s):
 # if it doesn't finish in time that reading is None and the loop moves on.
 SENSOR_CALL_TIMEOUT_S = 15
 _inflight = {}        # name maps to a worker thread still running from an earlier call
-_inflight_warned = {}  # name maps to time.time() of the last "still stuck" warning
+_inflight_warned = {}  # name maps to time.monotonic() of the last "still stuck" warning
 
 def _guarded(name, fn):
     """Run fn() with a timeout and exception guard. Returns its result, or None on error/timeout."""
     prev = _inflight.get(name)
     if prev is not None and prev.is_alive():
         # the previous call never came back, so don't pile up more threads behind it
-        if time.time() - _inflight_warned.get(name, 0.0) >= 60:
-            _inflight_warned[name] = time.time()
+        if time.monotonic() - _inflight_warned.get(name, float("-inf")) >= 60:
+            _inflight_warned[name] = time.monotonic()
             log.error("%s read is still stuck from an earlier poll -- skipping it", name)
         return None
 
@@ -255,7 +254,7 @@ def _guarded(name, fn):
 
 def _temp_stalled(temp):
     """Record this reading and say whether the temperature has been stuck away from the setpoint for 10 minutes."""
-    now = time.time()
+    now = time.monotonic()
     if temp is None:                 # sensor offline: nothing to judge, start over once it is back
         _temp_history.clear()
         return False
@@ -282,23 +281,20 @@ def _read_sensors():
     2 = at/within the full threshold ("FULL").
     None = no echo received / GPIO pins never set up ("no sensor").
     """
-    global _last_water_poll
     new = {
         "temp":     _guarded("temperature", sensor.get_temperature),
         "humidity": _guarded("humidity", sensor.get_humidity),
         "co2":      _guarded("co2", sensor.get_co2),   # served from the SCD40 reader thread's cache, so no retries needed here
     }
-    # The water probe is a busy-wait timing loop that competes with the bit-banged DHT22 for the CPU, so it is
-    # only pinged every WATER_POLL_INTERVAL; in between, the previous water value stays in _state.
-    if time.time() - _last_water_poll >= WATER_POLL_INTERVAL:
-        _last_water_poll = time.time()
-        water_level = _guarded("water", sensor.get_water)
-        new["water"] = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
+    # The HC-SR04 is pinged by its own thread in sensor.py (every 10 s, never overlapping a DHT22 read), and get_water()
+    # only returns that cached level, so it is read on every poll like the other sensors.
+    water_level = _guarded("water", sensor.get_water)
+    new["water"] = _WATER_STATUS_BY_LEVEL.get(water_level) if water_level is not None else None
     new["temp_stalled"] = _temp_stalled(new["temp"])
     global _state_updated
     with _state_lock:
         _state.update(new)
-        _state_updated = time.time()
+        _state_updated = time.monotonic()
         snapshot = dict(_state)
     return snapshot
 
@@ -325,10 +321,10 @@ def _write_pulse_readings():
     except Exception as exc:
         log.error("DB pulse write error: %s", exc)
 
-_last_heartbeat_seen = {}   # egg_id maps to time.time() of its last confirmed heartbeat
+_last_heartbeat_seen = {}   # egg_id maps to time.monotonic() of its last confirmed heartbeat
 
 def _count_eggs_alive():
-    now = time.time()
+    now = time.monotonic()
     mounted = 0
     alive = 0
     for egg_id in range(Sensor.NUM_EGGS):
@@ -338,7 +334,7 @@ def _count_eggs_alive():
         status = sensor.get_heartbeat_status(egg_id)
         if status and status["present"] and status["bpm"]:
             _last_heartbeat_seen[egg_id] = now
-        if now - _last_heartbeat_seen.get(egg_id, 0.0) <= EGG_ALIVE_HOLD_S:
+        if now - _last_heartbeat_seen.get(egg_id, float("-inf")) <= EGG_ALIVE_HOLD_S:
             alive += 1
     return alive if mounted else None
 
@@ -425,7 +421,7 @@ def _env_loop():
     global _eggs_alive_latest
     next_run = 0.0
     while True:
-        now = time.time()
+        now = time.monotonic()
         if now >= next_run:
             next_run = now + ENV_POLL_INTERVAL
             try:
@@ -448,9 +444,9 @@ def _db_loop():
     """Logs the latest environment readings to the database every DB_WRITE_INTERVAL, independent of how
     often the sensors are polled. If the polling loop has stopped delivering fresh data, the row is
     written with empty readings instead of repeating stale values."""
-    next_write = time.time() + 10   # give the first sensor poll time to finish
+    next_write = time.monotonic() + 10   # give the first sensor poll time to finish
     while True:
-        now = time.time()
+        now = time.monotonic()
         if now >= next_write:
             next_write = now + DB_WRITE_INTERVAL
             try:
@@ -478,7 +474,7 @@ def _pulse_loop():
     next_pulse = 0.0
     next_purge = 0.0
     while True:
-        now = time.time()
+        now = time.monotonic()
         if now >= next_pulse:
             next_pulse = now + PULSE_DB_WRITE_INTERVAL
             try:

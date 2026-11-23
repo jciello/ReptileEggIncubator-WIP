@@ -23,7 +23,7 @@ _EXPECTED_PART_ID = 0x15
 
 # Hardware sample averaging. The ADC runs at 100 samples/s and the chip averages SAMPLE_AVERAGE of them
 # into each FIFO entry, so the FIFO fills at 100 / SAMPLE_AVERAGE samples/s (25/s at 4). The FIFO is 32 deep and
-# holds 1.28 s, so polling every ~0.5 s never overflows. Averaging also cuts noise ~2x. Keep in sync with HB_FS in sensor.py
+# holds 1.28 s, so a poll PERIOD (start of one sweep to the start of the next, sleep included) of ~0.5 s never overflows. Averaging also cuts noise ~2x. Keep in sync with HB_FS in sensor.py
 SAMPLE_AVERAGE   = 4                      
 SAMPLE_RATE_HZ   = 100 // SAMPLE_AVERAGE  # effective rate of the FIFO stream
 _SMP_AVE_BITS    = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[SAMPLE_AVERAGE]
@@ -133,8 +133,10 @@ class MAX30105:
     @property
     def ir(self) -> int:
         """
-        Latest raw IR sample from the FIFO. Returns 0 if no new sample is waiting. 
-        In Red-only mode it returns the Red value instead. 
+        Oldest UNREAD raw IR sample in the FIFO (not the newest), or 0 if nothing is waiting. Reading it CONSUMES that
+        sample, so do not use it on a sensor that read_fifo() is also draining (sensor.py's heartbeat thread): it would
+        steal samples from the stream and leave gaps. Use read_fifo() instead.
+        In Red-only mode it returns the Red value instead.
         """
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)
@@ -152,7 +154,7 @@ class MAX30105:
 
     @property
     def red(self) -> int:
-        """Latest raw Red sample from the FIFO. Returns 0 if none waiting."""
+        """Oldest unread raw Red sample (consumed by the read; see ir). Returns 0 if none waiting."""
         wr = self._read_reg(_REG_FIFO_WR_PTR)
         rd = self._read_reg(_REG_FIFO_RD_PTR)
         if wr == rd:

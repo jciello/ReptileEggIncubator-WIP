@@ -20,7 +20,11 @@ import adafruit_tca9548a
 
 logger = logging.getLogger(__name__)
 
-SAMPLE_RATE_SPS   = 50
+# Effective FIFO rate (ADC 100/s averaged by SAMPLE_AVERAGE), taken from the driver so it cannot go stale. This used to be
+# a hard coded 50. The PulseDetector filter constants below (DC_ALPHA, LP*_ALPHA, ...) are deliberately left as they were:
+# MIN_AMPLITUDE / MIN_PERFUSION_INDEX and heartbeat_calibration.json were measured through these exact filters, so changing
+# them would invalidate a saved calibration. Re-run calibrate_heartbeat() if you ever retune them for the 25 Hz stream.
+SAMPLE_RATE_SPS   = int(package_max30105.SAMPLE_RATE_HZ)
 SAMPLE_PERIOD_SEC = 1.0 / SAMPLE_RATE_SPS
 
 DC_ALPHA            = 0.02
@@ -106,6 +110,10 @@ def _percentile(values, pct):
 # (32 / 25 = 1.28 s). Polling too slowly overflows the FIFO and the spectral detector sees its own
 # polling as a ~60 BPM "heartbeat".
 HEARTBEAT_POLL_INTERVAL = 0.5
+# The loop is scheduled on a fixed deadline (start of sweep to start of sweep), so the period really is
+# HEARTBEAT_POLL_INTERVAL and does not drift by the sweep time. If a sweep alone takes longer than this, the FIFO
+# (1.28 s deep) is at risk, so it is logged (at most once a minute).
+HEARTBEAT_SWEEP_WARN_S = 1.0
 
 # Heartbeat sensors can be plugged in at any time, and the poll loop mounts unmounted ones as soon as they answer.
 HEARTBEAT_RESCAN_INTERVAL_S = 50.0
@@ -134,14 +142,16 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_READ_ATTEMPTS = 3
 SCD40_RETRY_GAP_S   = 0.3
 
-# The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
-# keep serving the last good value for this long before reporting None.
-SCD40_POLL_INTERVAL_S = 60.0  # CO2 is read (and the dashboard value updates) this often; the SCD40 itself makes a sample every ~5 s
+# The SCD40 makes a new CO2 sample about every 5 s. Reading it is a few ms on the bus, so it is read every 10 s
+# (it used to be 60 s, which made the dashboard and control.py's CO2 vent logic act on data up to a minute old).
+SCD40_POLL_INTERVAL_S = 10.0
 SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long = the SCD40 lost its measurement mode (e.g. a power dip): restart it
-SCD40_LOCK_TIMEOUT_S  = 5.0
-SCD40_STUCK_BUS_S      = 20.0  # an I2C transaction never takes this long: the bus lock must have leaked, so it is forced free
-SCD40_BUSY_RETRY_S    = 3.0   # if the bus was busy, try again after this instead of waiting a whole poll interval   # longest the reader waits for the shared I2C bus before skipping that read
-SCD40_MAX_STALE_S = 150.0   # must exceed SCD40_POLL_INTERVAL_S by enough to ride out one missed read
+SCD40_LOCK_TIMEOUT_S  = 5.0     # longest the reader waits for the shared I2C bus before skipping that read
+SCD40_STUCK_BUS_S     = 20.0    # an I2C transaction never takes this long: the bus lock must have leaked, so it is forced free
+SCD40_BUSY_RETRY_S    = 3.0     # if the bus was busy, try again after this instead of waiting a whole poll interval
+# If a read fails, keep serving the last good value this long before reporting None. It must exceed
+# SCD40_POLL_INTERVAL_S by enough to ride out a few missed reads.
+SCD40_MAX_STALE_S = 60.0
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
 # and a line on every confirmed beat.
@@ -486,12 +496,28 @@ class Sensor:
         GPIO.setwarnings(False)
 
         # One lock per physical sensor, because the DHT22 and HC SR04 are bit banged GPIO timing loops that corrupt
-        # each other if two threads hit them at once, and app.py and control.py both read them.
+        # each other if two threads hit them at once. The water thread also takes _dht_lock (always _dht_lock first, then
+        # _water_lock) so its busy-wait never overlaps a DHT22 read.
         self._dht_lock      = threading.Lock()
         self._onewire_lock  = threading.Lock()
         self._onewire_fail_since = None
-        self._last_onewire_reset = 0.0
+        self._last_onewire_reset = float("-inf")
         self._water_lock    = threading.Lock()
+        # HC-SR04 readings come from a background thread (see _water_loop) and are served from this cache, so neither
+        # app.py nor control.py ever blocks on the ~0.4 s busy-wait of 5 pings.
+        self._water_cache_lock    = threading.Lock()
+        self._last_water_distance = None
+        self._last_water_ts       = float("-inf")
+        self._water_first         = threading.Event()
+        self._water_stop          = threading.Event()
+        self._water_thread        = None
+        # Same for the DS18B20: a sysfs read blocks ~0.75 s while the sensor converts, which used to stretch control.py's
+        # 1 s loop to ~1.75 s and queue app.py's reads behind it.
+        self._temp_cache_lock = threading.Lock()
+        self._last_temp       = None
+        self._last_temp_ts    = float("-inf")
+        self._onewire_first   = threading.Event()
+        self._onewire_stop    = threading.Event()
 
         # The DHT22 is powered through an IRLZ44N so it can be rebooted by cutting power (see
         # _power_cycle_dht()). Power it up and let it boot before creating the driver.
@@ -501,33 +527,35 @@ class Sensor:
         # Last good DHT22 reading, which _dht_loop updates and get_humidity() serves.
         self._dht_cache_lock    = threading.Lock()
         self._last_humidity     = None
-        self._last_humidity_ts  = 0.0
+        self._last_humidity_ts  = float("-inf")
         self._dht_consecutive_fails   = 0
-        self._last_dht_err_log_ts     = 0.0
-        self._last_dht_power_cycle_ts = 0.0
+        self._last_dht_err_log_ts     = float("-inf")
+        self._last_dht_power_cycle_ts = float("-inf")
         self._dht_stop   = threading.Event()
         self._dht_thread = threading.Thread(target=self._dht_loop, daemon=True)
         self._dht_thread.start()
 
         self._load_onewire_kernel_modules()
         self._check_onewire_devices()
+        self._onewire_thread = threading.Thread(target=self._onewire_loop, name="onewire-loop", daemon=True)
+        self._onewire_thread.start()
 
         # One lock for every transaction on the shared I2C bus (the SCD40 and the muxed MAX30105s), which
         # the heartbeat thread, app.py's poll and control.py's loop all touch.
         self._i2c_lock = _FairLock(on_release=self._heal_bus_lock)
-        self._last_bus_heal_log = 0.0
+        self._last_bus_heal_log = float("-inf")
 
         self.i2c = None
         self.scd40 = None
         # Last good SCD40 reading, served between the sensor's ~5 s samples
         # and through brief read hiccups (see get_co2()).
         self._last_co2    = None
-        self._last_co2_ts = 0.0
+        self._last_co2_ts = float("-inf")
         self._scd40_read_fails = 0
-        self._last_scd40_lock_warn = 0.0
-        self._last_scd40_hang_warn = 0.0
-        self._scd40_last_cycle = time.time()
-        self._scd40_init_ts = time.time()   # when the SCD40 was last (re)started
+        self._last_scd40_lock_warn = float("-inf")
+        self._last_scd40_hang_warn = float("-inf")
+        self._scd40_last_cycle = time.monotonic()
+        self._scd40_init_ts = time.monotonic()   # when the SCD40 was last (re)started
         self._scd40_not_ready_since = None  # first of a run of reads where it answered but had no sample
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
@@ -537,7 +565,7 @@ class Sensor:
 
         if self.i2c is not None:
             self._init_scd40(attempts=SCD40_INIT_MAX_ATTEMPTS, delay_s=SCD40_INIT_RETRY_DELAY_S)
-        self._last_scd40_reinit_attempt = time.time()
+        self._last_scd40_reinit_attempt = time.monotonic()
 
         self.heartbeat_sensors = [None] * self.NUM_EGGS
         self._mux = None  # created lazily by _get_mux() and kept so rescans reuse it
@@ -564,17 +592,18 @@ class Sensor:
 
         self._ir_amps  = [IR_LED_AMPLITUDE_DEFAULT  for _ in range(self.NUM_EGGS)]
         self._red_amps = [RED_LED_AMPLITUDE_DEFAULT for _ in range(self.NUM_EGGS)]
-        self._last_agc = [0.0 for _ in range(self.NUM_EGGS)]
+        self._last_agc = [float("-inf") for _ in range(self.NUM_EGGS)]
         self._hb_absent_since = [None for _ in range(self.NUM_EGGS)]
-        self._last_debug_log = [0.0 for _ in range(self.NUM_EGGS)]
+        self._last_debug_log = [float("-inf") for _ in range(self.NUM_EGGS)]
 
-        self._hb_last_ok     = [time.time() for _ in range(self.NUM_EGGS)]
+        self._hb_last_ok     = [time.monotonic() for _ in range(self.NUM_EGGS)]
         self._hb_fail_logged = [False for _ in range(self.NUM_EGGS)]
         self._hb_fail_streak = [0 for _ in range(self.NUM_EGGS)]      # consecutive failed reads
         self._hb_drop_count  = [0 for _ in range(self.NUM_EGGS)]      # drops since it last stayed healthy
         self._hb_retry_after = [0.0 for _ in range(self.NUM_EGGS)]    # no remount attempts before this time
-        self._hb_mounted_at  = [time.time() for _ in range(self.NUM_EGGS)]
-        self._last_hb_rescan = time.time()
+        self._hb_mounted_at  = [time.monotonic() for _ in range(self.NUM_EGGS)]
+        self._last_hb_rescan = time.monotonic()
+        self._last_sweep_warn = float("-inf")
 
         self._cal_active  = False
         self._cal_samples = {}   # egg_id maps to [(amplitude, perfusion_index), ...] while present
@@ -601,6 +630,8 @@ class Sensor:
             GPIO.output(self.TRIG_PIN, GPIO.LOW)
             time.sleep(0.05)  # let the sensor settle before first ping
             self._water_sensor_ready = True
+            self._water_thread = threading.Thread(target=self._water_loop, name="water-loop", daemon=True)
+            self._water_thread.start()
         except Exception:
             logger.exception(
                 "Failed to set up HC-SR04 water level sensor on GPIO%d/GPIO%d",
@@ -654,7 +685,7 @@ class Sensor:
             i2c.unlock()            # set although nobody should own it: it leaked
         except Exception:
             return False
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_bus_heal_log >= 30:
             self._last_bus_heal_log = now
             logger.warning("A failed I2C transaction left the bus lock set -- released it")
@@ -763,7 +794,7 @@ class Sensor:
                 return
             if self.heartbeat_sensors[egg_id] is not None:
                 continue
-            if time.time() < self._hb_retry_after[egg_id]:
+            if time.monotonic() < self._hb_retry_after[egg_id]:
                 continue   # recently dropped for errors: give the bus a rest before trying again
             with self._i2c_lock:
                 sensor_instance = self._try_mount_heartbeat(egg_id, quiet=True)
@@ -772,8 +803,8 @@ class Sensor:
             if sensor_instance is None:
                 continue
             self._reset_heartbeat_state(egg_id)
-            self._hb_last_ok[egg_id]     = time.time()
-            self._hb_mounted_at[egg_id]  = time.time()
+            self._hb_last_ok[egg_id]     = time.monotonic()
+            self._hb_mounted_at[egg_id]  = time.monotonic()
             self._hb_fail_streak[egg_id] = 0
             self._hb_fail_logged[egg_id] = False
             self.heartbeat_sensors[egg_id] = sensor_instance
@@ -785,8 +816,10 @@ class Sensor:
         flags, and run an AGC pass that nudges LED current toward a target DC level so shell thickness or
         distance does not clip or starve the signal.
         """
+        next_poll = time.monotonic()
         while not self._heartbeat_stop.is_set():
-            now = time.time()
+            now = time.monotonic()
+            sweep_start = now
 
             if now - self._last_hb_rescan >= HEARTBEAT_RESCAN_INTERVAL_S:
                 self._last_hb_rescan = now
@@ -799,10 +832,13 @@ class Sensor:
                 if sensor_instance is None:
                     continue
 
+                # Fresh clock for every egg: `now` taken at the start of the sweep would be stale by the time the later
+                # eggs are reached (and much more so if an earlier sensor was slow).
+                now = time.monotonic()
                 try:
                     with self._i2c_lock:
                         samples, overflowed = sensor_instance.read_fifo()
-                    t_read = time.time()
+                    t_read = time.monotonic()
                 except Exception as exc:
                     self._hb_fail_streak[egg_id] += 1
                     # One short line per failure streak, not a traceback per poll.
@@ -819,7 +855,7 @@ class Sensor:
                         self._hb_drop_count[egg_id] += 1
                         retry_s = min(HEARTBEAT_MAX_RETRY_S,
                                       HEARTBEAT_RESCAN_INTERVAL_S * 2 ** (self._hb_drop_count[egg_id] - 1))
-                        self._hb_retry_after[egg_id] = time.time() + retry_s
+                        self._hb_retry_after[egg_id] = time.monotonic() + retry_s
                         logger.error(
                             "Heartbeat sensor for egg #%d stopped responding (%d failed reads) -- "
                             "unmounting it; will look for it again in %.0f s", egg_id,
@@ -830,6 +866,7 @@ class Sensor:
                         self._hb_fail_streak[egg_id] = 0
                         self._reset_heartbeat_state(egg_id)
                     continue
+                now = t_read   # every timestamp below belongs to the moment this egg's FIFO was drained
                 self._hb_last_ok[egg_id] = now
                 self._hb_fail_streak[egg_id] = 0
                 if now - self._hb_mounted_at[egg_id] >= HEARTBEAT_HEALTHY_AFTER_S:
@@ -996,7 +1033,19 @@ class Sensor:
                         egg_id,
                     )
 
-            time.sleep(HEARTBEAT_POLL_INTERVAL)
+            sweep_s = time.monotonic() - sweep_start
+            if sweep_s > HEARTBEAT_SWEEP_WARN_S and time.monotonic() - self._last_sweep_warn >= 60:
+                self._last_sweep_warn = time.monotonic()
+                logger.warning(
+                    "Heartbeat sweep took %.2f s (> %.1f s): the 1.28 s FIFO may overflow -- check the I2C bus",
+                    sweep_s, HEARTBEAT_SWEEP_WARN_S,
+                )
+            next_poll += HEARTBEAT_POLL_INTERVAL
+            delay = next_poll - time.monotonic()
+            if delay < 0:
+                next_poll = time.monotonic()   # fell behind: do not burst to catch up
+                delay = 0.0
+            self._heartbeat_stop.wait(delay)
 
     # DHT22 data pin is GPIO27 (header pin 13), board.D27.
     DHT22_PIN = board.D27
@@ -1008,7 +1057,10 @@ class Sensor:
 
     DHT_POLL_INTERVAL_S = 30
     # Keep serving the last good humidity this long so a few bad reads or a power cycle don't drop it to None.
-    DHT_MAX_STALE_S = 150
+    # Must outlast a full failure -> power cycle -> first good read: 3 failed polls (~40 s each: ~10 s of retries + the 30 s
+    # wait), the 4 s power cycle and one more 30 s wait add up to ~155 s, so 150 dropped humidity to None right before
+    # the sensor recovered.
+    DHT_MAX_STALE_S = 200
     # This many failed polls in a row (3 x 30 s) means the sensor is wedged, so reboot it through the MOSFET.
     # A single checksum error is normal and does not count.
     DHT_FAILS_BEFORE_POWER_CYCLE = 3
@@ -1025,7 +1077,7 @@ class Sensor:
         Reboot the DHT22 by cutting its power through the IRLZ44N and re-creating the driver.
         Rate-limited by DHT_POWER_CYCLE_MIN_INTERVAL_S.
         """
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_dht_power_cycle_ts < self.DHT_POWER_CYCLE_MIN_INTERVAL_S:
             return
         self._last_dht_power_cycle_ts = now
@@ -1072,8 +1124,8 @@ class Sensor:
             except RuntimeError as exc:
                 # Normal now and then, so logged at most every 30 s.
                 if (attempt == self.DHT_READ_ATTEMPTS - 1
-                        and time.time() - self._last_dht_err_log_ts >= 30):
-                    self._last_dht_err_log_ts = time.time()
+                        and time.monotonic() - self._last_dht_err_log_ts >= 30):
+                    self._last_dht_err_log_ts = time.monotonic()
                     logger.warning(
                         "DHT22: all %d read attempts failed (last error: %s)",
                         self.DHT_READ_ATTEMPTS, exc,
@@ -1094,7 +1146,7 @@ class Sensor:
                 self._dht_consecutive_fails = 0
                 with self._dht_cache_lock:
                     self._last_humidity    = humidity
-                    self._last_humidity_ts = time.time()
+                    self._last_humidity_ts = time.monotonic()
             else:
                 self._dht_consecutive_fails += 1
                 if self._dht_consecutive_fails >= self.DHT_FAILS_BEFORE_POWER_CYCLE:
@@ -1108,7 +1160,7 @@ class Sensor:
         """
         with self._dht_cache_lock:
             if (self._last_humidity is not None
-                    and time.time() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
+                    and time.monotonic() - self._last_humidity_ts < self.DHT_MAX_STALE_S):
                 return self._last_humidity
         return None
 
@@ -1123,27 +1175,56 @@ class Sensor:
     ONEWIRE_FAIL_S_BEFORE_RESET = 30.0
     ONEWIRE_RESET_INTERVAL_S    = 120.0
 
+    ONEWIRE_POLL_INTERVAL_S = 1.0   # pause between reads (a read itself takes ~0.75 s)
+    # Serve the cache for at most this long. Short, because control.py holds its own last good value for 10 s after this.
+    ONEWIRE_MAX_STALE_S = 5.0
+
     def get_temperature(self):
-        """DS18B20 temperature in C, or None. If there has been no valid reading for
-        ONEWIRE_FAIL_S_BEFORE_RESET, reloads the 1-Wire kernel modules (rate-limited)."""
-        temp = self._read_onewire()
-        now = time.time()
-
-        if temp is not None:
-            if self._onewire_fail_since is not None:
-                logger.info("DS18B20 is reading again")
-            self._onewire_fail_since = None
-            return temp
-
-        if self._onewire_fail_since is None:
-            self._onewire_fail_since = now
-        elif (now - self._onewire_fail_since >= self.ONEWIRE_FAIL_S_BEFORE_RESET
-                and now - self._last_onewire_reset >= self.ONEWIRE_RESET_INTERVAL_S):
-            self._reset_onewire(now - self._onewire_fail_since)
+        """
+        Latest DS18B20 temperature in C from the reader thread's cache, or None if there has been no valid reading
+        for ONEWIRE_MAX_STALE_S. Never touches the 1-Wire bus, so it is cheap to call from any thread.
+        """
+        if self._last_temp_ts == float("-inf"):
+            self._onewire_first.wait(timeout=4.0)   # startup: let the first read finish
+        with self._temp_cache_lock:
+            if (self._last_temp is not None
+                    and time.monotonic() - self._last_temp_ts < self.ONEWIRE_MAX_STALE_S):
+                return self._last_temp
         return None
 
+    def _onewire_loop(self):
+        """
+        Background thread: reads the DS18B20 every ONEWIRE_POLL_INTERVAL_S. If there has been no valid reading for
+        ONEWIRE_FAIL_S_BEFORE_RESET, reloads the 1-Wire kernel modules (rate-limited).
+        """
+        while not self._onewire_stop.is_set():
+            try:
+                temp = self._read_onewire()
+            except Exception:
+                logger.exception("DS18B20 poll failed")
+                temp = None
+            now = time.monotonic()
+            if temp is not None:
+                if self._onewire_fail_since is not None:
+                    logger.info("DS18B20 is reading again")
+                self._onewire_fail_since = None
+                with self._temp_cache_lock:
+                    self._last_temp = temp
+                    self._last_temp_ts = now
+            else:
+                if self._onewire_fail_since is None:
+                    self._onewire_fail_since = now
+                elif (now - self._onewire_fail_since >= self.ONEWIRE_FAIL_S_BEFORE_RESET
+                        and now - self._last_onewire_reset >= self.ONEWIRE_RESET_INTERVAL_S):
+                    try:
+                        self._reset_onewire(now - self._onewire_fail_since)
+                    except Exception:
+                        logger.exception("DS18B20 1-Wire reset failed")
+            self._onewire_first.set()
+            self._onewire_stop.wait(self.ONEWIRE_POLL_INTERVAL_S)
+
     def _reset_onewire(self, down_for_s):
-        self._last_onewire_reset = time.time()
+        self._last_onewire_reset = time.monotonic()
         logger.warning("DS18B20: no valid reading for %.0f s -- reloading 1-Wire kernel modules",
                        down_for_s)
         with self._onewire_lock:
@@ -1190,7 +1271,7 @@ class Sensor:
                 with self._i2c_lock:
                     self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
                     self.scd40.start_periodic_measurement()
-                self._scd40_init_ts = time.time()
+                self._scd40_init_ts = time.monotonic()
                 if attempt > 1:
                     logger.info("SCD40 initialized on attempt %d/%d", attempt, attempts)
                 return True
@@ -1213,7 +1294,7 @@ class Sensor:
         """
         if self.i2c is None:
             return
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_scd40_reinit_attempt < SCD40_REINIT_INTERVAL_S:
             return
         self._last_scd40_reinit_attempt = now
@@ -1239,7 +1320,7 @@ class Sensor:
         for attempt in range(1, SCD40_READ_ATTEMPTS + 1):
             # Never wait forever for the shared bus
             if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
-                now = time.time()
+                now = time.monotonic()
                 if now - self._last_scd40_lock_warn >= 60:
                     self._last_scd40_lock_warn = now
                     logger.warning("SCD40: the I2C bus was busy for %.0f s (held by %s) -- will retry in %.0f s",
@@ -1277,12 +1358,12 @@ class Sensor:
                 logger.warning("SCD40 stopped responding -- resetting it")
                 self.scd40 = None
                 self._scd40_read_fails = 0
-                self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
+                self._last_scd40_reinit_attempt = float("-inf")   # let the first retry happen immediately
                 self._maybe_reinit_scd40()
             return True
 
         self._scd40_read_fails = 0
-        now = time.time()
+        now = time.monotonic()
         if co2 is not None:
             self._last_co2    = co2
             self._last_co2_ts = now
@@ -1296,7 +1377,7 @@ class Sensor:
             logger.warning("SCD40 has produced no new sample for %.0f s -- restarting it", SCD40_NO_SAMPLE_RESET_S)
             self.scd40 = None
             self._scd40_not_ready_since = None
-            self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
+            self._last_scd40_reinit_attempt = float("-inf")   # let the first retry happen immediately
             self._maybe_reinit_scd40()
         return True
 
@@ -1308,7 +1389,7 @@ class Sensor:
                 bus_free = self._read_co2_once() is not False
             except Exception:
                 logger.exception("SCD40 poll failed")
-            self._scd40_last_cycle = time.time()
+            self._scd40_last_cycle = time.monotonic()
             # Look again soon (instead of waiting a whole interval) if the bus was busy, or right after a (re)start
             # when the first sample (~5 s) has not arrived yet.
             first_sample_pending = self._last_co2_ts < self._scd40_init_ts
@@ -1325,7 +1406,7 @@ class Sensor:
         Latest SCD40 CO2 in ppm from the reader thread's cache, or None if there has been no good reading for
         SCD40_MAX_STALE_S. Never touches the I2C bus, so it is cheap and safe to call from any thread.
         """
-        now = time.time()
+        now = time.monotonic()
         if self._last_co2 is not None and now - self._last_co2_ts < SCD40_MAX_STALE_S:
             return self._last_co2
         # No fresh value: if the reader thread has not even finished a cycle lately, one of its I2C calls is hung
@@ -1523,16 +1604,16 @@ class Sensor:
         time.sleep(self.TRIGGER_PULSE_S)
         GPIO.output(self.TRIG_PIN, GPIO.LOW)
 
-        deadline = time.time() + self.ECHO_TIMEOUT_S
-        pulse_start = time.time()
+        deadline = time.monotonic() + self.ECHO_TIMEOUT_S
+        pulse_start = time.monotonic()
         while GPIO.input(self.ECHO_PIN) == GPIO.LOW:
-            pulse_start = time.time()
+            pulse_start = time.monotonic()
             if pulse_start > deadline:
                 return None
 
         pulse_end = pulse_start
         while GPIO.input(self.ECHO_PIN) == GPIO.HIGH:
-            pulse_end = time.time()
+            pulse_end = time.monotonic()
             if pulse_end > deadline:
                 return None
 
@@ -1569,19 +1650,51 @@ class Sensor:
                 return v0 + frac * (v1 - v0)
         return pts[-1][1]
 
-    def get_water_ml(self):
+    WATER_POLL_INTERVAL_S = 10.0   # how often the background thread pings the HC-SR04
+    WATER_MAX_STALE_S     = 90.0   # serve the last good distance for at most this long, then None
+
+    def _ping_water(self):
         """
-        Estimated water in ml (0 to ~900), or None if the sensor isn't set up or got no echo.
-        Blind-zone distances read as full.
+        One median distance reading (cm), or None. Takes the DHT22 lock first so the HC-SR04 busy-wait never overlaps a
+        bit-banged DHT22 read (both are CPU timing loops). Lock order is always _dht_lock then _water_lock.
         """
+        with self._dht_lock:
+            with self._water_lock:
+                return self._read_water_distance_cm()
+
+    def _water_loop(self):
+        """Background thread: pings the HC-SR04 every WATER_POLL_INTERVAL_S and keeps the cache fresh."""
+        while not self._water_stop.is_set():
+            try:
+                distance_cm = self._ping_water()
+            except Exception:
+                logger.exception("Failed to read HC-SR04 water level sensor")
+                distance_cm = None
+            if distance_cm is not None:
+                with self._water_cache_lock:
+                    self._last_water_distance = distance_cm
+                    self._last_water_ts = time.monotonic()
+            self._water_first.set()
+            self._water_stop.wait(self.WATER_POLL_INTERVAL_S)
+
+    def _cached_water_distance(self):
+        """Last good distance in cm from the reader thread, or None (no sensor / no echo for WATER_MAX_STALE_S)."""
         if not self._water_sensor_ready:
             return None
-        try:
-            with self._water_lock:
-                distance_cm = self._read_water_distance_cm()
-        except Exception:
-            logger.exception("Failed to read HC-SR04 water level sensor")
-            return None
+        if self._last_water_ts == float("-inf"):
+            self._water_first.wait(timeout=3.0)   # startup: let the first ping finish
+        with self._water_cache_lock:
+            if (self._last_water_distance is not None
+                    and time.monotonic() - self._last_water_ts < self.WATER_MAX_STALE_S):
+                return self._last_water_distance
+        return None
+
+    def get_water_ml(self):
+        """
+        Estimated water in ml (0 to ~900) from the cached ping, or None if the sensor isn't set up or has had no echo
+        lately. Blind-zone distances read as full. Never pings, so it is cheap to call from any thread.
+        """
+        distance_cm = self._cached_water_distance()
         if distance_cm is None:
             return None
         if distance_cm < self.WATER_MIN_VALID_CM:
@@ -1600,18 +1713,11 @@ class Sensor:
 
     def get_water(self):
         """
-        Water level of the inverted bottle: 0 (LOW) once the water surface is WATER_LOW_CM or farther from the
-        sensor, 2 (FULL) if volume >= WATER_FULL_ML, 1 (OK) otherwise, or None if the pins are not set up or
-        no echo came back.
+        Water level of the inverted bottle from the cached ping: 0 (LOW) once the water surface is WATER_LOW_CM or farther
+        from the sensor, 2 (FULL) if volume >= WATER_FULL_ML, 1 (OK) otherwise, or None if the pins are not set up or
+        no echo has come back for WATER_MAX_STALE_S. Never pings, so it is cheap to call from any thread.
         """
-        if not self._water_sensor_ready:
-            return None
-        try:
-            with self._water_lock:
-                distance_cm = self._read_water_distance_cm()
-        except Exception:
-            logger.exception("Failed to read HC-SR04 water level sensor")
-            return None
+        distance_cm = self._cached_water_distance()
         if distance_cm is None:
             return None
         return self._classify_water(distance_cm)
@@ -1624,12 +1730,13 @@ class Sensor:
         if not self._water_sensor_ready:
             return {"ready": False}
         raw = []
-        with self._water_lock:
-            for i in range(self.WATER_SAMPLES):
-                d = self._measure_water_distance_cm()
-                raw.append(None if d is None else round(d, 2))
-                if i < self.WATER_SAMPLES - 1:
-                    time.sleep(self.WATER_PING_GAP_S)
+        with self._dht_lock:
+            with self._water_lock:
+                for i in range(self.WATER_SAMPLES):
+                    d = self._measure_water_distance_cm()
+                    raw.append(None if d is None else round(d, 2))
+                    if i < self.WATER_SAMPLES - 1:
+                        time.sleep(self.WATER_PING_GAP_S)
         valid = sorted(d for d in raw if d is not None)
         distance = valid[len(valid) // 2] if valid else None
         ml = level = None
@@ -1657,6 +1764,12 @@ class Sensor:
 
         self._scd40_stop.set()
         self._scd40_thread.join(timeout=2)
+
+        self._water_stop.set()
+        if self._water_thread is not None:
+            self._water_thread.join(timeout=2)
+        self._onewire_stop.set()
+        self._onewire_thread.join(timeout=3)
 
         self._dht_stop.set()
         self._dht_thread.join(timeout=5)

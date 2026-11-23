@@ -73,7 +73,12 @@ class Control:
     # then fail safe (outputs off).
     TEMP_HOLD_LAST_GOOD_S = 10.0
 
-    # Exhaust/vent check interval. Matches app.py's poll cadence, since the DHT22 shouldn't be polled faster.
+    # Longest time step the PID will integrate over. After a sensor dropout the first update would otherwise see a dt
+    # covering the whole outage and slam the integral term to its windup limit.
+    PID_MAX_DT_S = 5.0
+
+    # Exhaust/vent check interval. Humidity (DHT22, every 30 s) and CO2 (SCD40, every 10 s) are served from the sensor
+    # module's caches, so a check is cheap and never touches the hardware; it just sees the freshest cached value.
     EXHAUST_CHECK_INTERVAL_S = 5.0
 
     # None disables a limit until set_humidity_limits() / set_co2_limits() is called.
@@ -81,7 +86,8 @@ class Control:
     DEFAULT_HUMIDITY_MAX = None
     DEFAULT_CO2_MAX = None
 
-    # Water level check interval (same reasoning as EXHAUST_CHECK_INTERVAL_S).
+    # Water level check interval. get_water() now serves the HC-SR04 reader thread's cache (pinged every 10 s), so this
+    # no longer blocks the control loop for the ~0.4 s of a 5 ping burst.
     WATER_CHECK_INTERVAL_S = 5.0
 
     # Control loop watchdog. regulate_temp() can hang inside a sensor read or on a lock held by another thread,
@@ -173,12 +179,12 @@ class Control:
         # Set at the start of cleanup() so the loop can't reopen the vent.
         self._shutting_down = False
         self._cleaned_up = False
-        self._last_exhaust_check_time = 0.0
-        self._last_water_check_time = 0.0
+        self._last_exhaust_check_time = float("-inf")
+        self._last_water_check_time = float("-inf")
         self._last_water_level = None
         self._humidity_valve_burst_active = False
         self._humidity_valve_burst_started_at = 0.0
-        self._last_humidity_valve_check_time = 0.0
+        self._last_humidity_valve_check_time = float("-inf")
         self._valve_pulse_timer = None
         self._valve_pulse_lock = threading.Lock()
 
@@ -202,7 +208,8 @@ class Control:
 
         # Output is Peltier duty cycle in %. P=40 means 1 degC of error = 40% duty, and I can add up to
         # 0.5 * 100 = 50%. D is off (the DS18B20 is noisy).
-        self.pid = PID(P=40.0, I=0.5, D=0.0)
+        # The PID is fed time.monotonic() (immune to NTP clock steps), so its start time must be on the same clock.
+        self.pid = PID(P=40.0, I=0.5, D=0.0, current_time=time.monotonic())
         self._boost_active = False
         self.pid.setWindup(100.0)
         self.pid.SetPoint = self.target_temperature
@@ -212,14 +219,14 @@ class Control:
         self._stop_event = threading.Event()
         self._loop_thread = None
         self._watchdog_thread = None
-        self._last_loop_progress = time.time()
+        self._last_loop_progress = time.monotonic()
         self._watchdog_tripped = False
         self._last_vent_state = None   # (too_hot, too_humid, too_much_co2) at the last ventilation check
 
         # Last logged drive state and time, for _log_drive_status().
         self._last_drive_state = "IDLE"
         self._last_good_temp = None   # (temp_c, timestamp)
-        self._last_status_log_time = 0.0
+        self._last_status_log_time = float("-inf")
 
         logger.info(
             "Peltier control initialized: target=%.1fC range=[%.1f, %.1f]C "
@@ -293,9 +300,9 @@ class Control:
         current_temp = self.sensor.get_temperature()
 
         if current_temp is not None:
-            self._last_good_temp = (current_temp, time.time())
+            self._last_good_temp = (current_temp, time.monotonic())
         elif (self._last_good_temp is not None
-                and time.time() - self._last_good_temp[1] < self.TEMP_HOLD_LAST_GOOD_S):
+                and time.monotonic() - self._last_good_temp[1] < self.TEMP_HOLD_LAST_GOOD_S):
             # Brief 1 Wire dropout, so ride through on the last good reading.
             current_temp = self._last_good_temp[0]
             logger.debug("Temperature read failed; holding last good %.2fC", current_temp)
@@ -321,7 +328,10 @@ class Control:
             elif error > self.HEAT_BOOST_REENTER_C:
                 self._boost_active = True           # fell far behind so boost again
             boosting = self._boost_active
-            self.pid.update(current_temp)
+            now_m = time.monotonic()
+            if now_m - self.pid.last_time > self.PID_MAX_DT_S:
+                self.pid.last_time = now_m - self.PID_MAX_DT_S
+            self.pid.update(current_temp, current_time=now_m)
             if boosting:
                 # hold the integral at zero during the boost so it does not overshoot afterward.
                 self.pid.ITerm = 0.0
@@ -356,7 +366,7 @@ class Control:
           - Vent: OPEN if humidity > humidity_max or CO2 > co2_max, otherwise CLOSED.
             Not temperature-gated.
         """
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_exhaust_check_time < self.EXHAUST_CHECK_INTERVAL_S:
             return
         self._last_exhaust_check_time = now
@@ -410,7 +420,7 @@ class Control:
         it immediately. A None reading is treated like OK. The level read is throttled to
         WATER_CHECK_INTERVAL_S.
         """
-        now = time.time()
+        now = time.monotonic()
 
         if now - self._last_water_check_time >= self.WATER_CHECK_INTERVAL_S:
             self._last_water_check_time = now
@@ -470,7 +480,7 @@ class Control:
 
     def _log_drive_status(self, state, duty_cycle, current_temp, target):
         """Log immediately on a drive-state change, otherwise every STATUS_LOG_INTERVAL_S."""
-        now = time.time()
+        now = time.monotonic()
 
         if current_temp is None:
             # No reading, so the PID is running blind and we always warn.
@@ -519,7 +529,7 @@ class Control:
             return
 
         self._stop_event.clear()
-        self._last_loop_progress = time.time()
+        self._last_loop_progress = time.monotonic()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._loop_thread.start()
         self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
@@ -538,18 +548,26 @@ class Control:
         logger.info("Peltier control loop stopped")
 
     def _run_loop(self):
+        # Fixed-deadline schedule: the period is control_interval_s from start to start, not interval + however long
+        # regulate_temp() took.
+        next_t = time.monotonic()
         while not self._stop_event.is_set():
             try:
                 self.regulate_temp()
             except Exception:
                 logger.exception("Error in temperature control loop")
-            self._last_loop_progress = time.time()   # only reached if regulate_temp() came back
-            self._stop_event.wait(self.control_interval_s)
+            self._last_loop_progress = time.monotonic()   # only reached if regulate_temp() came back
+            next_t += self.control_interval_s
+            delay = next_t - time.monotonic()
+            if delay < 0:
+                next_t = time.monotonic()   # fell behind: do not burst to catch up
+                delay = 0.0
+            self._stop_event.wait(delay)
 
     def _watchdog_loop(self):
         """Cuts the Peltier if _run_loop stops making progress."""
         while not self._stop_event.wait(self.LOOP_WATCHDOG_CHECK_S):
-            stale_s = time.time() - self._last_loop_progress
+            stale_s = time.monotonic() - self._last_loop_progress
             if stale_s > self.LOOP_WATCHDOG_STALE_S:
                 if not self._watchdog_tripped:
                     self._watchdog_tripped = True
