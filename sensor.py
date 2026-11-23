@@ -142,16 +142,17 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_READ_ATTEMPTS = 3
 SCD40_RETRY_GAP_S   = 0.3
 
-# The SCD40 makes a new CO2 sample about every 5 s. Reading it is a few ms on the bus, so it is read every 10 s
-# (it used to be 60 s, which made the dashboard and control.py's CO2 vent logic act on data up to a minute old).
-SCD40_POLL_INTERVAL_S = 10.0
-SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long = the SCD40 lost its measurement mode (e.g. a power dip): restart it
+# The SCD40 makes a new CO2 sample about every 5 s. It is read this often (and the dashboard value updates this often).
+# A 10 s interval was tried and the sensor kept being restarted by the no-sample watchdog, so this is back to the original 60 s.
+SCD40_POLL_INTERVAL_S = 60.0
+SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long (AND SCD40_EMPTY_READS_BEFORE_RESET empty reads in a row) = restart it
+SCD40_EMPTY_READS_BEFORE_RESET = 3
 SCD40_LOCK_TIMEOUT_S  = 5.0     # longest the reader waits for the shared I2C bus before skipping that read
 SCD40_STUCK_BUS_S     = 20.0    # an I2C transaction never takes this long: the bus lock must have leaked, so it is forced free
 SCD40_BUSY_RETRY_S    = 3.0     # if the bus was busy, try again after this instead of waiting a whole poll interval
 # If a read fails, keep serving the last good value this long before reporting None. It must exceed
 # SCD40_POLL_INTERVAL_S by enough to ride out a few missed reads.
-SCD40_MAX_STALE_S = 60.0
+SCD40_MAX_STALE_S = 150.0   # must exceed SCD40_POLL_INTERVAL_S by enough to ride out one missed read
 
 # When True, prints a diagnostic line for each egg (raw IR, DC baseline, amplitude, flags, LED power)
 # and a line on every confirmed beat.
@@ -557,6 +558,7 @@ class Sensor:
         self._scd40_last_cycle = time.monotonic()
         self._scd40_init_ts = time.monotonic()   # when the SCD40 was last (re)started
         self._scd40_not_ready_since = None  # first of a run of reads where it answered but had no sample
+        self._scd40_empty_reads = 0         # length of that run
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -1302,6 +1304,10 @@ class Sensor:
         if self._init_scd40(attempts=1, delay_s=0.0):
             logger.info("SCD40 recovered and reinitialized")
 
+    def _scd40_bump_empty(self):
+        self._scd40_empty_reads += 1
+        return self._scd40_empty_reads
+
     def _read_co2_once(self):
         """
         One SCD40 read over I2C; only the _scd40_loop thread calls this. The SCD40 produces a sample every ~5 s;
@@ -1368,8 +1374,14 @@ class Sensor:
             self._last_co2    = co2
             self._last_co2_ts = now
             self._scd40_not_ready_since = None
+            self._scd40_empty_reads = 0
         elif self._scd40_not_ready_since is None:
             self._scd40_not_ready_since = now
+            self._scd40_empty_reads = 1
+            logger.info("SCD40 answered but had no new sample (%.1f s after it was started)",
+                        now - self._scd40_init_ts)
+        elif self._scd40_bump_empty() < SCD40_EMPTY_READS_BEFORE_RESET:
+            pass   # a couple of empty reads in a row is not enough evidence to restart it
         elif now - self._scd40_not_ready_since > SCD40_NO_SAMPLE_RESET_S:
             # It answers on I2C but keeps having no sample, which is what happens after it loses power (it comes back
             # idle). Starting it again restores the periodic measurement. Only counted while reads succeed, so bus
@@ -1377,6 +1389,7 @@ class Sensor:
             logger.warning("SCD40 has produced no new sample for %.0f s -- restarting it", SCD40_NO_SAMPLE_RESET_S)
             self.scd40 = None
             self._scd40_not_ready_since = None
+            self._scd40_empty_reads = 0
             self._last_scd40_reinit_attempt = float("-inf")   # let the first retry happen immediately
             self._maybe_reinit_scd40()
         return True
