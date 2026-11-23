@@ -135,6 +135,7 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_POLL_INTERVAL_S = 60.0  # CO2 is read (and the dashboard value updates) this often; the SCD40 itself makes a sample every ~5 s
 SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long = the SCD40 lost its measurement mode (e.g. a power dip): restart it
 SCD40_LOCK_TIMEOUT_S  = 5.0
+SCD40_STUCK_BUS_S      = 20.0  # an I2C transaction never takes this long: the bus lock must have leaked, so it is forced free
 SCD40_BUSY_RETRY_S    = 3.0   # if the bus was busy, try again after this instead of waiting a whole poll interval   # longest the reader waits for the shared I2C bus before skipping that read
 SCD40_MAX_STALE_S = 150.0   # must exceed SCD40_POLL_INTERVAL_S by enough to ride out one missed read
 
@@ -370,7 +371,8 @@ class _FairLock:
     remembers who holds the bus and since when, which makes a "bus busy" warning say what the culprit was.
     """
 
-    def __init__(self):
+    def __init__(self, on_release=None):
+        self._on_release = on_release   # runs just before the lock is handed on, still exclusively ours
         self._cond = threading.Condition(threading.Lock())
         self._queue = collections.deque()
         self._busy = False
@@ -396,10 +398,20 @@ class _FairLock:
             return True
 
     def release(self):
+        if self._on_release is not None:
+            try:
+                self._on_release()
+            except Exception:
+                pass
         with self._cond:
             self._busy = False
             self._holder = None
             self._cond.notify_all()
+
+    def held_for(self):
+        """Seconds the current holder has had the lock (0 if free)."""
+        with self._cond:
+            return time.monotonic() - self._held_since if self._busy else 0.0
 
     def describe_holder(self):
         with self._cond:
@@ -498,7 +510,8 @@ class Sensor:
 
         # One lock for every transaction on the shared I2C bus (the SCD40 and the muxed MAX30105s), which
         # the heartbeat thread, app.py's poll and control.py's loop all touch.
-        self._i2c_lock = _FairLock()
+        self._i2c_lock = _FairLock(on_release=self._heal_bus_lock)
+        self._last_bus_heal_log = 0.0
 
         self.i2c = None
         self.scd40 = None
@@ -616,6 +629,31 @@ class Sensor:
                 "resolves.",
                 self.ONE_WIRE_BASE_DIR,
             )
+
+    def _heal_bus_lock(self):
+        """
+        Free the Blinka bus lock if a failed transaction left it set. TCA9548A_Channel.unlock() first writes the
+        "all channels off" byte to the multiplexer and only then releases the bus lock, and try_lock() writes the
+        channel select after taking it. If either write fails (a sick sensor, a noisy bus) the lock is never released,
+        and the next try_lock() spins forever while holding our lock, which freezes every other I2C user.
+        Everything that touches the bus goes through self._i2c_lock, so whenever this runs nobody legitimately owns the
+        bus lock and finding it set means it leaked. Returns True if it had leaked. Never raises, never does I2C.
+        """
+        i2c = getattr(self, "i2c", None)
+        if i2c is None:
+            return False
+        try:
+            if i2c.try_lock():      # it was free: put it back
+                i2c.unlock()
+                return False
+            i2c.unlock()            # set although nobody should own it: it leaked
+        except Exception:
+            return False
+        now = time.time()
+        if now - self._last_bus_heal_log >= 30:
+            self._last_bus_heal_log = now
+            logger.warning("A failed I2C transaction left the bus lock set -- released it")
+        return True
 
     def _mux_deselect_all(self):
         """
@@ -1196,6 +1234,11 @@ class Sensor:
                 self._last_scd40_lock_warn = now
                 logger.warning("SCD40: the I2C bus was busy for %.0f s (held by %s) -- will retry in %.0f s",
                                SCD40_LOCK_TIMEOUT_S, self._i2c_lock.describe_holder(), SCD40_BUSY_RETRY_S)
+            if self._i2c_lock.held_for() > SCD40_STUCK_BUS_S:
+                # The holder is spinning on a bus lock that leaked, so freeing that lets it carry on and finish.
+                logger.error("I2C bus held for %.0f s (%s) -- forcing the stuck bus lock free",
+                             self._i2c_lock.held_for(), self._i2c_lock.describe_holder())
+                self._heal_bus_lock()
             return False
         try:
             try:
