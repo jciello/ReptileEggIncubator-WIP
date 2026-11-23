@@ -129,6 +129,10 @@ SCD40_INIT_RETRY_DELAY_S = 1.0
 # so CO2 can recover without restarting the app.
 SCD40_REINIT_INTERVAL_S = 60.0
 SCD40_FAILS_BEFORE_RESET = 3
+# One CRC or I/O error on a noisy bus is normal and the next try usually works, so a read gets this many tries
+# (SCD40_RETRY_GAP_S apart) before it counts as one failure toward SCD40_FAILS_BEFORE_RESET.
+SCD40_READ_ATTEMPTS = 3
+SCD40_RETRY_GAP_S   = 0.3
 
 # The SCD40 only produces a new CO2 sample about every 5 s. If a read fails,
 # keep serving the last good value for this long before reporting None.
@@ -524,6 +528,7 @@ class Sensor:
         self._last_scd40_hang_warn = 0.0
         self._scd40_last_cycle = time.time()
         self._scd40_init_ts = time.time()   # when the SCD40 was last (re)started
+        self._scd40_not_ready_since = None  # first of a run of reads where it answered but had no sample
         try:
             self.i2c = busio.I2C(board.SCL, board.SDA)
         except Exception:
@@ -1219,40 +1224,55 @@ class Sensor:
     def _read_co2_once(self):
         """
         One SCD40 read over I2C; only the _scd40_loop thread calls this. The SCD40 produces a sample every ~5 s;
-        the cache is only updated when a fresh sample was waiting, and the sensor is restarted if none has arrived
-        for SCD40_NO_SAMPLE_RESET_S.
+        the cache is only updated when a fresh sample was waiting. Returns False if the bus was busy (retry soon).
+
+        Bus errors (CRC failures, NACKs) are retried a few times first, since on a noisy bus the next try usually works,
+        and restarting the sensor over a single glitch would only delay its next sample. It is restarted when it keeps
+        failing, or when it answers fine but has stopped producing samples for SCD40_NO_SAMPLE_RESET_S.
         """
         if self.scd40 is None:
             self._maybe_reinit_scd40()
             if self.scd40 is None:
                 return True
 
-        # Never wait forever for the shared bus
-        if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
-            now = time.time()
-            if now - self._last_scd40_lock_warn >= 60:
-                self._last_scd40_lock_warn = now
-                logger.warning("SCD40: the I2C bus was busy for %.0f s (held by %s) -- will retry in %.0f s",
-                               SCD40_LOCK_TIMEOUT_S, self._i2c_lock.describe_holder(), SCD40_BUSY_RETRY_S)
-            if self._i2c_lock.held_for() > SCD40_STUCK_BUS_S:
-                # The holder is spinning on a bus lock that leaked, so freeing that lets it carry on and finish.
-                logger.error("I2C bus held for %.0f s (%s) -- forcing the stuck bus lock free",
-                             self._i2c_lock.held_for(), self._i2c_lock.describe_holder())
-                self._heal_bus_lock()
-            return False
-        try:
+        co2, last_exc = None, None
+        for attempt in range(1, SCD40_READ_ATTEMPTS + 1):
+            # Never wait forever for the shared bus
+            if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
+                now = time.time()
+                if now - self._last_scd40_lock_warn >= 60:
+                    self._last_scd40_lock_warn = now
+                    logger.warning("SCD40: the I2C bus was busy for %.0f s (held by %s) -- will retry in %.0f s",
+                                   SCD40_LOCK_TIMEOUT_S, self._i2c_lock.describe_holder(), SCD40_BUSY_RETRY_S)
+                if self._i2c_lock.held_for() > SCD40_STUCK_BUS_S:
+                    # The holder is spinning on a bus lock that leaked, so freeing that lets it carry on and finish.
+                    logger.error("I2C bus held for %.0f s (%s) -- forcing the stuck bus lock free",
+                                 self._i2c_lock.held_for(), self._i2c_lock.describe_holder())
+                    self._heal_bus_lock()
+                return False
             try:
-                self._mux_deselect_all()   # nothing behind the multiplexer may be connected while we talk to the SCD40
-                # Only touch .CO2 when a fresh sample is waiting: the driver otherwise hands back its old cached value
-                # forever, which would hide an SCD40 that has stopped measuring. This thread is the only reader, so
-                # checking data_ready here is safe.
-                co2 = self.scd40.CO2 if self.scd40.data_ready else None
-            finally:
-                self._i2c_lock.release()
-        except Exception:
+                try:
+                    self._mux_deselect_all()   # nothing behind the multiplexer may be connected while we talk to the SCD40
+                    # Only touch .CO2 when a fresh sample is waiting: the driver otherwise hands back its old cached
+                    # value forever, which would hide an SCD40 that has stopped measuring. This thread is the only
+                    # reader, so checking data_ready here is safe.
+                    co2 = self.scd40.CO2 if self.scd40.data_ready else None
+                    last_exc = None
+                finally:
+                    self._i2c_lock.release()
+            except Exception as exc:
+                last_exc = exc
+                if attempt < SCD40_READ_ATTEMPTS:
+                    time.sleep(SCD40_RETRY_GAP_S)   # outside the lock, so the heartbeat sensors can use the bus
+                continue
+            break
+
+        if last_exc is not None:
             self._scd40_read_fails += 1
-            logger.exception("Failed to read CO2 (%d/%d)",
-                             self._scd40_read_fails, SCD40_FAILS_BEFORE_RESET)
+            self._scd40_not_ready_since = None
+            cause = " (%s)" % last_exc.__cause__ if last_exc.__cause__ else ""
+            logger.warning("SCD40 read failed after %d tries (%d/%d): %s%s",
+                           SCD40_READ_ATTEMPTS, self._scd40_read_fails, SCD40_FAILS_BEFORE_RESET, last_exc, cause)
             if self._scd40_read_fails >= SCD40_FAILS_BEFORE_RESET:
                 logger.warning("SCD40 stopped responding -- resetting it")
                 self.scd40 = None
@@ -1260,16 +1280,22 @@ class Sensor:
                 self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
                 self._maybe_reinit_scd40()
             return True
+
         self._scd40_read_fails = 0
         now = time.time()
         if co2 is not None:
             self._last_co2    = co2
             self._last_co2_ts = now
-        elif now - max(self._last_co2_ts, self._scd40_init_ts) > SCD40_NO_SAMPLE_RESET_S:
-            # It answers on I2C but has stopped producing samples, which is what happens after it loses power
-            # (it comes back idle). Starting it again restores the periodic measurement.
+            self._scd40_not_ready_since = None
+        elif self._scd40_not_ready_since is None:
+            self._scd40_not_ready_since = now
+        elif now - self._scd40_not_ready_since > SCD40_NO_SAMPLE_RESET_S:
+            # It answers on I2C but keeps having no sample, which is what happens after it loses power (it comes back
+            # idle). Starting it again restores the periodic measurement. Only counted while reads succeed, so bus
+            # errors alone never cause this restart.
             logger.warning("SCD40 has produced no new sample for %.0f s -- restarting it", SCD40_NO_SAMPLE_RESET_S)
             self.scd40 = None
+            self._scd40_not_ready_since = None
             self._last_scd40_reinit_attempt = 0.0   # let the first retry happen immediately
             self._maybe_reinit_scd40()
         return True
