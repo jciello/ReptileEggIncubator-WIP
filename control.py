@@ -101,7 +101,7 @@ class Control:
     WATER_VALVE_PULSE_S = 0.5
 
     # Wait after a pulse before checking humidity again
-    HUMIDITY_VALVE_COOLDOWN_S = 1800.0   # 1 hour
+    HUMIDITY_VALVE_COOLDOWN_S = 3600.0   # 1 hour
 
     # Vent servo angles in degrees. If the SG90 strains at CLOSED, raise it 2 to 3 degrees.
     VENT_SERVO_CLOSED_ANGLE_DEG = 0
@@ -172,6 +172,7 @@ class Control:
         self._outputs_off()
         self._exhaust_fan_on = False
         self._water_valve_open = False
+        self._valve_last_open_mono = float("-inf")   # when the water valve was last energised (for the data log)
         self.exhaust_fan_off()
         self.water_valve_close()
         # assumes the vent starts manually closed.
@@ -288,11 +289,18 @@ class Control:
                 "co2_max":      self.co2_max,
             }
 
-    def get_status_snapshot(self):
-        """What the actuators are doing right now (used by the data log): Peltier heating/cooling/idle, vent open/closed."""
+    def get_status_snapshot(self, valve_window_s=0.0):
+        """
+        What the actuators are doing right now (used by the data log): Peltier heating/cooling/idle, vent open/closed,
+        water valve open/closed. The valve only opens for a ~0.5 s pulse, so the data log passes valve_window_s (its
+        write interval): the valve then counts as "open" if it opened at any time within that window, otherwise
+        a pulse would almost never be caught by a row.
+        """
+        valve_open = self._water_valve_open or (time.monotonic() - self._valve_last_open_mono) <= valve_window_s
         return {
             "peltier": self._drive_state.lower(),
             "vent":    "open" if self._vent_open else "closed",
+            "valve":   "open" if valve_open else "closed",
         }
 
     def regulate_temp(self):
@@ -449,6 +457,12 @@ class Control:
         current_humidity = self.sensor.get_humidity()
         if current_humidity is not None and current_humidity < self.humidity_min:
             self._last_humidity_valve_check_time = now   # the hour starts only when the valve opens
+            logger.info(
+                "Water valve opening for %.1fs: humidity %.1f%% is below the %.1f%% minimum "
+                "(next check in %.0f min)",
+                self.WATER_VALVE_PULSE_S, current_humidity, self.humidity_min,
+                self.HUMIDITY_VALVE_COOLDOWN_S / 60.0,
+            )
             self._pulse_water_valve(self.WATER_VALVE_PULSE_S)
 
     def _valve_pulse_active(self):
@@ -503,10 +517,11 @@ class Control:
         )
         log_fn(
             "%s  temp=%.1fC target=%.1fC error=%+.1fC duty=%.1f%% "
-            "fan=%s vent=%s",
+            "fan=%s vent=%s valve=%s",
             prefix, current_temp, target, target - current_temp, duty_cycle,
             "ON" if self._exhaust_fan_on else "OFF",
             "OPEN" if self._vent_open else "CLOSED",
+            "OPEN" if self._water_valve_open else "CLOSED",
         )
         self._last_drive_state = state
         self._last_status_log_time = now
@@ -696,6 +711,7 @@ class Control:
             logger.info("Water valve OPEN")
         self._set_relay(self.WATER_VALVE_PIN, self.VALVE_OPEN_WHEN_ENERGIZED)
         self._water_valve_open = True
+        self._valve_last_open_mono = time.monotonic()
 
     def water_valve_close(self):
         """Close the water line (de-energizes the coil; also the state if the GPIO is released)."""
