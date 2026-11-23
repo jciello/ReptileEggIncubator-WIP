@@ -1395,9 +1395,9 @@
       yMin = Math.floor(lo - 0.5); yMax = Math.ceil(hi + 0.5);
       while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
     } else {
-      // SMALL graph: always 6 labels (5 intervals), centred on the setpoint. It does NOT follow the optimal band (MIN/MAX).
+      // SMALL graph: always 5 labels (4 intervals), centred on the setpoint. It does NOT follow the optimal band (MIN/MAX).
       // The step is 1 degree and only grows (2, 5, 10 ...) if the plotted temperatures would not fit.
-      var Y_INTERVALS = 5;
+      var Y_INTERVALS = 4;
       var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       var steps = [1, 2, 5, 10, 20];
       step = steps[steps.length - 1];
@@ -1507,9 +1507,11 @@
     // Dots: shrink them when they are packed close together (5 minute dots on a 12 hour window)
     var dotSpacing = plotW / (windowSpan / groupMs);
     var dotSize = graphExpanded
-      ? Math.round(Math.max(14, Math.min(28, dotSpacing * 1.4)))   // big graph: larger dots, they may touch when packed
+      ? Math.round(Math.max(8, Math.min(16, dotSpacing * 1.0)))   // big graph: small dots
       : Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
     var dotBorder = dotSize < 16 ? 2 : 3;
+    var dotColor = graphExpanded ? "#e0a800" : "var(--color-secondary,#456642)";        // big graph: yellow dots
+    var dotHover = graphExpanded ? "#b38600" : "var(--color-primary,#0d6016)";
     pts.forEach(function (p) {
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
@@ -1520,17 +1522,17 @@
 
       var inner = document.createElement("div");
       inner.className = "rounded-full transition-transform duration-100";
-      inner.style.cssText = "width:" + dotSize + "px;height:" + dotSize + "px;background:var(--color-secondary,#456642);border:" + dotBorder + "px solid var(--color-surface-container-lowest,#fff);box-sizing:border-box;";
+      inner.style.cssText = "width:" + dotSize + "px;height:" + dotSize + "px;background:" + dotColor + ";border:" + dotBorder + "px solid var(--color-surface-container-lowest,#fff);box-sizing:border-box;";
       dot.appendChild(inner);
 
       dot.addEventListener("mouseenter", function () {
         inner.style.transform = "scale(1.4)";
-        inner.style.background = "var(--color-primary,#0d6016)";
+        inner.style.background = dotHover;
         showTooltip(dot, formatTooltip(p));
       });
       dot.addEventListener("mouseleave", function () {
         inner.style.transform = "";
-        inner.style.background = "";
+        inner.style.background = dotColor;
         hideTooltip();
       });
       elGraphPoints.appendChild(dot);
