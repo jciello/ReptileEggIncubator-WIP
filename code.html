@@ -1450,7 +1450,7 @@
     var firstTick = Math.ceil((windowStart - tzOffset) / TICK_MS) * TICK_MS + tzOffset;
     var ticks = [];
     for (var tt = firstTick; tt <= windowEnd; tt += TICK_MS) ticks.push(tt);
-    if (!graphExpanded && ticks.length > 10) ticks = ticks.slice(-10);   // small graph: 10 labels
+    if (ticks.length > 10) ticks = ticks.slice(-10);   // both graphs: 10 labels
     ticks.forEach(function (t) {
       var x = xPctT(t);
       svg.appendChild(line(x, 0, x, 100, "var(--color-outline-variant,#c0cab9)", 1, 0.35));
@@ -1510,8 +1510,8 @@
       ? Math.round(Math.max(8, Math.min(16, dotSpacing * 1.0)))   // big graph: small dots
       : Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
     var dotBorder = dotSize < 16 ? 2 : 3;
-    var dotColor = graphExpanded ? "#e0a800" : "var(--color-secondary,#456642)";        // big graph: yellow dots
-    var dotHover = graphExpanded ? "#b38600" : "var(--color-primary,#0d6016)";
+    var dotColor = "var(--color-secondary,#456642)";
+    var dotHover = "var(--color-primary,#0d6016)";
     pts.forEach(function (p) {
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
