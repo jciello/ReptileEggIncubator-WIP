@@ -1385,14 +1385,19 @@
     var groupMs = graphExpanded ? 5 * 60 * 1000 : 30 * 60 * 1000;
     var pts = aggregatePoints(inWindow, groupMs, windowStart, windowEnd);
 
-    // Y range follows the visible data, the setpoint and the optimal band, snapped to whole degrees (1 degree per interval)
+    // Y axis: always 7 labels (6 intervals), centred on the setpoint. It does NOT follow the optimal band (MIN/MAX).
+    // The step is 1 degree and only grows (2, 5, 10 ...) if the plotted temperatures would not fit in 6 degrees.
+    var Y_COUNT = 7, Y_INTERVALS = Y_COUNT - 1;
     var vals = pts.map(function (p) { return p.temp; });
     vals.push(setpoint);
-    if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
-    var step = 1;   // a label every 1 degree, on both graphs
-    var yMin = Math.floor(lo - 0.5), yMax = Math.ceil(hi + 0.5);
-    while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
+    var steps = [1, 2, 5, 10, 20];
+    var step = steps[steps.length - 1];
+    for (var si = 0; si < steps.length; si++) { if ((Y_INTERVALS - 1) * steps[si] >= hi - lo + 1) { step = steps[si]; break; } }
+    var yMin = Math.round(setpoint / step) * step - (Y_INTERVALS / 2) * step;
+    var yMax = yMin + Y_INTERVALS * step;
+    while (lo - 0.5 < yMin) { yMin -= step; yMax -= step; }   // shift only if the data falls outside
+    while (hi + 0.5 > yMax) { yMin += step; yMax += step; }
     function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
 
     var svg = svgEl("svg", { "class": "absolute inset-0", width: "100%", height: "100%", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
@@ -1452,6 +1457,10 @@
     var minMaxTags = [];
     if (optBand) {
       [{ v: optBand.max, name: "MAX", below: true }, { v: optBand.min, name: "MIN", below: false }].forEach(function (e) {
+        if (e.v < yMin || e.v > yMax) {   // outside the axis: keep the value in the top bar, no line
+          minMaxTags.push({ y: 0, text: e.name + " " + (Math.round(e.v * 10) / 10) + "\u00b0C", below: e.below });
+          return;
+        }
         var ey = yPct(e.v);
         var dl = line(0, ey, 100, ey, "var(--color-primary,#0d6016)", 2, 0.7);
         dl.setAttribute("stroke-dasharray", "10 8");
