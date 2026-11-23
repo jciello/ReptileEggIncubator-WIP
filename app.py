@@ -575,6 +575,10 @@ def data_log_page():
 def api_data():
     with _state_lock:
         snapshot = dict(_state)
+    try:   # live Peltier (heating/cooling/idle) and vent (open/closed) status for the dashboard badge
+        snapshot.update(control.get_status_snapshot())
+    except Exception:
+        log.exception("Could not read peltier/vent status for /api/data")
     return jsonify(snapshot)
 
 @app.route("/api/pulse")

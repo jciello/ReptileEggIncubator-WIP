@@ -233,9 +233,16 @@
 <p class="font-body-md text-on-surface-variant">Please refill the incubator's water tank NOW.</p>
 </div>
 </div>
-<div id="temp-stall-badge" class="hidden fixed top-2 left-2 z-40 flex items-center gap-1 font-label-caps text-xs tracking-wide py-1 px-3 rounded-full shadow-md pointer-events-none" style="background:#e0a800;color:#3a2b00;">
+<div id="status-badges" class="fixed top-2 left-2 z-40 flex flex-col items-start gap-1 pointer-events-none">
+<div id="actuator-badge" class="hidden flex items-center gap-2 font-label-caps text-xs tracking-wide py-1 px-3 rounded-full shadow-md" style="background:#2e7d32;color:#ffffff;">
+<span class="flex items-center gap-1"><span id="peltier-icon" class="material-symbols-outlined text-base">device_thermostat</span><span id="peltier-text">Peltier idle</span></span>
+<span style="width:1px;height:14px;background:rgba(255,255,255,0.5);"></span>
+<span class="flex items-center gap-1"><span class="material-symbols-outlined text-base">air</span><span id="vent-text">Vent closed</span></span>
+</div>
+<div id="temp-stall-badge" class="hidden flex items-center gap-1 font-label-caps text-xs tracking-wide py-1 px-3 rounded-full shadow-md" style="background:#e0a800;color:#3a2b00;">
 <span class="material-symbols-outlined text-base">device_thermostat</span>
 <span>Unable to reach temp setpoint</span>
+</div>
 </div>
 <div id="water-warning-badge" class="hidden fixed bottom-6 right-6 z-40 flex items-center gap-2 bg-error text-on-error font-label-caps text-xs tracking-wide py-2 px-4 rounded-full shadow-lg cursor-pointer">
 <span class="material-symbols-outlined text-base">water_drop</span>
@@ -906,8 +913,26 @@
     });
   }
 
+  // Green badge, top left: what the Peltier (heating / cooling / idle) and the vent (open / closed) are doing right now
+  var PELTIER_LABELS = {
+    heating: { text: "Peltier heating", icon: "local_fire_department" },
+    cooling: { text: "Peltier cooling", icon: "ac_unit" },
+    idle:    { text: "Peltier idle",    icon: "pause_circle" }
+  };
+  function setActuatorBadge(peltier, vent) {
+    var badge = document.getElementById("actuator-badge");
+    if (!badge) return;
+    var p = PELTIER_LABELS[peltier];
+    if (!p || (vent !== "open" && vent !== "closed")) { badge.classList.add("hidden"); return; }
+    document.getElementById("peltier-icon").textContent = p.icon;
+    document.getElementById("peltier-text").textContent = p.text;
+    document.getElementById("vent-text").textContent = vent === "open" ? "Vent open" : "Vent closed";
+    badge.classList.remove("hidden");
+  }
+
   // update function, called after every successful /api/data fetch.
   function applyData(data) {
+    setActuatorBadge(data.peltier, data.vent);
     setTempStalled(data.temp !== undefined && data.temp !== null && data.temp_stalled);
     if (data.temp !== undefined && data.temp !== null) {
       elValTemp.textContent = data.temp.toFixed(1);
@@ -1302,22 +1327,16 @@
     return el;
   }
 
-  // The y-axis always has Y_LABELS labels (Y_LABELS - 1 equal intervals). This picks the smallest "nice" step
-  // whose full range covers the data plus headroom.
-  var Y_LABELS = 10;
-  function niceStep(range) {
-    var c = [0.5, 1, 2, 2.5, 5, 10, 20];
-    for (var i = 0; i < c.length; i++) if (range <= (Y_LABELS - 1) * c[i]) return c[i];
-    return 20;
-  }
-
   // With a long window the 5 minute points would overlap, so neighbouring points are averaged into
   // groups wide enough that the dots stay readable. Zooming back to a short window gives the raw points again.
-  function aggregatePoints(pts, groupMs) {
+  function aggregatePoints(pts, groupMs, windowStart, now) {
     var groups = {}, order = [];
     pts.forEach(function (p) {
       var t = new Date(p.ts + "Z").getTime();
       var k = Math.floor(t / groupMs);
+      // A slot that starts before the window is only partly covered, and its average would change every
+      // time the window slides, so it is skipped.
+      if (k * groupMs < windowStart) return;
       if (!groups[k]) { groups[k] = { n: 0, t: 0, temp: 0, hn: 0, hum: 0, cn: 0, co2: 0 }; order.push(k); }
       var g = groups[k];
       g.n++; g.t += t; g.temp += p.temp;
@@ -1326,8 +1345,11 @@
     });
     return order.map(function (k) {
       var g = groups[k];
+      var slotEnd = (k + 1) * groupMs;
+      // Finished slots sit at their centre so they never move; the slot still filling sits at the mean time of its data
+      var x = slotEnd <= now ? k * groupMs + groupMs / 2 : g.t / g.n;
       return {
-        ts: new Date(g.t / g.n).toISOString().slice(0, 19),
+        ts: new Date(x).toISOString().slice(0, 19),
         temp: g.temp / g.n,
         humidity: g.hn ? g.hum / g.hn : null,
         co2: g.cn ? g.co2 / g.cn : null
@@ -1357,24 +1379,18 @@
       return p.temp !== null && p.temp !== undefined && new Date(p.ts + "Z").getTime() >= windowStart;
     });
     var plotW   = elGraphPoints.clientWidth || 800;
-    // Same grouping at every size: the dots and their temperatures must not change when the card is expanded
-    var MAX_DOTS = 24;
-    var BUCKET  = 5 * 60 * 1000;
-    var groupMs = Math.max(BUCKET, Math.ceil(windowSpan / MAX_DOTS / BUCKET) * BUCKET);
-    var pts = aggregatePoints(inWindow, groupMs);
+    // Expanded graph: one dot per 5 minutes. Small graph: one dot per 30 minutes.
+    var groupMs = graphExpanded ? 5 * 60 * 1000 : 30 * 60 * 1000;
+    var pts = aggregatePoints(inWindow, groupMs, windowStart, windowEnd);
 
-    // Y range follows the visible data and the setpoint, with headroom, snapped to whole tick steps
+    // Y range follows the visible data, the setpoint and the optimal band, snapped to whole degrees (1 degree per interval)
     var vals = pts.map(function (p) { return p.temp; });
     vals.push(setpoint);
     if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
-    var span = Math.max(hi - lo, 4);            // never zoom in tighter than ~4 degrees of data
-    var padv = span * 0.3;                      // headroom above and below
-    var step = niceStep(span + 2 * padv);
-    var yMin = Math.round((lo + hi) / 2 / step - (Y_LABELS - 1) / 2) * step;   // centre the data on the axis
-    var yMax = yMin + (Y_LABELS - 1) * step;
-    while (lo - padv / 2 < yMin) { yMin -= step; yMax -= step; }               // keep all data and the setpoint inside
-    while (hi + padv / 2 > yMax) { yMin += step; yMax += step; }
+    var step = 1;
+    var yMin = Math.floor(lo - 0.5), yMax = Math.ceil(hi + 0.5);
+    while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
     function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
 
     var svg = svgEl("svg", { "class": "absolute inset-0", width: "100%", height: "100%", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
@@ -1396,7 +1412,7 @@
 
     // Y ticks: horizontal gridline + temperature label
     var plotH = elGraphPoints.clientHeight || 300;
-    var yFont = Math.max(12, Math.min(19, Math.floor(plotH / (Y_LABELS - 1) * 0.8)));
+    var yFont = Math.max(10, Math.min(19, Math.floor(plotH / Math.max(yMax - yMin, 1) * 0.8)));
     var n = Math.round((yMax - yMin) / step);
     for (var i = 0; i <= n; i++) {
       var v = yMin + i * step;
@@ -1404,7 +1420,7 @@
       svg.appendChild(line(0, y, 100, y, "var(--color-outline-variant,#c0cab9)", 1, 0.6));
       var yl = document.createElement("div");
       yl.style.cssText = "position:absolute;right:12px;transform:translateY(-50%);white-space:nowrap;font-size:" + yFont + "px;top:" + y + "%";
-      yl.textContent = v.toFixed(step % 1 !== 0 ? 1 : 0) + "\u00b0";
+      yl.textContent = v.toFixed(0) + "\u00b0";
       elGraphY.appendChild(yl);
     }
 
@@ -1421,7 +1437,9 @@
       svg.appendChild(line(x, 0, x, 100, "var(--color-outline-variant,#c0cab9)", 1, 0.35));
       var xl = document.createElement("div");
       xl.style.cssText = "position:absolute;top:4px;transform:translateX(-50%);white-space:nowrap;font-size:" + xFont + "px;left:" + x + "%";
-      xl.textContent = new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+      var hh = ("0" + new Date(t).getHours()).slice(-2);
+      // small card: just the hour ("14"); expanded card keeps "14:00"
+      xl.textContent = graphExpanded ? hh + ":00" : hh;
       elGraphAxis.appendChild(xl);
     }
 
@@ -1466,18 +1484,21 @@
       elGraphPoints.appendChild(mt);
     });
 
-    // Dots
+    // Dots: shrink them when they are packed close together (5 minute dots on a 12 hour window)
+    var dotSpacing = plotW / (windowSpan / groupMs);
+    var dotSize = Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
+    var dotBorder = dotSize < 14 ? 1 : 3;
     pts.forEach(function (p) {
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
       dot.style.left   = xPct(p) + "%";
       dot.style.top    = yPct(p.temp) + "%";
-      dot.style.width  = "36px";
-      dot.style.height = "36px";
+      dot.style.width  = (dotSize + 14) + "px";
+      dot.style.height = (dotSize + 14) + "px";
 
       var inner = document.createElement("div");
       inner.className = "rounded-full transition-transform duration-100";
-      inner.style.cssText = "width:22px;height:22px;background:var(--color-secondary,#456642);border:3px solid var(--color-surface-container-lowest,#fff);box-sizing:border-box;";
+      inner.style.cssText = "width:" + dotSize + "px;height:" + dotSize + "px;background:var(--color-secondary,#456642);border:" + dotBorder + "px solid var(--color-surface-container-lowest,#fff);box-sizing:border-box;";
       dot.appendChild(inner);
 
       dot.addEventListener("mouseenter", function () {
@@ -1500,7 +1521,7 @@
   // Redraw when the setpoint changes (buttons, settings, or another device), and keep the 1 hour window sliding
   new MutationObserver(function () { plotHistory(); })
     .observe(elSetpoint, { childList: true, characterData: true, subtree: true });
-  setInterval(function () { plotHistory(); }, 30000);
+  setInterval(function () { plotHistory(); }, 60000);
   window.addEventListener("resize", function () { plotHistory(); });
 
   // Pulls the last HISTORY_HOURS of history and redraws the graph. Called once on load, then run again on a timer so new
@@ -1509,7 +1530,7 @@
   var historyReqId = 0;
   function loadHistory() {
     var myId = ++historyReqId;
-    fetch("/api/history?hours=" + HISTORY_HOURS + "&_=" + Date.now(), { cache: "no-store" })
+    fetch("/api/history?hours=" + Math.min(24, HISTORY_HOURS + 1) + "&_=" + Date.now(), { cache: "no-store" })
       .then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
@@ -1540,7 +1561,7 @@
 
   // The newest bucket changes with every new reading (every 30 s), so reload the history that often
   // instead of only at 5 minute bucket boundaries.
-  var HISTORY_REFRESH_MS = 30 * 1000;
+  var HISTORY_REFRESH_MS = 60 * 1000;
   setInterval(function () { if (!document.hidden) loadHistory(); }, HISTORY_REFRESH_MS);
 
   // Browsers throttle/pause on background tabs, so the graph can freeze if the user switches away for a while. 
@@ -1577,10 +1598,10 @@
     }
 
     // main panel: 4 eggs per row (2 rows), idle screen: 8 in one row
-    var iconSize     = large ? "w-20 h-24" : "w-24 h-28";
-    var iconTextSize = large ? "text-[64px]" : "text-[80px]";
-    var labelTextSize = large ? "text-xl"  : "text-[22px]";
-    var dayTextSize   = large ? "text-[16px]" : "text-[20px]";
+    var iconSize     = large ? "w-20 h-24" : "w-24 h-28 lg:w-16 lg:h-20";
+    var iconTextSize = large ? "text-[64px]" : "text-[80px] lg:text-[52px]";
+    var labelTextSize = large ? "text-xl"  : "text-[22px] lg:text-lg";
+    var dayTextSize   = large ? "text-[16px]" : "text-[20px] lg:text-[14px]";
 
     var html = "";
     sensors.forEach(function (s) {
