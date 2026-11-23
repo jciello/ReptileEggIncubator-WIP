@@ -1390,19 +1390,9 @@
     vals.push(setpoint);
     if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
-    var step = 1, yMin, yMax;
-    if (graphExpanded) {
-      // big graph: a label every 1 degree
-      yMin = Math.floor(lo - 0.5); yMax = Math.ceil(hi + 0.5);
-      while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
-    } else {
-      // small graph: exactly 5 labels (4 intervals); the step grows (1, 2, 5, 10 ...) only if the data needs it
-      var steps = [1, 2, 5, 10, 20];
-      step = steps[steps.length - 1];
-      for (var si = 0; si < steps.length; si++) { if (3 * steps[si] >= hi - lo + 1) { step = steps[si]; break; } }
-      yMin = Math.floor((lo - 0.5) / step) * step;
-      yMax = yMin + 4 * step;
-    }
+    var step = 1;   // a label every 1 degree, on both graphs
+    var yMin = Math.floor(lo - 0.5), yMax = Math.ceil(hi + 0.5);
+    while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
     function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
 
     var svg = svgEl("svg", { "class": "absolute inset-0", width: "100%", height: "100%", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
@@ -1484,15 +1474,12 @@
     }
     elGraphPoints.appendChild(svg);
 
-    // Setpoint tag, left end of the line
-    var tag = document.createElement("div");
-    tag.style.cssText = "position:absolute;left:10px;pointer-events:none;font-family:'JetBrains Mono',monospace;font-size:18px;font-weight:700;color:" + SETPOINT_COLOR + ";top:" + spY + "%;" +
-      (spY < 10 ? "margin-top:6px;" : "transform:translateY(-100%);margin-top:-4px;");
-    tag.textContent = "SET " + setpoint + "\u00b0C";
-    elGraphPoints.appendChild(tag);
-
-    // MAX / MIN values go in the bar above the graph (the dashed lines stay in the plot)
+    // SET / MAX / MIN values go in the bar above the graph (the dashed lines stay in the plot)
     elGraphLimits.innerHTML = "";
+    var setTag = document.createElement("span");
+    setTag.style.color = SETPOINT_COLOR;
+    setTag.textContent = "SET " + setpoint + "\u00b0C";
+    elGraphLimits.appendChild(setTag);
     minMaxTags.forEach(function (m) {
       var mt = document.createElement("span");
       mt.textContent = m.text;
