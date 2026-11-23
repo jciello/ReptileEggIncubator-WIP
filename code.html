@@ -323,6 +323,7 @@
 </div>
 </div>
 <div class="flex-1 glass-inlay rounded-xl relative p-lg flex flex-col min-h-0 border-outline-variant/30">
+<div id="graph-limits" class="flex shrink-0 justify-center gap-lg font-data-mono font-bold pb-2" style="font-size:18px;min-height:30px;color:var(--color-primary,#0d6016);"></div>
 <div class="flex-1 flex min-h-0">
 <div id="graph-y-axis" class="relative w-20 shrink-0 font-data-mono text-on-surface-variant" style="font-size:19px;"></div>
 <div class="flex-1 relative border-l-2 border-b-2 border-outline-variant">
@@ -1317,6 +1318,7 @@
 
   var elGraphAxis = document.getElementById("graph-axis-labels");
   var elGraphY    = document.getElementById("graph-y-axis");
+  var elGraphLimits = document.getElementById("graph-limits");
   var SETPOINT_COLOR = "#1565c0";
   var lastHistory = [];
   var SVG_NS = "http://www.w3.org/2000/svg";
@@ -1388,9 +1390,19 @@
     vals.push(setpoint);
     if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
     var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
-    var step = 1;
-    var yMin = Math.floor(lo - 0.5), yMax = Math.ceil(hi + 0.5);
-    while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
+    var step = 1, yMin, yMax;
+    if (graphExpanded) {
+      // big graph: a label every 1 degree
+      yMin = Math.floor(lo - 0.5); yMax = Math.ceil(hi + 0.5);
+      while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
+    } else {
+      // small graph: exactly 5 labels (4 intervals); the step grows (1, 2, 5, 10 ...) only if the data needs it
+      var steps = [1, 2, 5, 10, 20];
+      step = steps[steps.length - 1];
+      for (var si = 0; si < steps.length; si++) { if (3 * steps[si] >= hi - lo + 1) { step = steps[si]; break; } }
+      yMin = Math.floor((lo - 0.5) / step) * step;
+      yMax = yMin + 4 * step;
+    }
     function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
 
     var svg = svgEl("svg", { "class": "absolute inset-0", width: "100%", height: "100%", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
@@ -1432,7 +1444,10 @@
     // snap to local clock time so the labels land on the hour
     var tzOffset = new Date(windowStart).getTimezoneOffset() * MIN;
     var firstTick = Math.ceil((windowStart - tzOffset) / TICK_MS) * TICK_MS + tzOffset;
-    for (var t = firstTick; t <= windowEnd; t += TICK_MS) {
+    var ticks = [];
+    for (var tt = firstTick; tt <= windowEnd; tt += TICK_MS) ticks.push(tt);
+    if (!graphExpanded && ticks.length > 10) ticks = ticks.slice(-10);   // small graph: 10 labels
+    ticks.forEach(function (t) {
       var x = xPctT(t);
       svg.appendChild(line(x, 0, x, 100, "var(--color-outline-variant,#c0cab9)", 1, 0.35));
       var xl = document.createElement("div");
@@ -1441,7 +1456,7 @@
       // small card: just the hour ("14"); expanded card keeps "14:00"
       xl.textContent = graphExpanded ? hh + ":00" : hh;
       elGraphAxis.appendChild(xl);
-    }
+    });
 
     // Temp min / max edges of the optimal band: dashed lines, tagged on the right
     var minMaxTags = [];
@@ -1476,18 +1491,20 @@
     tag.textContent = "SET " + setpoint + "\u00b0C";
     elGraphPoints.appendChild(tag);
 
+    // MAX / MIN values go in the bar above the graph (the dashed lines stay in the plot)
+    elGraphLimits.innerHTML = "";
     minMaxTags.forEach(function (m) {
-      var mt = document.createElement("div");
-      mt.style.cssText = "position:absolute;right:10px;pointer-events:none;font-family:'JetBrains Mono',monospace;font-size:17px;font-weight:700;color:var(--color-primary,#0d6016);top:" + m.y + "%;" +
-        (m.below ? "margin-top:4px;" : "transform:translateY(-100%);margin-top:-4px;");
+      var mt = document.createElement("span");
       mt.textContent = m.text;
-      elGraphPoints.appendChild(mt);
+      elGraphLimits.appendChild(mt);
     });
 
     // Dots: shrink them when they are packed close together (5 minute dots on a 12 hour window)
     var dotSpacing = plotW / (windowSpan / groupMs);
-    var dotSize = Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
-    var dotBorder = dotSize < 14 ? 1 : 3;
+    var dotSize = graphExpanded
+      ? Math.round(Math.max(14, Math.min(28, dotSpacing * 1.4)))   // big graph: larger dots, they may touch when packed
+      : Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
+    var dotBorder = dotSize < 16 ? 2 : 3;
     pts.forEach(function (p) {
       var dot = document.createElement("div");
       dot.className = "absolute flex items-center justify-center cursor-crosshair -translate-x-1/2 -translate-y-1/2";
