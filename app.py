@@ -441,6 +441,27 @@ def _aligned_start(interval, min_delay=0.0):
     return time.monotonic() + delay
 
 
+CLOCK_JUMP_S = 2.0   # a wall-clock step bigger than this (NTP sync after boot, manual change) re-aligns the log rows
+
+
+class _ClockWatch:
+    """
+    Notices when the wall clock steps relative to the monotonic clock. _aligned_start() is computed once, so after a step the
+    rows would sit at an arbitrary place in the log's time buckets (empty bucket next to a double one) until the app was
+    restarted. A Pi without a real-time clock usually does exactly this: it starts the app, then NTP syncs.
+    """
+
+    def __init__(self):
+        self._offset = time.time() - time.monotonic()
+
+    def jumped(self):
+        offset = time.time() - time.monotonic()
+        if abs(offset - self._offset) > CLOCK_JUMP_S:
+            self._offset = offset
+            return True
+        return False
+
+
 def _env_loop():
     """Temp / humidity / CO2 / water: read every ENV_POLL_INTERVAL and publish to /api/data (the dashboard).
     Nothing is written to the database here -- see _db_loop."""
@@ -471,8 +492,12 @@ def _db_loop():
     often the sensors are polled. If the polling loop has stopped delivering fresh data, the row is
     written with empty readings instead of repeating stale values."""
     next_write = _aligned_start(DB_WRITE_INTERVAL, min_delay=10)   # at least 10 s: give the first sensor poll time to finish
+    clock = _ClockWatch()
     while True:
         now = time.monotonic()
+        if clock.jumped():
+            log.info("System clock stepped -- re-aligning the log rows")
+            next_write = _aligned_start(DB_WRITE_INTERVAL)
         if now >= next_write:
             next_write = _next_deadline(next_write, DB_WRITE_INTERVAL, now)
             try:
@@ -500,8 +525,12 @@ def _pulse_loop():
     """Heartbeat readings to the DB every PULSE_DB_WRITE_INTERVAL seconds, plus the daily purge."""
     next_pulse = _aligned_start(PULSE_DB_WRITE_INTERVAL)
     next_purge = time.monotonic()
+    clock = _ClockWatch()
     while True:
         now = time.monotonic()
+        if clock.jumped():
+            log.info("System clock stepped -- re-aligning the pulse rows")
+            next_pulse = _aligned_start(PULSE_DB_WRITE_INTERVAL)
         if now >= next_pulse:
             next_pulse = _next_deadline(next_pulse, PULSE_DB_WRITE_INTERVAL, now)
             try:

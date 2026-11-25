@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import glob
 import json
 import logging
@@ -957,10 +958,10 @@ class Sensor:
                         beat = n_beats > 0
                         bpm = spec.bpm
                     else:
-                        # A short dip (the egg bumped, a lid opened) must not throw away the 60 s window and the locked
-                        # BPM. Keep them until the target has been gone as long as it takes the LEDs to reset (below);
-                        # after that the AGC ramp invalidates the window anyway. The drained samples are not fed in,
-                        # and last_t is cleared so no phantom beats are counted for the gap.
+                        # A dip shorter than LED_RESET_AFTER_ABSENT_S (1 s: the egg bumped, a reading flickered) keeps the
+                        # 60 s window and the locked BPM; a longer one resets them below, because the LEDs are reset
+                        # then and the AGC ramp invalidates the window anyway. The drained samples are not fed in, and
+                        # last_t is cleared so no phantom beats are counted for the gap.
                         spec.last_t = None
                         gone_since = self._hb_absent_since[egg_id]
                         if gone_since is not None and now - gone_since >= LED_RESET_AFTER_ABSENT_S:
@@ -1161,7 +1162,8 @@ class Sensor:
                 with self._dht_lock:
                     if self.dht_sensor is None:
                         return None
-                    humidity = self.dht_sensor.humidity
+                    with self._quiet_onewire():
+                        humidity = self.dht_sensor.humidity
                 if humidity is not None:
                     return humidity
             except RuntimeError as exc:
@@ -1799,14 +1801,31 @@ class Sensor:
     WATER_POLL_INTERVAL_S = 10.0   # how often the background thread pings the HC-SR04
     WATER_MAX_STALE_S     = 90.0   # serve the last good distance for at most this long, then None
 
+    @contextlib.contextmanager
+    def _quiet_onewire(self, timeout=1.5):
+        """
+        Holds the 1-Wire lock around a bit-banged read (DHT22, HC-SR04) so the DS18B20 thread, which now polls almost
+        continuously, is not mid-transfer while a timing sensitive read runs. Best effort: if the 1-Wire thread is stuck
+        (e.g. reloading its kernel modules) the read goes ahead after `timeout` rather than blocking. Lock order is
+        _dht_lock, then _onewire_lock, then _water_lock; nothing takes them the other way round.
+        """
+        got = self._onewire_lock.acquire(timeout=timeout)
+        try:
+            yield got
+        finally:
+            if got:
+                self._onewire_lock.release()
+
     def _ping_water(self):
         """
         One median distance reading (cm), or None. Takes the DHT22 lock first so the HC-SR04 busy-wait never overlaps a
-        bit-banged DHT22 read (both are CPU timing loops). Lock order is always _dht_lock then _water_lock.
+        bit-banged DHT22 read (both are CPU timing loops), and the 1-Wire lock so it does not overlap a DS18B20 transfer
+        either. Lock order is always _dht_lock, _onewire_lock, then _water_lock.
         """
         with self._dht_lock:
-            with self._water_lock:
-                return self._read_water_distance_cm()
+            with self._quiet_onewire():
+                with self._water_lock:
+                    return self._read_water_distance_cm()
 
     def _water_loop(self):
         """Background thread: pings the HC-SR04 every WATER_POLL_INTERVAL_S and keeps the cache fresh."""
@@ -1877,12 +1896,13 @@ class Sensor:
             return {"ready": False}
         raw = []
         with self._dht_lock:
-            with self._water_lock:
-                for i in range(self.WATER_SAMPLES):
-                    d = self._measure_water_distance_cm()
-                    raw.append(None if d is None else round(d, 2))
-                    if i < self.WATER_SAMPLES - 1:
-                        time.sleep(self.WATER_PING_GAP_S)
+            with self._quiet_onewire():
+                with self._water_lock:
+                    for i in range(self.WATER_SAMPLES):
+                        d = self._measure_water_distance_cm()
+                        raw.append(None if d is None else round(d, 2))
+                        if i < self.WATER_SAMPLES - 1:
+                            time.sleep(self.WATER_PING_GAP_S)
         valid = sorted(d for d in raw if d is not None)
         distance = valid[len(valid) // 2] if valid else None
         ml = level = None

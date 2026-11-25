@@ -108,7 +108,7 @@ class Control:
 
     # Exhaust fan / vent hysteresis. Once a limit has been exceeded the fan and vent stay on until the reading falls this far
     # below it, so a value hovering at the limit does not toggle the fan and move the servo (0.8 s each) every check.
-    TEMP_VENT_HYSTERESIS_C       = 0.5
+    TEMP_VENT_HYSTERESIS_C       = 0.5   # the effective value is capped by _temp_hysteresis() when temp_max is close to the setpoint
     HUMIDITY_VENT_HYSTERESIS_PCT = 2.0
     CO2_VENT_HYSTERESIS_PPM      = 100.0
 
@@ -395,7 +395,7 @@ class Control:
         current_humidity = self.sensor.get_humidity()
         current_co2 = self.sensor.get_co2()
 
-        too_hot = self._latch("hot", current_temp, self.temp_max, self.TEMP_VENT_HYSTERESIS_C)
+        too_hot = self._latch("hot", current_temp, self.temp_max, self._temp_hysteresis())
         too_humid = self._latch("humid", current_humidity, self.humidity_max, self.HUMIDITY_VENT_HYSTERESIS_PCT)
         too_much_co2 = self._latch("co2", current_co2, self.co2_max, self.CO2_VENT_HYSTERESIS_PPM)
 
@@ -422,6 +422,17 @@ class Control:
             self.open_vent()
         else:
             self.close_vent()
+
+    def _temp_hysteresis(self):
+        """
+        TEMP_VENT_HYSTERESIS_C, but never more than half the room between the setpoint and temp_max. The PID holds the
+        temperature at the setpoint, so if the fan only released at temp_max - 0.5 and that is at or below the setpoint, one
+        excursion above temp_max would keep the fan and vent on for good.
+        """
+        if self.temp_max is None:
+            return self.TEMP_VENT_HYSTERESIS_C
+        room = self.temp_max - self.pid.SetPoint
+        return min(self.TEMP_VENT_HYSTERESIS_C, max(0.0, room / 2.0))
 
     def _latch(self, name, value, limit, hysteresis):
         """
