@@ -482,6 +482,37 @@
 </div>
 </div>
 <script>
+// Adds the access token to every write request. Only needed when the server was started with INCUBATOR_TOKEN: on a 401 the
+// page asks for the token once and remembers it in this browser.
+(function () {
+  var KEY = "incubator_token";
+  var nativeFetch = window.fetch.bind(window);
+  function getToken() { try { return localStorage.getItem(KEY) || ""; } catch (e) { return ""; } }
+  function setToken(v) { try { localStorage.setItem(KEY, v); } catch (e) {} }
+  window.fetch = function (url, opts) {
+    opts = opts || {};
+    var method = (opts.method || "GET").toUpperCase();
+    if (method === "GET" || method === "HEAD") return nativeFetch(url, opts);
+    function send(token) {
+      var headers = new Headers(opts.headers || {});
+      if (token) headers.set("X-Incubator-Token", token);
+      return nativeFetch(url, Object.assign({}, opts, { headers: headers }));
+    }
+    return send(getToken()).then(function (res) {
+      if (res.status !== 401) return res;
+      var entered = window.prompt("This incubator needs its access token to make changes:");
+      if (!entered) return res;
+      entered = entered.trim();
+      setToken(entered);
+      return send(entered).then(function (retry) {
+        if (retry.status === 401) setToken("");
+        return retry;
+      });
+    });
+  };
+})();
+</script>
+<script>
 (function () {
   // Replaces the native up/down spinner on the settings number fields with
   // large minus and plus buttons. The input keeps its id, so all existing code still works.
@@ -669,7 +700,16 @@
   }
 
   // Each gauge/reading has its own sensor, so each gets its own timeout
-  var SENSOR_TIMEOUT_MS = 12000; // no fresh reading within this window = treat as dead/disconnected
+  // No fresh reading within this window = treat as dead/disconnected. Each sensor refreshes at its own rate (the server
+  // reads humidity every 30 s, CO2 every 60 s, water every 10 s) and /api/data reports how old each reading is ("ages"),
+  // so the limits are per sensor: a few missed reads, not a flat 12 s that the slow sensors could never meet anyway.
+  var SENSOR_TIMEOUT_MS = { temp: 12000, graph: 12000, humidity: 95000, co2: 130000, water: 35000 };
+  function timeoutFor(key) { return SENSOR_TIMEOUT_MS[key] || 12000; }
+  // True unless the server says this reading is older than the sensor's timeout. (No "ages" = an older server: assume fresh.)
+  function isFresh(key, data) {
+    var age = data.ages ? data.ages[key === "graph" ? "temp" : key] : null;
+    return age === null || age === undefined || age * 1000 <= timeoutFor(key);
+  }
 
   var sensorLeds = {
     temp:     { el: document.getElementById("sensor-status-led-temp"),     lastAt: 0 },
@@ -731,7 +771,7 @@
   // someone actually looks at the idle slide.
   function sensorIsDead(key) {
     var s = sensorLeds[key];
-    return !s || (Date.now() - s.lastAt) > SENSOR_TIMEOUT_MS;
+    return !s || (Date.now() - s.lastAt) > timeoutFor(key);
   }
 
   function renderWarnings() {
@@ -802,7 +842,7 @@
     var now = Date.now();
     Object.keys(sensorLeds).forEach(function (key) {
       var s = sensorLeds[key];
-      if (now - s.lastAt > SENSOR_TIMEOUT_MS) setSensorLed(key, false);
+      if (now - s.lastAt > timeoutFor(key)) setSensorLed(key, false);
     });
   }, 2000);
 
@@ -935,7 +975,7 @@
   function applyData(data) {
     setActuatorBadge(data.peltier, data.vent);
     setTempStalled(data.temp !== undefined && data.temp !== null && data.temp_stalled);
-    if (data.temp !== undefined && data.temp !== null) {
+    if (data.temp !== undefined && data.temp !== null && isFresh("temp", data)) {
       elValTemp.textContent = data.temp.toFixed(1);
       elArcTemp.style.strokeDashoffset = tempOffset(data.temp);
       setGaugeStatusColor(elArcTemp, isWithinRange(data.temp, tempRangeMin, tempRangeMax));
@@ -945,7 +985,7 @@
       if (elIdleValTemp) elIdleValTemp.textContent = data.temp.toFixed(1);
       setIdleTileStatus(elIdleTileTemp, isWithinRange(data.temp, tempRangeMin, tempRangeMax));
     }
-    if (data.co2 !== undefined && data.co2 !== null) {
+    if (data.co2 !== undefined && data.co2 !== null && isFresh("co2", data)) {
       elValCo2.textContent = data.co2;
       elArcCo2.style.strokeDashoffset = co2Offset(data.co2);
       setGaugeStatusColor(elArcCo2, isWithinRange(data.co2, null, co2Max));
@@ -954,7 +994,7 @@
       if (elIdleValCo2) elIdleValCo2.textContent = data.co2;
       setIdleTileStatus(elIdleTileCo2, isWithinRange(data.co2, null, co2Max));
     }
-    if (data.humidity !== undefined && data.humidity !== null) {
+    if (data.humidity !== undefined && data.humidity !== null && isFresh("humidity", data)) {
       elValHumidity.textContent = data.humidity.toFixed(1);
       elArcHumidity.style.strokeDashoffset = humidityOffset(data.humidity);
       setGaugeStatusColor(elArcHumidity, isWithinRange(data.humidity, humidityMin, humidityMax));
@@ -963,7 +1003,7 @@
       if (elIdleValHumidity) elIdleValHumidity.textContent = data.humidity.toFixed(1);
       setIdleTileStatus(elIdleTileHumidity, isWithinRange(data.humidity, humidityMin, humidityMax));
     }
-    if (data.water !== undefined && data.water !== null) {
+    if (data.water !== undefined && data.water !== null && isFresh("water", data)) {
       elWaterFill.style.height = WATER_HEIGHTS[data.water] || "65%";
       markSensorAlive("water");
       lastWater = data.water;
@@ -1021,9 +1061,20 @@
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify({ setpoint: String(setpoint) })
+    }).then(function (res) {
+      if (!res.ok) resyncSettings();
     }).catch(function (err) {
       console.warn("[incubator] Failed to save setpoint:", err);
+      resyncSettings();
     });
+  }
+
+  // After a save the server rejected or never received, drop what this page assumed and show the server's values again.
+  // (loadSettings() skips an unchanged signature, so it has to be forgotten first.)
+  function resyncSettings() {
+    lastSettingsSig = null;
+    lastLocalSaveAt = 0;
+    loadSettings();
   }
 
   document.getElementById("species-select").addEventListener("change", function () {
@@ -1053,28 +1104,28 @@
     }
     if (s.temp_min) {
       tempRangeMin = parseFloat(s.temp_min);
-      tempRangeMin = tempRangeMin;
       document.getElementById("temp-min").value = s.temp_min;
     }
     if (s.temp_max) {
       tempRangeMax = parseFloat(s.temp_max);
-      tempRangeMax = tempRangeMax;
       document.getElementById("temp-max").value = s.temp_max;
     }
-    if (s.humidity_min) {
+    // "" means the check is disabled on the server, so clear the field and the limit instead of keeping the old one.
+    if (s.humidity_min !== undefined) {
       document.getElementById("hum-min").value = s.humidity_min;
-      humidityMin = parseFloat(s.humidity_min);
+      humidityMin = s.humidity_min === "" ? null : parseFloat(s.humidity_min);
     }
-    if (s.humidity_max) {
+    if (s.humidity_max !== undefined) {
       document.getElementById("hum-max").value = s.humidity_max;
-      humidityMax = parseFloat(s.humidity_max);
+      humidityMax = s.humidity_max === "" ? null : parseFloat(s.humidity_max);
     }
-    if (s.co2_max) {
+    if (s.co2_max !== undefined) {
       document.getElementById("co2-max").value = s.co2_max;
-      co2Max = parseFloat(s.co2_max);
+      co2Max = s.co2_max === "" ? null : parseFloat(s.co2_max);
     }
     if (s.setpoint) {
-      setpoint = parseInt(s.setpoint, 10);
+      var sp = parseFloat(s.setpoint);   // parseInt would turn a clamped 27.5 into 27
+      if (!isNaN(sp)) setpoint = sp;
     }
     
     // Enforce bounds on initial load
@@ -1257,10 +1308,12 @@
       // The server validates before saving
       return res.json().catch(function () { return {}; }).then(function (body) {
         alert("Settings were NOT saved: " + (body.error || ("server returned " + res.status)));
+        resyncSettings();
       });
     }).catch(function (err) {
       console.warn("[incubator] Failed to save settings:", err);
       alert("Settings could not be saved (is the incubator reachable?).");
+      resyncSettings();
     });
 
     document.getElementById("settings-modal").classList.add("hidden");
@@ -1626,6 +1679,7 @@
     var iconTextSize = large ? "text-[64px]" : "text-[80px] lg:text-[52px]";
     var labelTextSize = large ? "text-xl"  : "text-[22px] lg:text-lg";
     var dayTextSize   = large ? "text-[16px]" : "text-[20px] lg:text-[14px]";
+    var eggNameSize   = large ? "text-[16px]" : "text-[20px] lg:text-[14px]";
 
     var html = "";
     sensors.forEach(function (s) {
@@ -1642,9 +1696,10 @@
       var hasDays = s.days_in !== null && s.days_in !== undefined;
       var dayText = hasDays ? "Day " + s.days_in : "&nbsp;";
 
-      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" data-channel="' + s.channel + '" data-days="' + (hasDays ? s.days_in : "") + '" title="Egg ' + s.channel + ' (tap to set how many days ago it was added)">'
+      html += '<div class="flex flex-col items-center relative group/sensor cursor-pointer" data-channel="' + s.channel + '" data-days="' + (hasDays ? s.days_in : "") + '" title="Egg #' + (s.channel + 1) + ' (tap to set how many days ago it was added)">'
+            + '<span class="font-data-mono font-bold ' + eggNameSize + ' text-on-surface">Egg #' + (s.channel + 1) + '</span>'
             + '<span class="font-data-mono ' + dayTextSize + ' text-on-surface-variant mb-1" style="min-height:1.4em;">' + dayText + '</span>'
-            + '<div class="relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 ' + colorClass + beatClass + '">'
+            + '<div class="egg-icon relative ' + iconSize + ' flex items-center justify-center transition-transform duration-300 group-hover/sensor:scale-110 ' + colorClass + beatClass + '">'
             + '<span class="material-symbols-outlined ' + iconTextSize + '" '
             + 'style="font-variation-settings: \'FILL\' ' + fill + ';">egg</span>'
             + '</div>'
@@ -1665,8 +1720,35 @@
   function markNewBeats(sensors) {
     sensors.forEach(function (s) {
       var prev = lastBeatSeq[s.channel];
-      s.beat = (prev !== undefined && s.beat_seq !== prev);
+      var delta = (prev === undefined) ? 0 : s.beat_seq - prev;   // beats since the last poll (negative after a reset)
+      s.beat = delta > 0;
+      s.beatCount = Math.min(Math.max(delta, 0), 12);
       lastBeatSeq[s.channel] = s.beat_seq;
+    });
+  }
+
+  // The poll only runs every PULSE_POLL_MS, and a heart can beat several times in that time, so one flash per poll would
+  // look far slower than the BPM. The first flash is drawn with the egg itself (egg-beat class); the rest of the beats
+  // counted since the last poll are replayed at an even spacing across the next poll interval.
+  var PULSE_POLL_MS = 2000;
+  var beatTimers = {};
+  function flashEgg(channel) {
+    document.querySelectorAll('[data-channel="' + channel + '"] .egg-icon').forEach(function (n) {
+      n.classList.remove("egg-beat");
+      void n.offsetWidth;               // restart the animation if the previous flash is still running
+      n.classList.add("egg-beat");
+    });
+  }
+  function scheduleBeatFlashes(sensors) {
+    sensors.forEach(function (s) {
+      (beatTimers[s.channel] || []).forEach(clearTimeout);
+      beatTimers[s.channel] = [];
+      var n = s.beatCount || 0;
+      if (n < 2) return;
+      var gap = Math.max(120, PULSE_POLL_MS / n);
+      for (var i = 1; i < n; i++) {
+        beatTimers[s.channel].push(setTimeout(flashEgg.bind(null, s.channel), i * gap));
+      }
     });
   }
 
@@ -1676,7 +1758,7 @@
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
       })
-      .then(function (data) { markNewBeats(data.sensors); renderEggGrid(data.sensors); })
+      .then(function (data) { markNewBeats(data.sensors); renderEggGrid(data.sensors); scheduleBeatFlashes(data.sensors); })
       .catch(function (err) {
         console.warn("[incubator] /api/pulse fetch failed:", err);
       });
@@ -1688,7 +1770,7 @@
     if (!el) return;
     var channel = parseInt(el.getAttribute("data-channel"), 10);
     var current = el.getAttribute("data-days");
-    var answer = window.prompt("Egg " + channel + ": how many days ago was it added?\n(0 = today)", current === "" ? "0" : current);
+    var answer = window.prompt("Egg #" + (channel + 1) + ": how many days ago was it added?\n(0 = today)", current === "" ? "0" : current);
     if (answer === null) return;
     var days = parseInt(answer, 10);
     if (isNaN(days) || days < 0 || days > 400) {
@@ -1705,7 +1787,7 @@
   });
 
   pollPulse();
-  setInterval(pollPulse, 2000);
+  setInterval(pollPulse, PULSE_POLL_MS);
 
 })();
 </script>

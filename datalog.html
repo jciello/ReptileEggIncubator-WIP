@@ -113,8 +113,8 @@
       <label id="wrap-channel" class="hidden flex-col gap-1 font-label-caps text-xs text-on-surface-variant tracking-widest">EGG
         <select id="sel-channel" class="rounded-xl border-outline-variant py-1">
           <option value="" selected>All eggs</option>
-          <option value="0">Egg 0</option><option value="1">Egg 1</option><option value="2">Egg 2</option><option value="3">Egg 3</option>
-          <option value="4">Egg 4</option><option value="5">Egg 5</option><option value="6">Egg 6</option><option value="7">Egg 7</option>
+          <option value="0">Egg #1</option><option value="1">Egg #2</option><option value="2">Egg #3</option><option value="3">Egg #4</option>
+          <option value="4">Egg #5</option><option value="5">Egg #6</option><option value="6">Egg #7</option><option value="7">Egg #8</option>
         </select>
       </label>
       <button id="btn-refresh" class="tool-btn ghost"><span class="material-symbols-outlined text-base">refresh</span> REFRESH</button>
@@ -150,6 +150,7 @@
       { key: "water",    label: "WATER",        fmt: txt },
       { key: "peltier",  label: "PELTIER",      fmt: capTxt },
       { key: "vent",     label: "VENT",         fmt: capTxt },
+      { key: "valve",    label: "WATER VALVE",  fmt: capTxt },
       { key: "eggs_alive", label: "EGGS ALIVE", fmt: int0 },
       { key: "setpoint",     label: "SETPOINT (°C)",  fmt: num2 },
       { key: "temp_min",     label: "TEMP MIN (°C)",  fmt: num2 },
@@ -160,7 +161,7 @@
     ],
     pulse: [
       { key: "ts",        label: "TIME",         fmt: fmtTime },
-      { key: "channel",   label: "EGG",          fmt: int0 },
+      { key: "channel",   label: "EGG",          fmt: eggName },
       { key: "bpm",       label: "BPM",          fmt: num2 },
       { key: "ir_raw",    label: "IR (AVG)",     fmt: int0 },
       { key: "finger_on", label: "EGG DETECTED", fmt: yesNo }
@@ -180,6 +181,16 @@
     csv: document.getElementById("btn-csv"), pdf: document.getElementById("btn-pdf"), print: document.getElementById("btn-print")
   };
 
+  // The server keeps pulse rows for 14 days (PULSE_RETENTION_DAYS in app.py) and environment rows for 31, so the longest
+  // range offered depends on the table. Otherwise "Last 31 days" would silently return only 14 days of pulse data.
+  var PULSE_MAX_HOURS = 336;
+  function syncRangeOptions() {
+    var opt = el.hours.querySelector('option[value="744"], option[value="' + PULSE_MAX_HOURS + '"]');
+    if (!opt) return;
+    if (state.table === "pulse") { opt.value = String(PULSE_MAX_HOURS); opt.textContent = "Last 14 days"; }
+    else                         { opt.value = "744";                   opt.textContent = "Last 31 days"; }
+  }
+
   //helps format timestamps and numbers for display and CSV export
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function parseUtc(ts) { return new Date(ts + "Z"); }   // DB stores UTC
@@ -191,6 +202,7 @@
   }
   function num2(v)  { return v === null || v === undefined ? "" : String(Number(Number(v).toFixed(2))); }
   function int0(v)  { return v === null || v === undefined ? "" : String(Math.round(Number(v))); }
+  function eggName(v) { return v === null || v === undefined ? "" : "Egg #" + (Math.round(Number(v)) + 1); }   // channel 0 is Egg #1
   function txt(v)   { return v === null || v === undefined ? "" : String(v); }
   function capTxt(v) { v = txt(v); return v ? v.charAt(0).toUpperCase() + v.slice(1) : ""; }   // heating -> Heating
   function yesNo(v) { return v === null || v === undefined ? "" : (Number(v) ? "Yes" : "No"); }
@@ -333,6 +345,7 @@
       state.rows = [];
       el.wrapChannel.classList.toggle("hidden", state.table !== "pulse");
       el.wrapChannel.classList.toggle("flex", state.table === "pulse");
+      syncRangeOptions();
       load();
     });
   });

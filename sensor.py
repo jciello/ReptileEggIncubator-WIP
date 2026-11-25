@@ -21,9 +21,9 @@ import adafruit_tca9548a
 logger = logging.getLogger(__name__)
 
 # Effective FIFO rate (ADC 100/s averaged by SAMPLE_AVERAGE), taken from the driver so it cannot go stale. This used to be
-# a hard coded 50. The PulseDetector filter constants below (DC_ALPHA, LP*_ALPHA, ...) are deliberately left as they were:
-# MIN_AMPLITUDE / MIN_PERFUSION_INDEX and heartbeat_calibration.json were measured through these exact filters, so changing
-# them would invalidate a saved calibration. Re-run calibrate_heartbeat() if you ever retune them for the 25 Hz stream.
+# a hard coded 50. PulseDetector (the DC_ALPHA / LP*_ALPHA filters below) is only used for target presence and the LED
+# AGC; its beat output is not used. Heartbeats and BPM come from SpectralHeartbeatDetector, whose HB_SNR_THRESHOLD is the
+# value calibrate_heartbeat() learns and saves to heartbeat_calibration.json.
 SAMPLE_RATE_SPS   = int(package_max30105.SAMPLE_RATE_HZ)
 SAMPLE_PERIOD_SEC = 1.0 / SAMPLE_RATE_SPS
 
@@ -56,7 +56,13 @@ LED_AMPLITUDE_MAX         = 0xFF
 # The 18 bit full scale is 262143, so 170k plus or minus 20k leaves headroom. Revert to 100000/15000 if IR pins at 262143.
 AGC_TARGET_DC    = 170000
 AGC_DC_DEADBAND  = 20000
-AGC_STEP         = 4
+AGC_STEP         = 4      # smallest LED change per pass (used near the target)
+# Far from the target the step is proportional: AGC_GAIN of the way to the amplitude that would hit AGC_TARGET_DC (IR is
+# roughly proportional to LED amplitude), at most AGC_MAX_STEP. The DC estimate lags an LED change by about 2 s, so a
+# gain of 1 would overshoot. Going from the default 0x1F to ~170 takes ~7 passes this way instead of ~35 fixed steps,
+# and every pass clears the spectral window, so a shorter ramp means BPM appears sooner after an egg is placed.
+AGC_MAX_STEP     = 24
+AGC_GAIN         = 0.5
 AGC_INTERVAL_SEC = 1.0
 
 # Heartbeat calibration. In a 1 h log with 8 channels, empty sensor IR at the default LED current sat
@@ -66,44 +72,30 @@ AGC_INTERVAL_SEC = 1.0
 HEARTBEAT_CALIBRATION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "heartbeat_calibration.json"
 )
-CAL_SETTLE_S     = 60.0   # let the AGC ramp LED power before measuring
+CAL_SETTLE_S     = 60.0   # minimum wait before measuring; it then also waits until every labelled egg has a clean spectral window
+CAL_SETTLE_MAX_S = 300.0  # give up waiting for the AGC to settle after this long
 CAL_MEASURE_S    = 30.0   # window over which pulse statistics are collected
 CAL_MIN_PRESENT  = 0.80   # each labelled egg must be 'present' this fraction of the window
-CAL_MIN_SEPARATION = 1.25  # weakest live egg must beat the strongest dead one by this factor
+CAL_MIN_SEPARATION = 1.25  # weakest live egg's spectral SNR must beat the strongest dead one's by this factor
 CAL_MAX_SAMPLES  = 20000
-
-# Factory values, kept so reset_heartbeat_calibration() can restore them.
-_DEFAULT_THRESHOLDS = {
-    "MIN_AMPLITUDE": MIN_AMPLITUDE,
-    "MIN_PERFUSION_INDEX": MIN_PERFUSION_INDEX,
-}
-
-
-def _apply_thresholds(min_amplitude, min_perfusion_index):
-    """Updates the module-level gates PulseDetector.update() reads each sample."""
-    global MIN_AMPLITUDE, MIN_PERFUSION_INDEX
-    MIN_AMPLITUDE = float(min_amplitude)
-    MIN_PERFUSION_INDEX = float(min_perfusion_index)
-
-
-def _load_saved_calibration():
-    try:
-        with open(HEARTBEAT_CALIBRATION_FILE, "r") as f:
-            data = json.load(f)
-        _apply_thresholds(data["MIN_AMPLITUDE"], data["MIN_PERFUSION_INDEX"])
-        logger.info(
-            "Loaded heartbeat calibration: MIN_AMPLITUDE=%.1f MIN_PERFUSION_INDEX=%.4f",
-            MIN_AMPLITUDE, MIN_PERFUSION_INDEX,
-        )
-    except FileNotFoundError:
-        pass
-    except Exception:
-        logger.exception("Ignoring unreadable %s", HEARTBEAT_CALIBRATION_FILE)
-
+CAL_MIN_SNR_THRESHOLD = 3.5  # never calibrate below this: peaks from noise alone reach about 2.4 to 3x the median
 
 def _percentile(values, pct):
     v = sorted(values)
     return v[min(len(v) - 1, int(len(v) * pct / 100.0))]
+
+
+def _agc_delta(amp, dc):
+    """Signed LED amplitude change for one AGC pass (0 = inside the deadband or already at a limit)."""
+    if dc > AGC_TARGET_DC + AGC_DC_DEADBAND and amp > LED_AMPLITUDE_MIN:
+        direction = -1
+    elif dc < AGC_TARGET_DC - AGC_DC_DEADBAND and amp < LED_AMPLITUDE_MAX:
+        direction = 1
+    else:
+        return 0
+    ideal = amp * AGC_TARGET_DC / max(dc, 1.0)
+    size = AGC_GAIN * abs(ideal - amp)
+    return direction * int(round(min(max(size, AGC_STEP), AGC_MAX_STEP)))
 
 
 # Seconds between sweeps over the 8 sensors. This must stay well under the FIFO's depth of 32 samples divided by HB_FS
@@ -117,6 +109,9 @@ HEARTBEAT_SWEEP_WARN_S = 1.0
 
 # Heartbeat sensors can be plugged in at any time, and the poll loop mounts unmounted ones as soon as they answer.
 HEARTBEAT_RESCAN_INTERVAL_S = 50.0
+# A rescan mounts one sensor, then looks again after this long, so a sweep of the already mounted sensors runs between
+# mounts (each mount takes ~0.3 s during which their FIFOs are not drained).
+HEARTBEAT_REMOUNT_GAP_S     = 1.0
 # A mounted sensor with no successful read for this long is unmounted (dropped from the dashboard
 # and egg count) until the rescan finds it again.
 HEARTBEAT_DROP_AFTER_S      = 5.0
@@ -142,7 +137,8 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_READ_ATTEMPTS = 3
 SCD40_RETRY_GAP_S   = 0.3
 
-# The SCD40 makes a new CO2 sample about every 5 s. It is read this often (and the dashboard value updates this often).
+# The SCD40 makes a new CO2 sample about every 5 s but is only read every SCD40_POLL_INTERVAL_S, so the CO2 value on the
+# dashboard (and the vent's view of it) updates at that slower rate.
 # A 10 s interval was tried and the sensor kept being restarted by the no-sample watchdog, so this is back to the original 60 s.
 SCD40_POLL_INTERVAL_S = 60.0
 SCD40_NO_SAMPLE_RESET_S = 30.0  # no NEW sample for this long (AND SCD40_EMPTY_READS_BEFORE_RESET empty reads in a row) = restart it
@@ -179,6 +175,32 @@ HB_CONFIRM_HITS   = 3       # consecutive agreeing windows to report a BPM
 HB_LOSE_AFTER     = 3       # consecutive failed windows before dropping it
 HB_MAX_GAP_SAMPLES = int(5 * HB_FS)   # FIFO overflow gaps up to 5 s are bridged by interpolation
 
+# Factory value, kept so reset_heartbeat_calibration() can restore it.
+_DEFAULT_THRESHOLDS = {"HB_SNR_THRESHOLD": HB_SNR_THRESHOLD}
+
+
+def _apply_thresholds(hb_snr_threshold):
+    """Updates the module-level gate SpectralHeartbeatDetector.analyze() reads on every analysis."""
+    global HB_SNR_THRESHOLD
+    HB_SNR_THRESHOLD = float(hb_snr_threshold)
+
+
+def _load_saved_calibration():
+    try:
+        with open(HEARTBEAT_CALIBRATION_FILE, "r") as f:
+            data = json.load(f)
+        if "HB_SNR_THRESHOLD" not in data:
+            logger.info("Ignoring %s: it was saved by an older version and holds no HB_SNR_THRESHOLD; "
+                        "re-run the heartbeat calibration", HEARTBEAT_CALIBRATION_FILE)
+            return
+        _apply_thresholds(data["HB_SNR_THRESHOLD"])
+        logger.info("Loaded heartbeat calibration: HB_SNR_THRESHOLD=%.2f", HB_SNR_THRESHOLD)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.exception("Ignoring unreadable %s", HEARTBEAT_CALIBRATION_FILE)
+
+
 
 class SpectralHeartbeatDetector:
     def __init__(self):
@@ -198,11 +220,12 @@ class SpectralHeartbeatDetector:
         self.last_read = None
         self.poll_dt = None      # smoothed seconds between reads of this sensor
         self.overflows = 0
+        self.analyses = 0        # finished analyze() calls since the last reset
         self.filled = 0          # samples synthesised to bridge overflow gaps
         self.received = 0
 
     def clear_buffer(self):
-        """Sample stream had a gap -- the old window is no longer contiguous."""
+        """Sample stream had a gap or a step (LED current change) -- the old window is no longer usable."""
         self.buf.clear()
         self.since = 0
 
@@ -212,7 +235,7 @@ class SpectralHeartbeatDetector:
 
     def feed(self, samples, t_read, overflowed):
         """
-        Add freshly drained samples. If the 32-deep FIFO wrapped (polled slower than ~0.3 s), estimate how
+        Add freshly drained samples. If the 32-deep FIFO wrapped (polled slower than its 1.28 s depth), estimate how
         many samples were lost and bridge the gap by linear interpolation instead of discarding the window.
         """
         if self.last_read is not None:
@@ -237,12 +260,12 @@ class SpectralHeartbeatDetector:
         self.add(samples)
 
     def due(self):
-        return (np is not None
-                and len(self.buf) >= HB_MIN_FILL_S * HB_FS
+        return (len(self.buf) >= HB_MIN_FILL_S * HB_FS
                 and self.since >= HB_ANALYZE_EVERY_S * HB_FS)
 
     def analyze(self):
         self.since = 0
+        self.analyses += 1
         x = np.asarray(self.buf, dtype=float)
         k = int(HB_FS)                                # 1 s moving average high pass
         x = x - np.convolve(x, np.ones(k) / k, mode="same")
@@ -467,7 +490,8 @@ class Sensor:
 
     # Calibration data as (distance_cm from sensor to water surface, volume_ml) pairs in any order. The bottle is not
     # a straight tube, so a table beats one line. Measure by pouring known amounts (0, 100, 300, ... 900 ml)
-    # and noting the distance from /api/water/debug. Keep the full end >= ~2.5 cm from the sensor (it
+    # and noting the distance from /api/water/debug. With only the two end points below the bottle is treated as a
+    # straight tube, so add intermediate points once measured. Keep the full end >= ~2.5 cm from the sensor (it
     # can't measure closer than ~2 cm). Measured empty is 10.05 cm and the full end is still an estimate.
     WATER_CALIBRATION = [
         (3.6,  900.0),
@@ -524,7 +548,13 @@ class Sensor:
         # _power_cycle_dht()). Power it up and let it boot before creating the driver.
         GPIO.setup(self.DHT22_POWER_PIN, GPIO.OUT, initial=GPIO.HIGH)
         time.sleep(self.DHT_POWER_ON_SETTLE_S)
-        self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
+        try:
+            self.dht_sensor = adafruit_dht.DHT22(self.DHT22_PIN, use_pulseio=False)
+        except Exception:
+            # Don't let a DHT22 driver/GPIO problem stop the whole app: _dht_loop counts the failed reads and
+            # _power_cycle_dht() re-creates the driver.
+            logger.exception("DHT22 initialization failed -- humidity unavailable until it recovers")
+            self.dht_sensor = None
         # Last good DHT22 reading, which _dht_loop updates and get_humidity() serves.
         self._dht_cache_lock    = threading.Lock()
         self._last_humidity     = None
@@ -578,8 +608,6 @@ class Sensor:
 
         self._pulse_detectors = [PulseDetector() for _ in range(self.NUM_EGGS)]
         self._spectral = [SpectralHeartbeatDetector() for _ in range(self.NUM_EGGS)]
-        if np is None:
-            logger.error("numpy missing: heartbeat detection disabled (pip install numpy)")
         self._heartbeat_lock = threading.Lock()
         self._heartbeat_state = {
             egg_id: {"present": False, "bpm": None, "ir": 0, "quality_ok": False,
@@ -608,9 +636,12 @@ class Sensor:
         self._last_sweep_warn = float("-inf")
 
         self._cal_active  = False
-        self._cal_samples = {}   # egg_id maps to [(amplitude, perfusion_index), ...] while present
-        self._cal_polls   = {}   # egg_id maps to total samples seen in the window
+        self._cal_samples = {}   # egg_id maps to [spectral SNR, ...] recorded while present
+        self._cal_polls   = {}   # egg_id maps to total polls seen in the window
+        self._cal_present = {}   # egg_id maps to samples where the egg was present
+        self._cal_last_analysis = {}   # egg_id maps to the spec.analyses count already recorded
         self._cal_lock    = threading.Lock()
+        self._cal_start_lock = threading.Lock()   # makes "is one already running?" + "start one" atomic
         self.calibration_status = {"state": "idle"}
 
         self._heartbeat_stop = threading.Event()
@@ -644,9 +675,9 @@ class Sensor:
         for module in ("w1-gpio", "w1-therm"):
             try:
                 subprocess.run(
-                    ["sudo", "modprobe", module], check=True, capture_output=True
-                )
-            except (subprocess.CalledProcessError, FileNotFoundError):
+                    ["sudo", "-n", "modprobe", module], check=True, capture_output=True, timeout=10
+                )   # -n: fail at once instead of waiting for a password
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
                 logger.exception("Failed to load kernel module: %s", module)
 
     def _check_onewire_devices(self):
@@ -731,6 +762,18 @@ class Sensor:
             self._mux = None
         return self._mux
 
+    def _sleep_off_bus(self, seconds):
+        """
+        sleep() for MAX30105.setup() that gives the I2C bus back while waiting. Caller holds self._i2c_lock; the lock is
+        re-taken before returning, so the caller's `with` block still ends normally. Without this a mount kept the SCD40
+        and every other sensor off the bus for ~0.3 s (about 2.4 s for all 8 at startup).
+        """
+        self._i2c_lock.release()
+        try:
+            time.sleep(seconds)
+        finally:
+            self._i2c_lock.acquire()
+
     def _try_mount_heartbeat(self, egg_id, quiet=False):
         """
         Bring up the MAX30105 on this egg's mux channel; returns the driver or None. quiet=True suppresses
@@ -741,7 +784,7 @@ class Sensor:
             return None
         try:
             sensor_instance = package_max30105.MAX30105(mux[egg_id])
-            sensor_instance.setup()
+            sensor_instance.setup(sleep=self._sleep_off_bus)
             sensor_instance.set_led_mode(2)  # Red + IR
             return sensor_instance
         except Exception as exc:
@@ -786,14 +829,15 @@ class Sensor:
 
     def _rescan_heartbeat_sensors(self):
         """
-        Mount sensors on every unmounted channel that now answers (missing at startup, unplugged or dropped),
-        running setup() from scratch each time.
+        Mount the first unmounted channel that now answers (missing at startup, unplugged or dropped), running setup()
+        from scratch. Returns True if one was mounted. It stops after one so the heartbeat loop can run a sweep before
+        the next mount (see HEARTBEAT_REMOUNT_GAP_S); channels that don't answer are skipped quickly.
         """
         if self.i2c is None:
-            return
+            return False
         for egg_id in range(self.NUM_EGGS):
             if self._heartbeat_stop.is_set():
-                return
+                return False
             if self.heartbeat_sensors[egg_id] is not None:
                 continue
             if time.monotonic() < self._hb_retry_after[egg_id]:
@@ -811,6 +855,8 @@ class Sensor:
             self._hb_fail_logged[egg_id] = False
             self.heartbeat_sensors[egg_id] = sensor_instance
             logger.info("Heartbeat sensor for egg #%d connected", egg_id)
+            return True
+        return False
 
     def _heartbeat_loop(self):
         """
@@ -826,7 +872,9 @@ class Sensor:
             if now - self._last_hb_rescan >= HEARTBEAT_RESCAN_INTERVAL_S:
                 self._last_hb_rescan = now
                 try:
-                    self._rescan_heartbeat_sensors()
+                    if self._rescan_heartbeat_sensors():
+                        # Mounted one: check the remaining channels again soon, after a sweep has run.
+                        self._last_hb_rescan = time.monotonic() - HEARTBEAT_RESCAN_INTERVAL_S + HEARTBEAT_REMOUNT_GAP_S
                 except Exception:
                     logger.exception("Heartbeat rescan failed -- will retry")
 
@@ -909,10 +957,17 @@ class Sensor:
                         beat = n_beats > 0
                         bpm = spec.bpm
                     else:
-                        spec.reset()
+                        # A short dip (the egg bumped, a lid opened) must not throw away the 60 s window and the locked
+                        # BPM. Keep them until the target has been gone as long as it takes the LEDs to reset (below);
+                        # after that the AGC ramp invalidates the window anyway. The drained samples are not fed in,
+                        # and last_t is cleared so no phantom beats are counted for the gap.
+                        spec.last_t = None
+                        gone_since = self._hb_absent_since[egg_id]
+                        if gone_since is not None and now - gone_since >= LED_RESET_AFTER_ABSENT_S:
+                            spec.reset()
 
                     if self._cal_active:
-                        self._record_calibration_sample(egg_id, present, detector)
+                        self._record_calibration_sample(egg_id, present, spec)
 
                     # When the target is gone, after a short debounce restore default LED power so an empty sensor doesn't read as present.
                     if present:
@@ -988,30 +1043,16 @@ class Sensor:
                     ):
                         self._last_agc[egg_id] = now
                         dc = detector.dc
-                        changed = False
-                        if (
-                            dc > AGC_TARGET_DC + AGC_DC_DEADBAND
-                            and self._ir_amps[egg_id] > LED_AMPLITUDE_MIN
-                        ):
-                            self._ir_amps[egg_id] = max(
-                                LED_AMPLITUDE_MIN, self._ir_amps[egg_id] - AGC_STEP
-                            )
-                            self._red_amps[egg_id] = max(
-                                LED_AMPLITUDE_MIN, self._red_amps[egg_id] - AGC_STEP
-                            )
-                            changed = True
-                        elif (
-                            dc < AGC_TARGET_DC - AGC_DC_DEADBAND
-                            and self._ir_amps[egg_id] < LED_AMPLITUDE_MAX
-                        ):
-                            self._ir_amps[egg_id] = min(
-                                LED_AMPLITUDE_MAX, self._ir_amps[egg_id] + AGC_STEP
-                            )
-                            self._red_amps[egg_id] = min(
-                                LED_AMPLITUDE_MAX, self._red_amps[egg_id] + AGC_STEP
-                            )
-                            changed = True
+                        delta = _agc_delta(self._ir_amps[egg_id], dc)
+                        changed = delta != 0
                         if changed:
+                            self._ir_amps[egg_id] = min(LED_AMPLITUDE_MAX, max(LED_AMPLITUDE_MIN, self._ir_amps[egg_id] + delta))
+                            self._red_amps[egg_id] = min(LED_AMPLITUDE_MAX, max(LED_AMPLITUDE_MIN, self._red_amps[egg_id] + delta))
+                            # An LED current step is a jump in the IR level. While the AGC ramps they come once per
+                            # AGC_INTERVAL_SEC, and left in the window they form a 1 Hz comb (lines at 60, 120, 180 BPM)
+                            # that looks like a heartbeat. Drop the window: it refills in HB_MIN_FILL_S. A BPM that was
+                            # already locked is kept meanwhile.
+                            spec.clear_buffer()
                             try:
                                 with self._i2c_lock:
                                     sensor_instance.set_pulse_amplitude_red(
@@ -1177,7 +1218,11 @@ class Sensor:
     ONEWIRE_FAIL_S_BEFORE_RESET = 30.0
     ONEWIRE_RESET_INTERVAL_S    = 120.0
 
-    ONEWIRE_POLL_INTERVAL_S = 1.0   # pause between reads (a read itself takes ~0.75 s)
+    # A read itself takes ~0.75 s (the sensor converts during the sysfs read). With a 1 s pause the cycle was ~1.75 s, so the
+    # 1 s control loop saw every reading twice; a short pause makes it ~0.85 s, so each control cycle gets a fresh value.
+    # After a failed read (e.g. no sensor at all) it waits the longer interval instead of spinning.
+    ONEWIRE_POLL_INTERVAL_S      = 0.1
+    ONEWIRE_FAIL_POLL_INTERVAL_S = 1.0
     # Serve the cache for at most this long. Short, because control.py holds its own last good value for 10 s after this.
     ONEWIRE_MAX_STALE_S = 5.0
 
@@ -1223,7 +1268,8 @@ class Sensor:
                     except Exception:
                         logger.exception("DS18B20 1-Wire reset failed")
             self._onewire_first.set()
-            self._onewire_stop.wait(self.ONEWIRE_POLL_INTERVAL_S)
+            self._onewire_stop.wait(self.ONEWIRE_POLL_INTERVAL_S if temp is not None
+                                    else self.ONEWIRE_FAIL_POLL_INTERVAL_S)
 
     def _reset_onewire(self, down_for_s):
         self._last_onewire_reset = time.monotonic()
@@ -1231,7 +1277,7 @@ class Sensor:
                        down_for_s)
         with self._onewire_lock:
             for module in ("w1-therm", "w1-gpio"):
-                subprocess.run(["sudo", "modprobe", "-r", module], capture_output=True)
+                subprocess.run(["sudo", "-n", "modprobe", "-r", module], capture_output=True, timeout=10)
             time.sleep(1.0)
             self._load_onewire_kernel_modules()
 
@@ -1430,48 +1476,40 @@ class Sensor:
         return None
 
     def get_heartbeat(self, egg_id):
-        """Raw IR value for an egg in [0, 7]; 0 if the id is out of range or the sensor is unavailable."""
+        """
+        Latest raw IR value for an egg in [0, 7] as seen by the heartbeat thread; 0 if the id is out of range or the
+        sensor is unavailable. Served from the heartbeat state: reading the chip here would consume FIFO samples the
+        spectral detector needs.
+        """
         if not (0 <= egg_id < self.NUM_EGGS):
             logger.warning("get_heartbeat called with invalid egg_id=%s", egg_id)
             return 0
-
-        sensor_instance = self.heartbeat_sensors[egg_id]
-        if sensor_instance is None:
+        if self.heartbeat_sensors[egg_id] is None:
             return 0
+        with self._heartbeat_lock:
+            return self._heartbeat_state[egg_id]["ir"]
 
-        try:
-            with self._i2c_lock:
-                return sensor_instance.ir
-        except Exception:
-            logger.exception("Failed to read heartbeat sensor for egg #%d", egg_id)
-            return 0
+    def _record_calibration_sample(self, egg_id, present, spec):
+        with self._cal_lock:
+            if not self._cal_active or egg_id not in self._cal_polls:
+                return
+            self._cal_polls[egg_id] += 1
+            if present:
+                self._cal_present[egg_id] += 1
+                # One sample per finished analysis (spec.snr otherwise repeats until the next one, every 3 s)
+                lst = self._cal_samples[egg_id]
+                if spec.analyses > 0 and spec.analyses != self._cal_last_analysis.get(egg_id) \
+                        and len(lst) < CAL_MAX_SAMPLES:
+                    self._cal_last_analysis[egg_id] = spec.analyses
+                    lst.append(spec.snr)
 
-    def _record_calibration_sample(self, egg_id, present, detector):
-        if egg_id not in self._cal_polls:
-            return
-        self._cal_polls[egg_id] += 1
-        if present:
-            lst = self._cal_samples[egg_id]
-            if len(lst) < CAL_MAX_SAMPLES:
-                lst.append((detector.env_max - detector.env_min, detector.last_perfusion_index))
-
-    def reset_heartbeat_calibration(self):
-        """
-        Discard learned calibration and return every heartbeat sensor to power-on state (factory
-        thresholds, saved file deleted, detectors/beat counts/AGC cleared, default LED current).
-        """
-        _apply_thresholds(_DEFAULT_THRESHOLDS["MIN_AMPLITUDE"], _DEFAULT_THRESHOLDS["MIN_PERFUSION_INDEX"])
-        try:
-            os.remove(HEARTBEAT_CALIBRATION_FILE)
-        except FileNotFoundError:
-            pass
-        except Exception:
-            logger.exception("Could not delete %s", HEARTBEAT_CALIBRATION_FILE)
-
+    def _reset_all_heartbeats(self, reset_beat_counts=False):
+        """Detectors, live state, AGC and LED current of every egg back to power-on defaults."""
         for egg_id in range(self.NUM_EGGS):
             self._reset_heartbeat_state(egg_id)
-            with self._heartbeat_lock:
-                self._beat_counts[egg_id] = 0
+            if reset_beat_counts:
+                with self._heartbeat_lock:
+                    self._beat_counts[egg_id] = 0
             inst = self.heartbeat_sensors[egg_id]
             if inst is None:
                 continue
@@ -1481,91 +1519,186 @@ class Sensor:
                     inst.set_pulse_amplitude_ir(IR_LED_AMPLITUDE_DEFAULT)
             except Exception:
                 logger.exception("Failed to reset LED current for egg #%d", egg_id)
+
+    def reset_heartbeat_calibration(self):
+        """
+        Discard learned calibration and return every heartbeat sensor to power-on state (factory
+        threshold, saved file deleted, detectors/beat counts/AGC cleared, default LED current).
+        """
+        _apply_thresholds(_DEFAULT_THRESHOLDS["HB_SNR_THRESHOLD"])
+        try:
+            os.remove(HEARTBEAT_CALIBRATION_FILE)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.exception("Could not delete %s", HEARTBEAT_CALIBRATION_FILE)
+        self._reset_all_heartbeats(reset_beat_counts=True)
         self.calibration_status = {"state": "idle", "note": "reset to defaults"}
         logger.info("Heartbeat calibration reset to defaults")
 
-    def calibrate_heartbeat(self, live_eggs, dead_eggs, settle_s=CAL_SETTLE_S,
-                            measure_s=CAL_MEASURE_S):
+    @classmethod
+    def _as_egg_id(cls, value):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("egg ids must be whole numbers, got %r" % (value,))
+        if not 0 <= value < cls.NUM_EGGS:
+            raise ValueError("egg id %d is out of range (0 to %d)" % (value, cls.NUM_EGGS - 1))
+        return value
+
+    def _validate_cal_eggs(self, live_eggs, dead_eggs):
+        """Returns a reason string if the egg lists can't be calibrated with, else None."""
+        labelled = live_eggs + dead_eggs
+        if not live_eggs or not dead_eggs or len(set(labelled)) != len(labelled):
+            return "need at least one live and one dead egg, no overlap"
+        for e in labelled:
+            if self.heartbeat_sensors[e] is None:
+                return "egg %s has no mounted sensor" % e
+        return None
+
+    def start_heartbeat_calibration(self, live_eggs, dead_eggs):
         """
-        Reset, then learn the beat-detection gates from eggs of known state. Blocking
-        (~settle_s + measure_s); run it in a thread.
+        Validate the egg ids and run calibrate_heartbeat() on a background thread (~settle + measure seconds).
+        Returns (True, None) when started, else (False, reason). Safe against two overlapping requests.
+        """
+        try:
+            live = [self._as_egg_id(e) for e in live_eggs]
+            dead = [self._as_egg_id(e) for e in dead_eggs]
+        except (TypeError, ValueError) as exc:
+            return False, str(exc)
+        reason = self._validate_cal_eggs(live, dead)
+        if reason:
+            return False, reason
+        with self._cal_start_lock:
+            if self.calibration_status.get("state") in ("starting", "settling", "measuring"):
+                return False, "calibration already running"
+            self.calibration_status = {"state": "starting"}
+            threading.Thread(target=self._run_calibration, args=(live, dead),
+                             name="hb-calibrate", daemon=True).start()
+        return True, None
+
+    def _run_calibration(self, live, dead):
+        try:
+            self.calibrate_heartbeat(live, dead)
+        except Exception:
+            logger.exception("Heartbeat calibration crashed")
+            self._cal_fail("unexpected error -- see the log")
+
+    def calibrate_heartbeat(self, live_eggs, dead_eggs, settle_s=CAL_SETTLE_S,
+                            measure_s=CAL_MEASURE_S, settle_max_s=CAL_SETTLE_MAX_S):
+        """
+        Learn HB_SNR_THRESHOLD from eggs of known state. Blocking (~settle_s + measure_s); use
+        start_heartbeat_calibration() to run it in a thread.
 
           live_eggs: ids known to have a heartbeat (e.g. [1, 4])
           dead_eggs: ids holding something with no heartbeat (e.g. [2, 6])
 
-        All labelled eggs must be in place. After the reset the AGC gets settle_s to reach its working LED
-        level, then pulse amplitude / perfusion index are sampled for measure_s. The gates go at the geometric
-        mean between the strongest dead signal (95th percentile) and the weakest live signal (25th percentile);
-        if those overlap, nothing changes and the reason is returned.
+        All labelled eggs must be in place. The detectors and LED levels are reset and the AGC gets at least settle_s
+        to reach its working LED level. Measuring only starts once every labelled egg has a clean spectral window (the
+        window is dropped on each LED step, so this means the AGC has stopped), waiting at most settle_max_s. Then the
+        spectral SNR of each egg is sampled, one value per finished analysis, for measure_s. The threshold goes at the geometric mean between the strongest dead SNR (95th percentile) and the
+        weakest live SNR (25th percentile). If those overlap, or the result would fall below the noise floor,
+        nothing changes: the thresholds and saved file stay exactly as they were, and the reason is returned.
         """
-        live_eggs, dead_eggs = list(live_eggs), list(dead_eggs)
+        try:
+            live_eggs = [self._as_egg_id(e) for e in live_eggs]
+            dead_eggs = [self._as_egg_id(e) for e in dead_eggs]
+        except (TypeError, ValueError) as exc:
+            return self._cal_fail(str(exc))
         labelled = live_eggs + dead_eggs
-        if not live_eggs or not dead_eggs or len(set(labelled)) != len(labelled):
-            return self._cal_fail("need at least one live and one dead egg, no overlap")
-        for e in labelled:
-            if not (0 <= e < self.NUM_EGGS) or self.heartbeat_sensors[e] is None:
-                return self._cal_fail("egg %s has no mounted sensor" % e)
+        reason = self._validate_cal_eggs(live_eggs, dead_eggs)
+        if reason:
+            return self._cal_fail(reason)
 
-        self.reset_heartbeat_calibration()
+        # Fresh detector/AGC state, but the current calibration (and its file) is kept until a new one is proven,
+        # so a failed run can never wipe a good one.
+        self._reset_all_heartbeats()
         self.calibration_status = {"state": "settling", "seconds": settle_s}
         logger.info("Calibrating heartbeat: live=%s dead=%s", live_eggs, dead_eggs)
         if self._heartbeat_stop.wait(settle_s):
             return self._cal_fail("stopped")
 
+        # Settled means every labelled egg has a full-length spectral window with no LED step in it (the window is
+        # cleared on every AGC step) and has been analysed at least once. Until then the AGC is still ramping.
+        need = int(HB_MIN_FILL_S * HB_FS)
+        waited = settle_s
+        while True:
+            pending = [e for e in labelled
+                       if len(self._spectral[e].buf) < need or self._spectral[e].analyses == 0]
+            if not pending:
+                break
+            if waited >= settle_max_s:
+                return self._cal_fail(
+                    "egg %s never got a clean %.0f s signal window in %.0f s -- is it seated on its sensor, "
+                    "and has the LED level stopped changing?" % (pending[0], HB_MIN_FILL_S, waited)
+                )
+            self.calibration_status = {"state": "settling", "seconds": waited, "waiting_for": pending}
+            if self._heartbeat_stop.wait(1.0):
+                return self._cal_fail("stopped")
+            waited += 1.0
+
         with self._cal_lock:
             self._cal_samples = {e: [] for e in labelled}
             self._cal_polls   = {e: 0 for e in labelled}
+            self._cal_present = {e: 0 for e in labelled}
+            self._cal_last_analysis = {}
             self._cal_active  = True
         self.calibration_status = {"state": "measuring", "seconds": measure_s}
         self._heartbeat_stop.wait(measure_s)
         with self._cal_lock:
             self._cal_active = False
-        time.sleep(0.1)
+            samples_by_egg = {e: list(v) for e, v in self._cal_samples.items()}
+            polls_by_egg   = dict(self._cal_polls)
+            present_by_egg = dict(self._cal_present)
 
         stats = {}
         for e in labelled:
-            samples, polls = self._cal_samples[e], self._cal_polls[e]
-            if polls == 0 or len(samples) / polls < CAL_MIN_PRESENT:
+            polls, present_n, snrs = polls_by_egg[e], present_by_egg[e], samples_by_egg[e]
+            if polls == 0 or present_n / polls < CAL_MIN_PRESENT:
                 return self._cal_fail(
                     "egg %d wasn't detected as present for %.0f%% of the window -- "
                     "is it seated on its sensor?" % (e, 100 * CAL_MIN_PRESENT)
                 )
-            amps = [a for a, _ in samples]
-            pis  = [p for _, p in samples]
-            stats[e] = {
-                "amp_p25": _percentile(amps, 25), "amp_p95": _percentile(amps, 95),
-                "pi_p25":  _percentile(pis, 25),  "pi_p95":  _percentile(pis, 95),
-            }
+            if not snrs:
+                return self._cal_fail(
+                    "egg %d had no finished spectral analysis in the window -- measure_s must be longer than "
+                    "HB_ANALYZE_EVERY_S (%.0f s)" % (e, HB_ANALYZE_EVERY_S)
+                )
+            stats[e] = {"snr_p25": _percentile(snrs, 25), "snr_p95": _percentile(snrs, 95)}
 
-        live_amp = min(stats[e]["amp_p25"] for e in live_eggs)
-        live_pi  = min(stats[e]["pi_p25"]  for e in live_eggs)
-        dead_amp = max(stats[e]["amp_p95"] for e in dead_eggs)
-        dead_pi  = max(stats[e]["pi_p95"]  for e in dead_eggs)
-        result = {"per_egg": stats, "weakest_live_pi": live_pi, "strongest_dead_pi": dead_pi,
-                  "weakest_live_amp": live_amp, "strongest_dead_amp": dead_amp}
+        live_snr = min(stats[e]["snr_p25"] for e in live_eggs)
+        dead_snr = max(stats[e]["snr_p95"] for e in dead_eggs)
+        result = {"per_egg": stats, "weakest_live_snr": live_snr, "strongest_dead_snr": dead_snr}
 
-        if live_pi < dead_pi * CAL_MIN_SEPARATION or live_amp < dead_amp * CAL_MIN_SEPARATION:
+        if live_snr < dead_snr * CAL_MIN_SEPARATION:
             self.calibration_status = {
                 "state": "failed", "applied": False, **result,
-                "reason": "live and dead eggs overlap in pulse amplitude -- thresholds left at defaults",
+                "reason": "live and dead eggs overlap in spectral SNR -- thresholds left unchanged",
             }
             logger.warning("Heartbeat calibration inconclusive: %s", self.calibration_status)
             return self.calibration_status
 
-        new_amp = (live_amp * dead_amp) ** 0.5
-        new_pi  = (live_pi * dead_pi) ** 0.5
-        _apply_thresholds(new_amp, new_pi)
+        new_snr = max(CAL_MIN_SNR_THRESHOLD, (live_snr * dead_snr) ** 0.5)
+        if new_snr >= live_snr:
+            self.calibration_status = {
+                "state": "failed", "applied": False, **result,
+                "reason": "the weakest live egg is not clearly above the noise floor (%.1f) -- "
+                          "thresholds left unchanged" % CAL_MIN_SNR_THRESHOLD,
+            }
+            logger.warning("Heartbeat calibration inconclusive: %s", self.calibration_status)
+            return self.calibration_status
+
+        _apply_thresholds(new_snr)
         try:
-            with open(HEARTBEAT_CALIBRATION_FILE, "w") as f:
-                json.dump({"MIN_AMPLITUDE": new_amp, "MIN_PERFUSION_INDEX": new_pi,
+            tmp = HEARTBEAT_CALIBRATION_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"HB_SNR_THRESHOLD": new_snr,
                            "live_eggs": live_eggs, "dead_eggs": dead_eggs,
                            "calibrated_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
+            os.replace(tmp, HEARTBEAT_CALIBRATION_FILE)   # atomic: a crash mid-write can't leave a torn file
         except Exception:
             logger.exception("Could not save heartbeat calibration")
         self.calibration_status = {"state": "done", "applied": True,
-                                   "MIN_AMPLITUDE": new_amp, "MIN_PERFUSION_INDEX": new_pi, **result}
-        logger.info("Heartbeat calibration applied: MIN_AMPLITUDE=%.1f MIN_PERFUSION_INDEX=%.4f",
-                    new_amp, new_pi)
+                                   "HB_SNR_THRESHOLD": new_snr, **result}
+        logger.info("Heartbeat calibration applied: HB_SNR_THRESHOLD=%.2f", new_snr)
         return self.calibration_status
 
     def _cal_fail(self, reason):
@@ -1770,6 +1903,26 @@ class Sensor:
             "full_ml": self.WATER_FULL_ML,
         }
 
+    def get_ages(self):
+        """
+        Seconds since each cached reading was last refreshed with a good value (None = never). The getters keep serving a
+        cached value for a while after the sensor stops answering (so brief failures don't blank the display), so
+        the dashboard uses these to show a sensor as offline long before the value itself expires.
+        """
+        now = time.monotonic()
+
+        def age(ts):
+            return None if ts == float("-inf") else round(now - ts, 1)
+
+        with self._temp_cache_lock:
+            temp_ts = self._last_temp_ts
+        with self._dht_cache_lock:
+            humidity_ts = self._last_humidity_ts
+        with self._water_cache_lock:
+            water_ts = self._last_water_ts
+        return {"temp": age(temp_ts), "humidity": age(humidity_ts),
+                "co2": age(self._last_co2_ts), "water": age(water_ts)}
+
     def cleanup(self):
         """Stop background threads, stop periodic measurements, and release the I2C bus cleanly."""
         self._heartbeat_stop.set()
@@ -1796,6 +1949,12 @@ class Sensor:
             GPIO.cleanup(self.DHT22_POWER_PIN)
         except Exception:
             logger.exception("Failed to release DHT22 power pin")
+
+        if self._water_sensor_ready:
+            try:
+                GPIO.cleanup([self.TRIG_PIN, self.ECHO_PIN])
+            except Exception:
+                logger.exception("Failed to release HC-SR04 pins")
 
         if self.scd40 is not None:
             try:

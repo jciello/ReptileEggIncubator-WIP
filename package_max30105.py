@@ -17,6 +17,9 @@ _REG_MODE_CONFIG  = 0x09
 _REG_SPO2_CONFIG  = 0x0A
 _REG_LED1_PA      = 0x0C   # Red LED amplitude
 _REG_LED2_PA      = 0x0D   # IR LED amplitude
+_REG_LED3_PA      = 0x0E   # Green LED amplitude (MAX30105 only)
+_REG_MULTI_LED1   = 0x11   # multi-LED slot 2 (bits 6:4) and slot 1 (bits 2:0)
+_REG_MULTI_LED2   = 0x12   # multi-LED slot 4 (bits 6:4) and slot 3 (bits 2:0)
 _REG_PART_ID      = 0xFF
 
 _EXPECTED_PART_ID = 0x15
@@ -51,8 +54,12 @@ class MAX30105:
         return result
 
     
-    def setup(self) -> None:
-        """Reset and configure the sensor with proper defaults. checks the part ID and raises OSError if it doesn't match."""
+    def setup(self, sleep=time.sleep) -> None:
+        """
+        Reset and configure the sensor with proper defaults. checks the part ID and raises OSError if it doesn't match.
+        `sleep` is called for the ~0.3 s of settling delays; a caller that holds a shared bus lock can pass a function
+        that releases the lock while waiting, so the other devices on the bus are not blocked for that time.
+        """
         part_id = self._read_reg(_REG_PART_ID)
         if part_id != _EXPECTED_PART_ID:
             raise OSError(
@@ -61,13 +68,15 @@ class MAX30105:
             )
 
         self._write_reg(_REG_MODE_CONFIG, 0x40) #soft reset
-        time.sleep(0.1) 
+        sleep(0.1) 
 
         # FIFO hardware averaging (bits 7 to 5) and rollover enabled (bit 4)
         self._write_reg(_REG_FIFO_CONFIG, (_SMP_AVE_BITS << 5) | 0x10)
 
         # Default to Heart Rate mode (Red LED only) until set_led_mode() is called with something else.
+        # _led_mode must follow the hardware here, or read_fifo() would size its reads for the wrong mode.
         self._write_reg(_REG_MODE_CONFIG, 0x02)
+        self._led_mode = 1
 
         # SpO2 config with 18 bit ADC resolution, 100 samples/sec and 411us pulse width
         self._write_reg(_REG_SPO2_CONFIG, 0x27)
@@ -75,10 +84,16 @@ class MAX30105:
         self._write_reg(_REG_FIFO_WR_PTR,  0x00)
         self._write_reg(_REG_FIFO_OVF_CTR, 0x00)
         self._write_reg(_REG_FIFO_RD_PTR,  0x00)
-        time.sleep(0.1)
+        sleep(0.1)
 
     def set_led_mode(self, mode: int) -> None:
         """1 = Red only, 2 = Red + IR, 3 = Red + IR + Green (MAX30105 only)."""
+        if mode not in (1, 2, 3):
+            raise ValueError("LED mode must be 1 (Red), 2 (Red+IR) or 3 (Red+IR+Green), got %r" % (mode,))
+        if mode == 3:
+            # Multi-LED mode fires nothing until each time slot is assigned an LED (1 = Red, 2 = IR, 3 = Green).
+            self._write_reg(_REG_MULTI_LED1, (2 << 4) | 1)
+            self._write_reg(_REG_MULTI_LED2, 3)
         self._led_mode = mode
         reg_value = 0x02 if mode == 1 else 0x03 if mode == 2 else 0x07
         self._write_reg(_REG_MODE_CONFIG, reg_value)
@@ -86,6 +101,8 @@ class MAX30105:
         self._write_reg(_REG_LED1_PA, 0x1F)
         if mode >= 2:
             self._write_reg(_REG_LED2_PA, 0x1F)
+        if mode == 3:
+            self._write_reg(_REG_LED3_PA, 0x1F)
 
     def set_pulse_amplitude_red(self, value: int) -> None:
         self._write_reg(_REG_LED1_PA, value & 0xFF)
@@ -115,7 +132,7 @@ class MAX30105:
         off = 0 if self._led_mode == 1 else 3
         out = []
         while n > 0:
-            c = min(n, 5)                      # <=30 bytes per transaction
+            c = min(n, 30 // bps)              # <=30 bytes per transaction (5 samples at 6 B, 3 at 9 B)
             block = self._read_block(_REG_FIFO_DATA, c * bps)
             for i in range(c):
                 b = block[i * bps + off: i * bps + off + 3]

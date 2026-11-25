@@ -5,6 +5,7 @@ Description: The main file in starting the web server and handling API requests.
 
 import atexit
 import collections
+import hmac
 import logging
 import math
 import os
@@ -16,6 +17,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, request, send_from_directory
+import database
 from sensor import Sensor
 from control import Control
 
@@ -24,7 +26,14 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-8s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# Werkzeug logs every HTTP request at INFO; with the dashboard polling every 2-3 s that would be one database write
+# per request (SD card wear). Warnings and errors still get through.
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
+try:   # also keep the app/control/sensor log in the incubator_logs table (see database.py)
+    database.setup_stdlib_db_logging()
+except Exception:
+    log.exception("Could not set up logging to the database -- continuing with console logging only")
 
 def _utcnow():
     """Naive UTC datetime -- same values/format as the deprecated datetime.utcnow()."""
@@ -33,6 +42,7 @@ def _utcnow():
 BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
 DB_PATH        = os.environ.get("INCUBATOR_DB", os.path.join(BASE_DIR, "incubator.db"))
 RETENTION_DAYS = 31
+PULSE_RETENTION_DAYS = 14   # the pulse table grows 8x faster than readings, so it is kept for less time (SD card size and wear)
 # Settings stored alongside every environment reading so the log shows the limits in force at that time.
 READING_SETTING_COLS = ("setpoint", "temp_min", "temp_max", "humidity_min", "humidity_max", "co2_max")
 
@@ -65,6 +75,7 @@ def init_db():
                 eggs_alive INTEGER,  -- eggs with a recent heartbeat (NULL = no heartbeat sensors)
                 peltier   TEXT,      -- 'heating' / 'cooling' / 'idle' at the time of the reading
                 vent      TEXT,      -- 'open' / 'closed' at the time of the reading
+                valve     TEXT,      -- 'open' if the water valve opened at any time since the previous row, else 'closed'
                 -- settings in effect when this reading was taken (NULL = not recorded / check disabled)
                 setpoint     REAL,
                 temp_min     REAL,
@@ -109,7 +120,7 @@ def init_db():
         if "eggs_alive" not in cols:
             conn.execute("ALTER TABLE readings ADD COLUMN eggs_alive INTEGER")
         # Older databases get the actuator status columns too; old rows stay NULL.
-        for col in ("peltier", "vent"):
+        for col in ("peltier", "vent", "valve"):
             if col not in cols:
                 conn.execute("ALTER TABLE readings ADD COLUMN %s TEXT" % col)
         # Older databases need the settings columns for each reading added, and old rows stay NULL.
@@ -128,9 +139,9 @@ def write_reading(state: dict):
     try:
         with get_db() as conn:
             conn.execute(
-                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive, peltier, vent, "
+                "INSERT INTO readings (ts, temp, humidity, co2, water, eggs_alive, peltier, vent, valve, "
                 + ", ".join(READING_SETTING_COLS) + ") "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, " + ", ".join("?" * len(READING_SETTING_COLS)) + ")",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, " + ", ".join("?" * len(READING_SETTING_COLS)) + ")",
                 (
                     _utcnow().isoformat(timespec="seconds"),
                     state.get("temp"),
@@ -140,39 +151,30 @@ def write_reading(state: dict):
                     state.get("eggs_alive"),
                     state.get("peltier"),
                     state.get("vent"),
+                    state.get("valve"),
                 )
                 + tuple(limits.get(c) for c in READING_SETTING_COLS),
             )
     except Exception as exc:
         log.error("DB write error: %s", exc)
 
-def write_pulse_reading(egg_id: int, bpm, ir_raw: int, present: bool):
-    try:
-        with get_db() as conn:
-            conn.execute(
-                "INSERT INTO pulse_readings (ts, channel, bpm, ir_raw, finger_on) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    _utcnow().isoformat(timespec="seconds"),
-                    egg_id,
-                    bpm,
-                    ir_raw,
-                    1 if present else 0,
-                ),
-            )
-    except Exception as exc:
-        log.error("DB pulse write error: %s", exc)
-
 def purge_old_readings():
     cutoff = (_utcnow() - timedelta(days=RETENTION_DAYS)).isoformat()
+    pulse_cutoff = (_utcnow() - timedelta(days=PULSE_RETENTION_DAYS)).isoformat()
     try:
         with get_db() as conn:
             r1 = conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
-            r2 = conn.execute("DELETE FROM pulse_readings WHERE ts < ?", (cutoff,))
+            r2 = conn.execute("DELETE FROM pulse_readings WHERE ts < ?", (pulse_cutoff,))
             if r1.rowcount or r2.rowcount:
                 log.info("Purged %d env + %d pulse readings", r1.rowcount, r2.rowcount)
     except Exception as exc:
         log.error("DB purge error: %s", exc)
+    try:
+        removed = database.purge_old_logs(RETENTION_DAYS)
+        if removed:
+            log.info("Purged %d old log rows", removed)
+    except Exception as exc:
+        log.error("DB log purge error: %s", exc)
 
 #default state for the sensors, updated by the background thread and read by the API
 _state = {
@@ -200,11 +202,11 @@ atexit.register(sensor.cleanup)
 
 #background thread settings that control how often the sensors are read and logged, and how often the database is purged
 ENV_POLL_INTERVAL       = 5   # /api/data (the dashboard) is refreshed this often. This only re-reads the sensor module's caches (cheap): the
-                              # hardware itself is read by background threads -- DS18B20 ~1 s, SCD40 CO2 10 s, HC-SR04 water 10 s, DHT22 humidity 30 s
+                              # hardware itself is read by background threads -- DS18B20 ~1 s, SCD40 CO2 60 s, HC-SR04 water 10 s, DHT22 humidity 30 s
 DB_WRITE_INTERVAL       = 30  # the database gets one environment row this often, separately from the polling above
 LOOP_TICK               = 1   # how often the loop wakes to check which job is due
 PURGE_INTERVAL          = 86400
-PULSE_DB_WRITE_INTERVAL = 5
+PULSE_DB_WRITE_INTERVAL = 15  # seconds between pulse rows (8 eggs each); was 5
 EGG_ALIVE_HOLD_S        = 60
 _WATER_STATUS_BY_LEVEL = {0: "LOW", 1: "OK", 2: "FULL"}
 
@@ -413,17 +415,41 @@ def _track_egg_added():
                 log.info("Egg %d not detected for %d min -- day counter cleared", egg_id, EGG_REMOVED_AFTER_S // 60)
 
 
-# Two independent loops so one slow job can't hold up the other. Each iteration is wrapped in try/except
-# so an unexpected error is logged and retried instead of silently killing the thread
+# Three independent loops so one slow job can't hold up another. Each iteration is wrapped in try/except so an unexpected
+# error is logged and retried instead of silently killing the thread. They run on fixed deadlines (previous deadline plus
+# the interval, not "now" plus the interval), so the period does not stretch by however long the work took, and they
+# sleep until the next deadline instead of in whole-second ticks.
+def _next_deadline(deadline, interval, now):
+    """Next fixed-schedule deadline; if the loop fell more than a period behind, restart from now rather than burst."""
+    deadline += interval
+    return deadline if deadline > now else now + interval
+
+
+def _sleep_until(*deadlines):
+    time.sleep(max(0.01, min(LOOP_TICK, min(deadlines) - time.monotonic())))
+
+
+def _aligned_start(interval, min_delay=0.0):
+    """
+    time.monotonic() of the next moment that falls half an interval past a wall-clock multiple of `interval`. Rows are then
+    written mid-bucket of the log's epoch-aligned averaging buckets, so a little jitter can never push one into the
+    neighbouring bucket (which showed up as an empty bucket next to a double one).
+    """
+    delay = (interval / 2.0 - time.time()) % interval
+    if delay < min_delay:
+        delay += interval
+    return time.monotonic() + delay
+
+
 def _env_loop():
     """Temp / humidity / CO2 / water: read every ENV_POLL_INTERVAL and publish to /api/data (the dashboard).
     Nothing is written to the database here -- see _db_loop."""
     global _eggs_alive_latest
-    next_run = 0.0
+    next_run = time.monotonic()
     while True:
         now = time.monotonic()
         if now >= next_run:
-            next_run = now + ENV_POLL_INTERVAL
+            next_run = _next_deadline(next_run, ENV_POLL_INTERVAL, now)
             try:
                 _read_sensors()
                 try:
@@ -437,18 +463,18 @@ def _env_loop():
                     log.exception("Updating the egg day counters failed")
             except Exception:
                 log.exception("Environment poll failed -- will retry in %ds", ENV_POLL_INTERVAL)
-        time.sleep(LOOP_TICK)
+        _sleep_until(next_run)
 
 
 def _db_loop():
     """Logs the latest environment readings to the database every DB_WRITE_INTERVAL, independent of how
     often the sensors are polled. If the polling loop has stopped delivering fresh data, the row is
     written with empty readings instead of repeating stale values."""
-    next_write = time.monotonic() + 10   # give the first sensor poll time to finish
+    next_write = _aligned_start(DB_WRITE_INTERVAL, min_delay=10)   # at least 10 s: give the first sensor poll time to finish
     while True:
         now = time.monotonic()
         if now >= next_write:
-            next_write = now + DB_WRITE_INTERVAL
+            next_write = _next_deadline(next_write, DB_WRITE_INTERVAL, now)
             try:
                 with _state_lock:
                     snapshot = dict(_state)
@@ -460,34 +486,35 @@ def _db_loop():
                 else:
                     snapshot["eggs_alive"] = _eggs_alive_latest
                 try:   # actuator status comes from the controller, not the sensors, so it is logged even when sensor data is stale
-                    snapshot.update(control.get_status_snapshot())
+                    # valve_window_s: the valve only opens for a ~0.5 s pulse, so a row counts it as open if it opened since the last row
+                    snapshot.update(control.get_status_snapshot(valve_window_s=DB_WRITE_INTERVAL))
                 except Exception:
                     log.exception("Could not read peltier/vent status for the log row")
                 write_reading(snapshot)
             except Exception:
                 log.exception("Database logging failed -- will retry in %ds", DB_WRITE_INTERVAL)
-        time.sleep(LOOP_TICK)
+        _sleep_until(next_write)
 
 
 def _pulse_loop():
     """Heartbeat readings to the DB every PULSE_DB_WRITE_INTERVAL seconds, plus the daily purge."""
-    next_pulse = 0.0
-    next_purge = 0.0
+    next_pulse = _aligned_start(PULSE_DB_WRITE_INTERVAL)
+    next_purge = time.monotonic()
     while True:
         now = time.monotonic()
         if now >= next_pulse:
-            next_pulse = now + PULSE_DB_WRITE_INTERVAL
+            next_pulse = _next_deadline(next_pulse, PULSE_DB_WRITE_INTERVAL, now)
             try:
                 _write_pulse_readings()
             except Exception:
                 log.exception("Pulse logging failed -- will retry")
         if now >= next_purge:
-            next_purge = now + PURGE_INTERVAL
+            next_purge = _next_deadline(next_purge, PURGE_INTERVAL, now)
             try:
                 purge_old_readings()
             except Exception:
                 log.exception("Purge failed -- will retry")
-        time.sleep(LOOP_TICK)
+        _sleep_until(next_pulse, next_purge)
 
 
 init_db()
@@ -563,6 +590,24 @@ log.info("Sensor polling threads started")
 # No static folder, to avoid exposing sensitive files
 app = Flask(__name__, static_folder=None)
 
+# Write protection. When INCUBATOR_TOKEN is set, every non-GET request (settings, shutdown, calibration, egg dates) must
+# carry it in an X-Incubator-Token header; the dashboard asks for it once and remembers it. Reads stay open so the Pi's
+# own screen and the log page keep working. Set INCUBATOR_HOST=127.0.0.1 to listen on the Pi itself only.
+API_TOKEN = os.environ.get("INCUBATOR_TOKEN", "")
+HOST      = os.environ.get("INCUBATOR_HOST", "0.0.0.0")
+if not API_TOKEN:
+    log.warning("INCUBATOR_TOKEN is not set: anyone who can reach port 5000 can change settings or shut the Pi down")
+
+
+@app.before_request
+def _require_token_for_writes():
+    if not API_TOKEN or request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    supplied = request.headers.get("X-Incubator-Token", "")
+    if not hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")):
+        return jsonify({"error": "unauthorized"}), 401
+    return None
+
 @app.route("/")
 def index():
     return send_from_directory(BASE_DIR, "code.html")
@@ -575,6 +620,10 @@ def data_log_page():
 def api_data():
     with _state_lock:
         snapshot = dict(_state)
+    try:   # how old each cached reading is, so the dashboard can flag a sensor that stopped updating
+        snapshot["ages"] = sensor.get_ages()
+    except Exception:
+        log.exception("Could not read sensor ages for /api/data")
     try:   # live Peltier (heating/cooling/idle) and vent (open/closed) status for the dashboard badge
         snapshot.update(control.get_status_snapshot())
     except Exception:
@@ -642,17 +691,19 @@ def api_heartbeat_reset():
 @app.route("/api/heartbeat/calibrate", methods=["GET", "POST"])
 def api_heartbeat_calibrate():
     """
-    POST {"live": [1, 4], "dead": [2, 6]} starts a ~90 s calibration in the
-    background (eggs must be in place). GET returns its progress / result.
+    POST {"live": [1, 4], "dead": [2, 6]} starts a ~90 s calibration in the background (eggs must be in place; both
+    lists are required). GET returns its progress / result.
     """
     if request.method == "POST":
-        if sensor.calibration_status.get("state") in ("settling", "measuring"):
-            return jsonify({"error": "calibration already running"}), 409
-        body = request.get_json(silent=True) or {}
-        live, dead = body.get("live", [1, 4]), body.get("dead", [2, 6])
-        threading.Thread(
-            target=sensor.calibrate_heartbeat, args=(live, dead), daemon=True
-        ).start()
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or "live" not in body or "dead" not in body:
+            return jsonify({"error": 'body must be {"live": [egg ids], "dead": [egg ids]}'}), 400
+        live, dead = body["live"], body["dead"]
+        if not isinstance(live, list) or not isinstance(dead, list):
+            return jsonify({"error": "live and dead must be lists of egg ids"}), 400
+        started, reason = sensor.start_heartbeat_calibration(live, dead)
+        if not started:
+            return jsonify({"error": reason}), 409 if reason == "calibration already running" else 400
         return jsonify({"started": True, "live": live, "dead": dead})
     return jsonify(sensor.calibration_status)
 
@@ -716,8 +767,9 @@ def api_log():
     log table: env + pulse readings, aggregated per bucket. Returns a JSON object with the rows and a truncated flag if the number of rows exceeds LOG_MAX_ROWS. The table parameter can be "env" or "pulse", and the hours and bucket parameters control the time range and aggregation interval.
     """
     table = request.args.get("table", "env")
+    max_hours = LOG_MAX_HOURS if table == "env" else 24 * PULSE_RETENTION_DAYS   # pulse rows are kept for less time
     try:
-        hours = max(1, min(int(request.args.get("hours", 1)), LOG_MAX_HOURS))
+        hours = max(1, min(int(request.args.get("hours", 1)), max_hours))
         bucket = int(request.args.get("bucket", 60))
     except ValueError:
         return jsonify({"error": "invalid parameters"}), 400
@@ -725,6 +777,11 @@ def api_log():
         return jsonify({"error": "invalid parameters"}), 400
 
     channel = request.args.get("channel", "")
+    if channel != "":
+        try:
+            channel = int(channel)
+        except ValueError:
+            return jsonify({"error": "invalid parameters"}), 400
     cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
     bucket_expr = (
         "strftime('%Y-%m-%dT%H:%M:%S', (CAST(strftime('%s', ts) AS INTEGER) / ?) * ?, 'unixepoch')"
@@ -737,6 +794,7 @@ def api_log():
                 # newest row of each bucket, so a bucket shows the limits and the peltier/vent status at its end.
                 sql = ("SELECT " + bucket_expr + " AS ts, AVG(temp) AS temp, "
                        "AVG(humidity) AS humidity, AVG(co2) AS co2, water, peltier, vent, "
+                       "CASE WHEN COUNT(valve) = 0 THEN NULL WHEN SUM(valve = 'open') > 0 THEN 'open' ELSE 'closed' END AS valve, "
                        "AVG(eggs_alive) AS eggs_alive, "
                        "setpoint, temp_min, temp_max, humidity_min, humidity_max, co2_max, "
                        "MAX(id) AS _last "
@@ -745,14 +803,14 @@ def api_log():
             else:
                 chan_sql, chan_args = "", ()
                 if channel != "":
-                    chan_sql, chan_args = " AND channel = ?", (int(channel),)
+                    chan_sql, chan_args = " AND channel = ?", (channel,)
                 sql = ("SELECT " + bucket_expr + " AS ts, channel, AVG(bpm) AS bpm, "
                        "AVG(ir_raw) AS ir_raw, MAX(finger_on) AS finger_on "
                        "FROM pulse_readings WHERE ts >= ?" + chan_sql +
                        " GROUP BY 1, channel ORDER BY 1 DESC, channel ASC LIMIT ?")
                 args = (bucket, bucket, cutoff) + chan_args + (LOG_MAX_ROWS + 1,)
             rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
-    except (ValueError, sqlite3.Error) as exc:
+    except sqlite3.Error as exc:
         log.error("DB log error: %s", exc)
         return jsonify({"rows": [], "truncated": False, "error": str(exc)}), 500
 
@@ -890,5 +948,5 @@ def api_shutdown():
 
 
 if __name__ == "__main__":
-    log.info("Starting Incubator Monitor on http://0.0.0.0:5000")
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    log.info("Starting Incubator Monitor on http://%s:5000", HOST)
+    app.run(host=HOST, port=5000, debug=False, threaded=True)

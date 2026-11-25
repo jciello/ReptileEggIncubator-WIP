@@ -24,7 +24,8 @@ class Control:
 
     Water valve: normally-closed brass solenoid on GPIO26 through its own relay board (the
     only relay in the system), so a crash or GPIO release leaves the line closed.
-     it used as a humidity top-up pulse, and never opening while the reservoir reads LOW or FULL.
+    It is used as a humidity top-up pulse and never opens while the reservoir reads LOW (a FULL reading does not
+    block it unless VALVE_BLOCKED_WHEN_FULL is set).
 
     Vent: SG90 micro servo on GPIO20 (50 Hz PWM, 0.5-2.5 ms = 0-180 deg). It opens when
     humidity or CO2 exceeds its max and deliberately ignores temperature.
@@ -42,6 +43,11 @@ class Control:
     WATER_VALVE_PIN = 26  # GPIO26 (pin 37) to the water top up solenoid valve relay
 
     VENT_SERVO_PIN = 20   # GPIO20 (pin 38) to the vent SG90 signal
+
+    # False: a FULL reading does not stop the valve. The level sensor watches the supply bottle, so FULL only means
+    # a fresh refill and the valve must still be able to dispense. Set True to block the valve while FULL
+    # (e.g. if the sensor ever watches a tray that must not overflow). LOW always blocks.
+    VALVE_BLOCKED_WHEN_FULL = False
 
     # Flip to False if the relay board is active HIGH.
     RELAY_ACTIVE_LOW = True
@@ -77,7 +83,7 @@ class Control:
     # covering the whole outage and slam the integral term to its windup limit.
     PID_MAX_DT_S = 5.0
 
-    # Exhaust/vent check interval. Humidity (DHT22, every 30 s) and CO2 (SCD40, every 10 s) are served from the sensor
+    # Exhaust/vent check interval. Humidity (DHT22, every 30 s) and CO2 (SCD40, every 60 s) are served from the sensor
     # module's caches, so a check is cheap and never touches the hardware; it just sees the freshest cached value.
     EXHAUST_CHECK_INTERVAL_S = 5.0
 
@@ -96,7 +102,15 @@ class Control:
     LOOP_WATCHDOG_STALE_S = 20.0
     LOOP_WATCHDOG_CHECK_S = 2.0
 
-    HUMIDITY_VALVE_BURST_S = 2.0   # legacy and no longer used, see WATER_VALVE_PULSE_S
+    # The PID output (in % duty) must reach this size before the H-bridge is driven. Around the setpoint the output
+    # crosses zero, and without a deadband the Peltier would flip between heating and cooling every cycle.
+    PELTIER_DEADBAND_PCT = 3.0
+
+    # Exhaust fan / vent hysteresis. Once a limit has been exceeded the fan and vent stay on until the reading falls this far
+    # below it, so a value hovering at the limit does not toggle the fan and move the servo (0.8 s each) every check.
+    TEMP_VENT_HYSTERESIS_C       = 0.5
+    HUMIDITY_VENT_HYSTERESIS_PCT = 2.0
+    CO2_VENT_HYSTERESIS_PPM      = 100.0
 
     WATER_VALVE_PULSE_S = 0.5
 
@@ -183,8 +197,6 @@ class Control:
         self._last_exhaust_check_time = float("-inf")
         self._last_water_check_time = float("-inf")
         self._last_water_level = None
-        self._humidity_valve_burst_active = False
-        self._humidity_valve_burst_started_at = 0.0
         self._last_humidity_valve_check_time = float("-inf")
         self._valve_pulse_timer = None
         self._valve_pulse_lock = threading.Lock()
@@ -223,6 +235,7 @@ class Control:
         self._last_loop_progress = time.monotonic()
         self._watchdog_tripped = False
         self._last_vent_state = None   # (too_hot, too_humid, too_much_co2) at the last ventilation check
+        self._vent_latched = {"hot": False, "humid": False, "co2": False}   # see _latch()
 
         # Last logged drive state and time, for _log_drive_status().
         self._last_drive_state = "IDLE"
@@ -350,10 +363,10 @@ class Control:
         if boosting:
             output = self.MAX_DUTY_CYCLE
 
-        if output > 0:
+        if output >= self.PELTIER_DEADBAND_PCT:
             duty_cycle = self._drive_heating(output)
             state = "HEATING"
-        elif output < 0:
+        elif output <= -self.PELTIER_DEADBAND_PCT:
             duty_cycle = self._drive_cooling(output)
             state = "COOLING"
         else:
@@ -382,17 +395,9 @@ class Control:
         current_humidity = self.sensor.get_humidity()
         current_co2 = self.sensor.get_co2()
 
-        too_hot = current_temp is not None and current_temp > self.temp_max
-        too_humid = (
-            self.humidity_max is not None
-            and current_humidity is not None
-            and current_humidity > self.humidity_max
-        )
-        too_much_co2 = (
-            self.co2_max is not None
-            and current_co2 is not None
-            and current_co2 > self.co2_max
-        )
+        too_hot = self._latch("hot", current_temp, self.temp_max, self.TEMP_VENT_HYSTERESIS_C)
+        too_humid = self._latch("humid", current_humidity, self.humidity_max, self.HUMIDITY_VENT_HYSTERESIS_PCT)
+        too_much_co2 = self._latch("co2", current_co2, self.co2_max, self.CO2_VENT_HYSTERESIS_PPM)
 
         # Log at INFO only when the decision changes or the state is not OK, otherwise DEBUG.
         vent_state = (too_hot, too_humid, too_much_co2)
@@ -418,14 +423,27 @@ class Control:
         else:
             self.close_vent()
 
+    def _latch(self, name, value, limit, hysteresis):
+        """
+        True once value exceeds limit, and it stays True until value drops to limit - hysteresis. A missing reading or
+        a disabled limit (None) is "not exceeded" and clears the latch, as before.
+        """
+        if limit is None or value is None:
+            self._vent_latched[name] = False
+        elif value > limit:
+            self._vent_latched[name] = True
+        elif value <= limit - hysteresis:
+            self._vent_latched[name] = False
+        return self._vent_latched[name]
+
     def _update_water_valve(self):
         """
         Water top-up valve. When humidity < humidity_min, open the valve for one
         WATER_VALVE_PULSE_S pulse (closed by its own timer), then wait
         HUMIDITY_VALVE_COOLDOWN_S before checking again.
 
-        Never opened while the water level reads LOW (0) or FULL (2), and either reading closes
-        it immediately. A None reading is treated like OK. The level read is throttled to
+        Never opened while the water level reads LOW (0), or FULL (2) when VALVE_BLOCKED_WHEN_FULL is set, and
+        those readings close it immediately. A None reading is treated like OK. The level read is throttled to
         WATER_CHECK_INTERVAL_S.
         """
         now = time.monotonic()
@@ -435,7 +453,7 @@ class Control:
             self._last_water_level = self.sensor.get_water()
         water_level = self._last_water_level
 
-        if water_level == 2:  # FULL is a hard stop, overrides everything below
+        if water_level == 2 and self.VALVE_BLOCKED_WHEN_FULL:  # FULL is a hard stop, overrides everything below
             self._cancel_valve_pulse()
             self.water_valve_close()
             return
@@ -525,17 +543,6 @@ class Control:
         )
         self._last_drive_state = state
         self._last_status_log_time = now
-
-    def regulate_humidity(self, min_humidity, max_humidity):
-        # the live limits come from set_humidity_limits() and _update_ventilation().
-        current_humidity = self.sensor.get_humidity()
-        return current_humidity
-
-    def regulate_co2(self, max_co2):
-        # the live limit comes from set_co2_limits() and _update_ventilation().
-        current_co2 = self.sensor.get_co2()
-        return current_co2
-
 
     def start(self):
         """Run regulateTemp() on a background thread every control_interval_s."""
