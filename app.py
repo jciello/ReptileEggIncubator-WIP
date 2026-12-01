@@ -737,6 +737,28 @@ def api_heartbeat_calibrate():
     return jsonify(sensor.calibration_status)
 
 
+@app.route("/api/co2/calibrate", methods=["GET", "POST"])
+def api_co2_calibrate():
+    """
+    POST {"ppm": 612} recalibrates the SCD40 against a reference CO2 meter that reads that value right now, in the same
+    air as the sensor. The app keeps running; the sensor must have been measuring in that air for a few minutes and the
+    readings must be steady, otherwise it is refused with the reason. GET reports whether it is ready, and the last result.
+    """
+    if request.method == "POST":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or "ppm" not in body:
+            return jsonify({"error": 'body must be {"ppm": <reference CO2 in ppm>}'}), 400
+        try:
+            ok, message = sensor.calibrate_co2(body["ppm"])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        status = sensor.co2_calibration_status()
+        if not ok:
+            return jsonify({"error": message, "status": status}), 409
+        return jsonify({"calibrated": True, "message": message, "status": status})
+    return jsonify(sensor.co2_calibration_status())
+
+
 @app.route("/api/water/debug")
 def api_water_debug():
     """Raw HC-SR04 distance + estimated ml, for calibrating Sensor.WATER_CALIBRATION."""

@@ -144,6 +144,16 @@ SCD40_RETRY_GAP_S   = 0.3
 # in fresh air if you ever need it). The setting lives in volatile memory, so it is re-applied on every (re)initialisation.
 SCD40_AUTO_CALIBRATION = False
 
+# Forced recalibration against a reference meter while the app keeps running (Sensor.calibrate_co2, POST /api/co2/calibrate).
+# Sensirion requires the sensor to have been measuring for at least 3 minutes in the reference air; the other limits refuse a
+# calibration against air that is not steady, or against a target that is clearly not what the sensor is looking at.
+SCD40_CAL_MIN_RUN_S      = 180.0
+SCD40_CAL_MIN_SAMPLES    = 4        # fresh readings (one per SCD40_POLL_INTERVAL_S) that must fall inside the window below
+SCD40_CAL_WINDOW_S       = 330.0
+SCD40_CAL_MAX_SPREAD_PPM = 30       # max minus min of those readings
+SCD40_CAL_MAX_GAP_PPM    = 500      # refuse a target further than this from what the sensor reads (typo or wrong air)
+SCD40_CAL_TARGET_RANGE   = (400, 2000)
+
 # The SCD40 makes a new CO2 sample about every 5 s but is only read every SCD40_POLL_INTERVAL_S, so the CO2 value on the
 # dashboard (and the vent's view of it) updates at that slower rate.
 # A 10 s interval was tried and the sensor kept being restarted by the no-sample watchdog, so this is back to the original 60 s.
@@ -589,6 +599,11 @@ class Sensor:
         # and through brief read hiccups (see get_co2()).
         self._last_co2    = None
         self._last_co2_ts = float("-inf")
+        self._co2_history = collections.deque(maxlen=16)   # (monotonic time, ppm) of recent fresh samples, for the calibration steadiness check
+        self._co2_cal_guard   = threading.Lock()           # one calibration request at a time
+        self._co2_cal_request = None                       # (target ppm, mean before) waiting for the SCD40 thread to apply it
+        self._co2_cal_done    = threading.Event()
+        self._co2_cal_result  = None                       # dict describing the last attempt
         self._scd40_read_fails = 0
         self._last_scd40_lock_warn = float("-inf")
         self._last_scd40_hang_warn = float("-inf")
@@ -1430,6 +1445,7 @@ class Sensor:
         if co2 is not None:
             self._last_co2    = co2
             self._last_co2_ts = now
+            self._co2_history.append((now, co2))
             self._scd40_not_ready_since = None
             self._scd40_empty_reads = 0
         elif self._scd40_not_ready_since is None:
@@ -1454,6 +1470,8 @@ class Sensor:
     def _scd40_loop(self):
         """Background thread: reads the SCD40 every SCD40_POLL_INTERVAL_S and keeps the cache fresh."""
         while not self._scd40_stop.is_set():
+            if self._co2_cal_request is not None:
+                self._run_co2_calibration()
             bus_free = True
             try:
                 bus_free = self._read_co2_once() is not False
@@ -1469,7 +1487,123 @@ class Sensor:
                 wait_s = 6.0
             else:
                 wait_s = SCD40_POLL_INTERVAL_S
-            self._scd40_stop.wait(wait_s)
+            # Wait in short slices so a calibration request is picked up within a second instead of after a whole interval.
+            deadline = time.monotonic() + wait_s
+            while not self._scd40_stop.is_set() and self._co2_cal_request is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._scd40_stop.wait(min(1.0, remaining))
+
+    def _co2_cal_precheck(self, target_ppm=None):
+        """
+        (ok, reason, stats): whether a forced recalibration would be accepted right now. The readings of the last few
+        minutes must all come from this run of the sensor and sit close together, i.e. the sensor has been in steady air.
+        """
+        now = time.monotonic()
+        values = [v for t, v in list(self._co2_history)
+                  if now - t <= SCD40_CAL_WINDOW_S and t >= self._scd40_init_ts]
+        stats = {
+            "measuring_s": round(now - self._scd40_init_ts) if self.scd40 is not None else 0,
+            "samples": len(values),
+            "mean_ppm": round(statistics.mean(values)) if values else None,
+            "spread_ppm": (max(values) - min(values)) if values else None,
+        }
+        if self.scd40 is None:
+            return False, "the SCD40 is not initialised (see the log)", stats
+        if now - self._scd40_init_ts < SCD40_CAL_MIN_RUN_S:
+            return False, ("the SCD40 has only been measuring for %d s; it needs at least %d s in the reference air"
+                           % (stats["measuring_s"], SCD40_CAL_MIN_RUN_S)), stats
+        if len(values) < SCD40_CAL_MIN_SAMPLES:
+            return False, ("only %d fresh readings in the last %d s, need %d (one arrives every %d s)"
+                           % (len(values), SCD40_CAL_WINDOW_S, SCD40_CAL_MIN_SAMPLES, SCD40_POLL_INTERVAL_S)), stats
+        if stats["spread_ppm"] > SCD40_CAL_MAX_SPREAD_PPM:
+            return False, ("the readings are still moving (%d ppm apart); wait until they settle within %d ppm"
+                           % (stats["spread_ppm"], SCD40_CAL_MAX_SPREAD_PPM)), stats
+        if target_ppm is not None and abs(stats["mean_ppm"] - target_ppm) > SCD40_CAL_MAX_GAP_PPM:
+            return False, ("the sensor reads about %d ppm, which is more than %d ppm from the %d ppm you gave; "
+                           "check the reference value and that both are in the same air"
+                           % (stats["mean_ppm"], SCD40_CAL_MAX_GAP_PPM, target_ppm)), stats
+        return True, "ready", stats
+
+    def co2_calibration_status(self):
+        """Whether the SCD40 is ready to be calibrated, the numbers behind that, and the result of the last attempt."""
+        ok, reason, stats = self._co2_cal_precheck()
+        status = {"ready": ok, "reason": reason, "last": self._co2_cal_result}
+        status.update(stats)
+        return status
+
+    def calibrate_co2(self, target_ppm, wait_s=30.0):
+        """
+        Forced recalibration of the SCD40 against a reference meter that reads target_ppm in the same air right now,
+        without stopping the app. The SCD40 thread (the only code that talks to the sensor) applies it, which takes
+        about 2 s with the I2C bus held, so the heartbeat sensors may log one overflow. CO2 readings resume ~10 s later.
+        Returns (ok, message). Raises ValueError for a target that is not a whole number in SCD40_CAL_TARGET_RANGE.
+        """
+        if isinstance(target_ppm, float) and target_ppm.is_integer():
+            target_ppm = int(target_ppm)
+        if isinstance(target_ppm, bool) or not isinstance(target_ppm, int):
+            raise ValueError("ppm must be a whole number")
+        lo, hi = SCD40_CAL_TARGET_RANGE
+        if not lo <= target_ppm <= hi:
+            raise ValueError("ppm must be between %d and %d" % (lo, hi))
+        with self._co2_cal_guard:
+            ok, reason, stats = self._co2_cal_precheck(target_ppm)
+            if not ok:
+                return False, "Not calibrated: " + reason
+            self._co2_cal_result = None
+            self._co2_cal_done.clear()
+            self._co2_cal_request = (target_ppm, stats["mean_ppm"])
+            if not self._co2_cal_done.wait(wait_s):
+                self._co2_cal_request = None
+                return False, "Timed out waiting for the SCD40 thread (it may be busy); try again"
+            result = self._co2_cal_result or {}
+            return bool(result.get("ok")), result.get("message", "unknown result")
+
+    def _run_co2_calibration(self):
+        """Runs on the SCD40 thread: applies a pending calibration request, then restarts the periodic measurement."""
+        request, self._co2_cal_request = self._co2_cal_request, None
+        if request is None:
+            return
+        target, before = request
+        result = {"ok": False, "target_ppm": target, "before_ppm": before, "at": time.time(), "message": ""}
+        try:
+            if self.scd40 is None:
+                raise RuntimeError("the SCD40 is not initialised")
+            if not self._i2c_lock.acquire(timeout=SCD40_LOCK_TIMEOUT_S):
+                raise RuntimeError("the I2C bus was busy; try again")
+            restart_failed = False
+            try:
+                self._mux_deselect_all()
+                self.scd40.stop_periodic_measurement()
+                time.sleep(0.5)
+                try:
+                    self.scd40.force_calibration(target)   # raises RuntimeError if the sensor rejects it
+                finally:
+                    try:
+                        self.scd40.start_periodic_measurement()
+                    except Exception:
+                        restart_failed = True
+                        logger.exception("SCD40 could not be restarted after calibration")
+            finally:
+                self._i2c_lock.release()
+            if restart_failed:
+                self.scd40 = None   # the reader re-initialises it: measuring again, auto-calibration off
+                self._last_scd40_reinit_attempt = float("-inf")
+            self._scd40_init_ts = time.monotonic()
+            self._scd40_not_ready_since = None
+            self._scd40_empty_reads = 0
+            self._co2_history.clear()
+            result["ok"] = True
+            result["message"] = ("Calibrated: the sensor read about %d ppm and is now set to %d ppm (shift %+d ppm). "
+                                 "CO2 readings resume within about 10 s." % (before, target, target - before))
+            logger.info("SCD40 forced recalibration: read ~%d ppm, set to %d ppm (shift %+d ppm)", before, target, target - before)
+        except Exception as exc:
+            result["message"] = "Calibration failed: %s" % exc
+            logger.warning("SCD40 forced recalibration failed: %s", exc)
+        finally:
+            self._co2_cal_result = result
+            self._co2_cal_done.set()
 
     def get_co2(self):
         """
