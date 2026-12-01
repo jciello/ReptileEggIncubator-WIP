@@ -138,6 +138,12 @@ SCD40_FAILS_BEFORE_RESET = 3
 SCD40_READ_ATTEMPTS = 3
 SCD40_RETRY_GAP_S   = 0.3
 
+# Automatic self-calibration (ASC). The SCD40 ships with it ON: it assumes the lowest CO2 it sees over about a week is outdoor
+# air (~400 ppm) and shifts its reading to match. Inside a closed incubator CO2 may never drop that low, so ASC would slowly
+# drag the readings below the truth. False = off (with it off, the sensor drifts a little over years; see forced recalibration
+# in fresh air if you ever need it). The setting lives in volatile memory, so it is re-applied on every (re)initialisation.
+SCD40_AUTO_CALIBRATION = False
+
 # The SCD40 makes a new CO2 sample about every 5 s but is only read every SCD40_POLL_INTERVAL_S, so the CO2 value on the
 # dashboard (and the vent's view of it) updates at that slower rate.
 # A 10 s interval was tried and the sensor kept being restarted by the no-sample watchdog, so this is back to the original 60 s.
@@ -1319,9 +1325,12 @@ class Sensor:
         for attempt in range(1, attempts + 1):
             try:
                 with self._i2c_lock:
-                    self.scd40 = adafruit_scd4x.SCD4X(self.i2c)
+                    self.scd40 = adafruit_scd4x.SCD4X(self.i2c)   # the constructor leaves the sensor idle
+                    # Must be set while idle, i.e. before start_periodic_measurement().
+                    self.scd40.self_calibration_enabled = SCD40_AUTO_CALIBRATION
                     self.scd40.start_periodic_measurement()
                 self._scd40_init_ts = time.monotonic()
+                logger.info("SCD40 automatic self-calibration is %s", "ON" if SCD40_AUTO_CALIBRATION else "OFF")
                 if attempt > 1:
                     logger.info("SCD40 initialized on attempt %d/%d", attempt, attempts)
                 return True
