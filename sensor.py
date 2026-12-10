@@ -1613,8 +1613,8 @@ class Sensor:
         now = time.monotonic()
         if self._last_co2 is not None and now - self._last_co2_ts < SCD40_MAX_STALE_S:
             #return int(1.1376 * self._last_co2 - 189.9)
-            return self._last_co2
-            #return int(0.746 * self._last_co2 + 25.027)
+            # return self._last_co2
+            return int(0.0006 * self._last_co2**2 - 0.273 * self._last_co2 + 459.88) 
         # No fresh value: if the reader thread has not even finished a cycle lately, one of its I2C calls is hung
         if now - self._scd40_last_cycle > SCD40_POLL_INTERVAL_S + 30 and now - self._last_scd40_hang_warn >= 60:
             self._last_scd40_hang_warn = now
