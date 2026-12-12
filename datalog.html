@@ -181,8 +181,6 @@
     csv: document.getElementById("btn-csv"), pdf: document.getElementById("btn-pdf"), print: document.getElementById("btn-print")
   };
 
-  // The server keeps pulse rows for 14 days (PULSE_RETENTION_DAYS in app.py) and environment rows for 31, so the longest
-  // range offered depends on the table. Otherwise "Last 31 days" would silently return only 14 days of pulse data.
   var PULSE_MAX_HOURS = 336;
   function syncRangeOptions() {
     var opt = el.hours.querySelector('option[value="744"], option[value="' + PULSE_MAX_HOURS + '"]');
@@ -191,9 +189,8 @@
     else                         { opt.value = "744";                   opt.textContent = "Last 31 days"; }
   }
 
-  //helps format timestamps and numbers for display and CSV export
   function pad(n) { return (n < 10 ? "0" : "") + n; }
-  function parseUtc(ts) { return new Date(ts + "Z"); }   // DB stores UTC
+  function parseUtc(ts) { return new Date(ts + "Z"); }
   function fmtTime(ts) {
     var d = parseUtc(ts);
     if (isNaN(d)) return ts;
@@ -202,9 +199,9 @@
   }
   function num2(v)  { return v === null || v === undefined ? "" : String(Number(Number(v).toFixed(2))); }
   function int0(v)  { return v === null || v === undefined ? "" : String(Math.round(Number(v))); }
-  function eggName(v) { return v === null || v === undefined ? "" : "Egg #" + (Math.round(Number(v)) + 1); }   // channel 0 is Egg #1
+  function eggName(v) { return v === null || v === undefined ? "" : "Egg #" + (Math.round(Number(v)) + 1); }
   function txt(v)   { return v === null || v === undefined ? "" : String(v); }
-  function capTxt(v) { v = txt(v); return v ? v.charAt(0).toUpperCase() + v.slice(1) : ""; }   // heating -> Heating
+  function capTxt(v) { v = txt(v); return v ? v.charAt(0).toUpperCase() + v.slice(1) : ""; }
   function yesNo(v) { return v === null || v === undefined ? "" : (Number(v) ? "Yes" : "No"); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
 
@@ -215,7 +212,6 @@
   function baseName() { return "incubator-" + (state.table === "env" ? "environment" : "pulse") + "-log-" + stamp(); }
 
   function sortedRows() {
-    // Server returns newest first, so flip for oldest first.
     return state.newestFirst ? state.rows : state.rows.slice().reverse();
   }
 
@@ -229,7 +225,7 @@
     fetch("/api/log?" + q)
       .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
       .then(function (data) {
-        if (table !== state.table) return;   // user switched tabs while loading
+        if (table !== state.table) return;
         state.rows = data.rows || [];
         state.truncated = !!data.truncated;
         state.page = 0;
@@ -314,7 +310,6 @@
       var cells = [fmtTime(r.ts), r.ts + "Z"];
       cols.slice(1).forEach(function (c) {
         var v = r[c.key];
-        // Raw values in the file
         cells.push(v === null || v === undefined ? "" : v);
       });
       lines.push(cells.map(csvCell).join(","));
@@ -327,7 +322,6 @@
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }
 
-  //save for PDF will open the browser's print dialog
   var originalTitle = document.title;
   window.addEventListener("beforeprint", function () {
     state.printing = true; document.title = baseName(); render();

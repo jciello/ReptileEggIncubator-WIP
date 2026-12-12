@@ -17,7 +17,7 @@
             color: #191c1d;
             font-family: 'Hanken Grotesk', sans-serif;
             margin: 0;
-            overflow: hidden; /* Prevent scrolling as we want to fill the viewport */
+            overflow: hidden;
         }
         .material-symbols-outlined {
             font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
@@ -33,7 +33,6 @@
         .pulse-delay-1 { animation-delay: -0.5s; }
         .pulse-delay-2 { animation-delay: -1s; }
 
-        /* One shot flash triggered by the "beat" flag from /api/pulse */
         @keyframes egg-beat-flash {
             0%   { transform: scale(1);    filter: drop-shadow(0 0 0 currentColor); }
             20%  { transform: scale(1.45); filter: drop-shadow(0 0 10px currentColor); }
@@ -45,7 +44,6 @@
             animation: egg-beat-flash 0.5s ease-in-out;
         }
 
-        /* Something is detected on the sensor but no heartbeat yet: static yellow egg, no pulse */
         .egg-yellow { color: #e0a800; }
 
         .glass-inlay {
@@ -69,9 +67,6 @@
             animation: none;
         }
 
-        /* pulsing red ring on the tank + modal that closes
-           via the X button, replaced by a small persistent side badge
-           until the water level is no longer LOW */
         @keyframes water-low-pulse {
             0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.55); }
             50%      { box-shadow: 0 0 0 6px rgba(186, 26, 26, 0); }
@@ -99,8 +94,6 @@
             top: 10px;
             right: 10px;
         }
-        /* stays up as an ongoing reminder until water is OK/FULL
-           again, and can be clicked to bring the full modal back. */
         @keyframes water-badge-pulse {
             0%, 100% { box-shadow: 0 0 0 0 rgba(186, 26, 26, 0.5); }
             50%      { box-shadow: 0 0 0 5px rgba(186, 26, 26, 0); }
@@ -109,8 +102,6 @@
             animation: water-badge-pulse 1.8s ease-in-out infinite;
         }
 
-        /* panels are stacked side by side below the lg breakpoint and scroll snapped, the
-           dots at the bottom show/track which panel is in view. */
         #main-carousel {
             -webkit-overflow-scrolling: touch;
             scrollbar-width: none;
@@ -124,8 +115,6 @@
             border-radius: 9999px;
         }
     
-        /* Settings number fields hide the tiny native up/down spinner and use
-           big minus and plus touch buttons instead (added by the stepper script below). */
         #settings-modal input[type=number]::-webkit-outer-spin-button,
         #settings-modal input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
         #settings-modal input[type=number] { -moz-appearance: textfield; appearance: textfield; text-align: center; min-width: 0; }
@@ -482,8 +471,6 @@
 </div>
 </div>
 <script>
-// Adds the access token to every write request. Only needed when the server was started with INCUBATOR_TOKEN: on a 401 the
-// page asks for the token once and remembers it in this browser.
 (function () {
   var KEY = "incubator_token";
   var nativeFetch = window.fetch.bind(window);
@@ -514,8 +501,6 @@
 </script>
 <script>
 (function () {
-  // Replaces the native up/down spinner on the settings number fields with
-  // large minus and plus buttons. The input keeps its id, so all existing code still works.
   var STEPS = { "temp-min": 0.5, "temp-max": 0.5, "hum-min": 1, "hum-max": 1, "co2-max": 50 };
 
   function decimals(n) { var s = String(n); var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
@@ -617,8 +602,6 @@
     return (264 * (1 - fraction)).toFixed(1) + "%";
   }
 
-  // Gauge status color (green means within optimal range, red means below or above)
-  // Same green/red pair used everywhere else in this dashboard for "good"/"bad" 
   var GAUGE_COLOR_OPTIMAL      = "#0d6016";
   var GAUGE_COLOR_OUT_OF_RANGE = "#ba1a1a";
   var GAUGE_SHADOW_OPTIMAL      = "drop-shadow(0 0 12px rgba(13,96,22,0.25))";
@@ -630,7 +613,6 @@
     arcEl.style.filter  = inRange ? GAUGE_SHADOW_OPTIMAL : GAUGE_SHADOW_OUT_OF_RANGE;
   }
 
-  // Same idea as setGaugeStatusColor(), but for the plain bordered tiles on the idle overview slide
   function setIdleTileStatus(tileEl, inRange) {
     if (!tileEl) return;
     tileEl.style.borderColor = inRange ? GAUGE_COLOR_OPTIMAL : GAUGE_COLOR_OUT_OF_RANGE;
@@ -639,8 +621,6 @@
       : "0 0 16px rgba(186,26,26,0.25)";
   }
 
-  // If the reading is null/undefined/NaN, treat it as "in range" 
-  // so that the gauge doesn't flash red while waiting for the first reading.
   function isWithinRange(value, min, max) {
     if (value === null || value === undefined || isNaN(value)) return true;
     if (min !== null && min !== undefined && !isNaN(min) && value < min) return false;
@@ -650,13 +630,6 @@
 
   var WATER_HEIGHTS = { OK: "65%", FULL: "95%", LOW: "10%" };
 
-  // the gauge stays uncolored/neutral until settings actually load, instead of
-  // flashing red against a placeholder range.
-  //
-  // tempRangeMin/Max are kept separate from SETPOINT_MIN/SETPOINT_MAX
-  // (declared further down). SETPOINT_MIN/MAX must stay numeric from the
-  // start because the setpoint plus and minus stepper clamps against them before
-  // settings has loaded, whereas the gauge coloring can safely wait.
   var humidityMin  = null;
   var humidityMax  = null;
   var co2Max       = null;
@@ -687,7 +660,7 @@
   var lastHumidity = null;
   var lastCo2 = null;
   var lastWater = null;
-  var tempStalled = false; // server says the temperature has been stuck away from the setpoint for 10 minutes
+  var tempStalled = false;
 
   function setTempStalled(stalled) {
     stalled = !!stalled;
@@ -699,13 +672,8 @@
     }
   }
 
-  // Each gauge/reading has its own sensor, so each gets its own timeout
-  // No fresh reading within this window = treat as dead/disconnected. Each sensor refreshes at its own rate (the server
-  // reads humidity every 30 s, CO2 every 60 s, water every 10 s) and /api/data reports how old each reading is ("ages"),
-  // so the limits are per sensor: a few missed reads, not a flat 12 s that the slow sensors could never meet anyway.
   var SENSOR_TIMEOUT_MS = { temp: 12000, graph: 12000, humidity: 95000, co2: 130000, water: 35000 };
   function timeoutFor(key) { return SENSOR_TIMEOUT_MS[key] || 12000; }
-  // True unless the server says this reading is older than the sensor's timeout. (No "ages" = an older server: assume fresh.)
   function isFresh(key, data) {
     var age = data.ages ? data.ages[key === "graph" ? "temp" : key] : null;
     return age === null || age === undefined || age * 1000 <= timeoutFor(key);
@@ -716,7 +684,7 @@
     co2:      { el: document.getElementById("sensor-status-led-co2"),      lastAt: 0 },
     humidity: { el: document.getElementById("sensor-status-led-humidity"), lastAt: 0 },
     water:    { el: document.getElementById("sensor-status-led-water"),    lastAt: 0 },
-    graph:    { el: document.getElementById("sensor-status-led"),          lastAt: 0 } // mirrors the temp sensor, shown on the graph card
+    graph:    { el: document.getElementById("sensor-status-led"),          lastAt: 0 }
   };
 
   function setSensorLed(key, connected) {
@@ -728,7 +696,6 @@
     renderWarnings();
   }
 
-  // Blanks out a gauge's displayed value/arc when its sensor is marked disconnected.
   function clearGaugeDisplay(key) {
     switch (key) {
       case "temp":
@@ -758,17 +725,9 @@
         lastWater = null;
         setWaterWarning(false);
         break;
-      // "graph" mirrors the temp sensor's LED only, so there is nothing else to clear.
     }
   }
 
-  // Pulls together every "something needs attention" condition already
-  // tracked elsewhere in this file, including out of range readings (same
-  // isWithinRange() check the gauges use), a LOW water reservoir, and a
-  // sensor that's gone quiet past SENSOR_TIMEOUT_MS, all combined into one list.
-  // Called after every reading (applyData()) and every connect/disconnect
-  // transition (setSensorLed()), so it's always current by the time
-  // someone actually looks at the idle slide.
   function sensorIsDead(key) {
     var s = sensorLeds[key];
     return !s || (Date.now() - s.lastAt) > timeoutFor(key);
@@ -836,7 +795,7 @@
     Object.keys(sensorLeds).forEach(function (key) { setSensorLed(key, false); });
   }
 
-  setAllSensorsDisconnected(); // start dim until the first reading of each arrives
+  setAllSensorsDisconnected();
 
   setInterval(function () {
     var now = Date.now();
@@ -846,12 +805,10 @@
     });
   }, 2000);
 
-  // Modal pops up + plays a sound the moment water goes LOW. Pressing the
-  // X dismisses the modal but NOT the underlying alert
-  var waterWasLow          = false; // so a fresh LOW event can be detected as an edge
+  var waterWasLow          = false;
   var waterWarningDismissed = false;
   var waterAlarmIntervalId  = null;
-  var WATER_ALARM_INTERVAL_MS = 2500; // how often the alarm sounds again while LOW, kept short because it feels more urgent
+  var WATER_ALARM_INTERVAL_MS = 2500;
   var audioCtx = null;
 
   function ensureAudioContext() {
@@ -862,8 +819,6 @@
     return audioCtx;
   }
 
-  // "warms up" the AudioContext on the first user click, so that the first LOW water event 
-  // can play a sound immediately without waiting for another click.
   document.addEventListener("click", function unlockAudioOnce() {
     var ctx = ensureAudioContext();
     if (ctx && ctx.state === "suspended") ctx.resume();
@@ -876,7 +831,6 @@
       if (!ctx) return;
       if (ctx.state === "suspended") ctx.resume();
       var now = ctx.currentTime;
-      // Four sharp square wave beeps, alternating between two pitches
       var BEEP_FREQS_HZ = [1046, 784, 1046, 784];
       var BEEP_DURATION_S = 0.15;
       var BEEP_GAP_S = 0.18;
@@ -888,7 +842,6 @@
         osc.type = "square";
         osc.frequency.value = freq;
         gain.gain.setValueAtTime(0.0001, now + offset);
-        // Faster attack for a sharper, more jarring onset.
         gain.gain.exponentialRampToValueAtTime(BEEP_PEAK_GAIN, now + offset + 0.01);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + BEEP_DURATION_S);
         osc.connect(gain);
@@ -901,9 +854,8 @@
     }
   }
 
-  // Keeps sounding the alert again every WATER_ALARM_INTERVAL_MS for as long as water stays LOW
   function startWaterAlarm() {
-    if (waterAlarmIntervalId !== null) return; // already running
+    if (waterAlarmIntervalId !== null) return;
     playWaterWarningSound();
     waterAlarmIntervalId = setInterval(playWaterWarningSound, WATER_ALARM_INTERVAL_MS);
   }
@@ -925,10 +877,8 @@
 
   function setWaterWarning(isLow) {
     if (isLow && !waterWasLow) {
-      // a fresh LOW event just started, so always show the modal again
       waterWarningDismissed = false;
     } else if (!isLow) {
-      // reset dismissal so the next LOW event starts fresh.
       waterWarningDismissed = false;
     }
     waterWasLow = isLow;
@@ -954,7 +904,6 @@
     });
   }
 
-  // Green badge, top left: what the Peltier (heating / cooling / idle) and the vent (open / closed) are doing right now
   var PELTIER_LABELS = {
     heating: { text: "Peltier heating", icon: "local_fire_department" },
     cooling: { text: "Peltier cooling", icon: "ac_unit" },
@@ -971,7 +920,6 @@
     badge.classList.remove("hidden");
   }
 
-  // update function, called after every successful /api/data fetch.
   function applyData(data) {
     setActuatorBadge(data.peltier, data.vent);
     setTempStalled(data.temp !== undefined && data.temp !== null && data.temp_stalled);
@@ -1009,7 +957,6 @@
       lastWater = data.water;
       setWaterWarning(data.water === "LOW");
     } else {
-      // don't keep a stale "low water" banner up if the probe drops out in the middle of an alert.
       lastWater = null;
       setWaterWarning(false);
     }
@@ -1030,18 +977,13 @@
   }
 
   poll();
-  setInterval(poll, 2000); // the server re-reads the sensors every 5 s; checking every 2 s shows each new reading within ~2 s
+  setInterval(poll, 2000);
 
-  // settings, it load from DB on open and save to DB on Save button
   var setpoint     = 20;
-  // Time of this page's last settings save. loadSettings() waits a few seconds
-  // after one so a poll can't briefly put the old value back before the
-  // server has finished saving the new one.
   var lastLocalSaveAt = 0;
   var elSetpoint   = document.getElementById("val-setpoint");
-  var optBand = null; // {min, max} of the optimal temperature range, drawn inside the graph
+  var optBand = null;
 
-  // Temporary preset bounds baseline map. Adjust these numbers as you like later.
   var SPECIES_PRESETS = {
     "Turtles":   { temp_min: 25.0, temp_max: 30.0, hum_min: 70, hum_max: 85 },
     "Tortoises": { temp_min: 28.0, temp_max: 32.0, hum_min: 40, hum_max: 60 },
@@ -1069,8 +1011,6 @@
     });
   }
 
-  // After a save the server rejected or never received, drop what this page assumed and show the server's values again.
-  // (loadSettings() skips an unchanged signature, so it has to be forgotten first.)
   function resyncSettings() {
     lastSettingsSig = null;
     lastLocalSaveAt = 0;
@@ -1088,16 +1028,12 @@
     }
   });
 
-  // Revert option to "Custom" if fields are modified manually by the user
   ["temp-min", "temp-max", "hum-min", "hum-max"].forEach(function(id) {
     document.getElementById(id).addEventListener("input", function() {
       document.getElementById("species-select").value = "Custom";
     });
   });
 
-  // Applies a settings object from /api/settings to the UI + local state.
-  // Used for the first load AND for every later poll, so a change made on
-  // another device (laptop or the Pi screen) shows up without a refresh.
   function applySettings(s) {
     if (s.species) {
       document.getElementById("species-select").value = s.species;
@@ -1110,7 +1046,6 @@
       tempRangeMax = parseFloat(s.temp_max);
       document.getElementById("temp-max").value = s.temp_max;
     }
-    // "" means the check is disabled on the server, so clear the field and the limit instead of keeping the old one.
     if (s.humidity_min !== undefined) {
       document.getElementById("hum-min").value = s.humidity_min;
       humidityMin = s.humidity_min === "" ? null : parseFloat(s.humidity_min);
@@ -1124,11 +1059,10 @@
       co2Max = s.co2_max === "" ? null : parseFloat(s.co2_max);
     }
     if (s.setpoint) {
-      var sp = parseFloat(s.setpoint);   // parseInt would turn a clamped 27.5 into 27
+      var sp = parseFloat(s.setpoint);
       if (!isNaN(sp)) setpoint = sp;
     }
     
-    // Enforce bounds on initial load
     if (setpoint < tempRangeMin) setpoint = tempRangeMin;
     if (setpoint > tempRangeMax) setpoint = tempRangeMax;
     elSetpoint.textContent = setpoint;
@@ -1140,10 +1074,7 @@
 
   var lastSettingsSig = null;
   function loadSettings() {
-    // Don't overwrite fields while someone is editing in the settings modal and
-    // lastSettingsSig isn't updated, so any change is applied once it closes.
     if (!document.getElementById("settings-modal").classList.contains("hidden")) return;
-    // Just saved from this page? Give the server a moment before reading again.
     if (Date.now() - lastLocalSaveAt < 4000) return;
 
     fetch("/api/settings", { cache: "no-store" })
@@ -1154,7 +1085,6 @@
         var firstLoad = (lastSettingsSig === null);
         lastSettingsSig = sig;
         applySettings(s);
-        // Recolor the gauges against the new ranges right away
         if (!firstLoad && typeof poll === "function") poll();
       })
       .catch(function (err) {
@@ -1245,8 +1175,6 @@
       }
     }
 
-    // Humidity follows the same validation as temperature, but checked
-    // independently instead of being gated behind an early return
     var rawHumMin = humMinInput.value.trim();
     var rawHumMax = humMaxInput.value.trim();
 
@@ -1278,7 +1206,6 @@
     humidityMin = humMin;
     humidityMax = humMax;
 
-    // Keep the gauge coloring threshold in sync with what's actually being saved
     var co2MaxVal = parseFloat(co2MaxInput.value);
     co2Max = isNaN(co2MaxVal) ? null : co2MaxVal;
 
@@ -1289,7 +1216,6 @@
 
     applyOptimalBand(tempMin, tempMax);
 
-    // Save all inputs including environment presets to database settings context
     lastLocalSaveAt = Date.now();
     fetch("/api/settings", {
       method:  "POST",
@@ -1305,7 +1231,6 @@
       })
     }).then(function (res) {
       if (res.ok) { return; }
-      // The server validates before saving
       return res.json().catch(function () { return {}; }).then(function (body) {
         alert("Settings were NOT saved: " + (body.error || ("server returned " + res.status)));
         resyncSettings();
@@ -1382,15 +1307,11 @@
     return el;
   }
 
-  // With a long window the 5 minute points would overlap, so neighbouring points are averaged into
-  // groups wide enough that the dots stay readable. Zooming back to a short window gives the raw points again.
   function aggregatePoints(pts, groupMs, windowStart, now) {
     var groups = {}, order = [];
     pts.forEach(function (p) {
       var t = new Date(p.ts + "Z").getTime();
       var k = Math.floor(t / groupMs);
-      // A slot that starts before the window is only partly covered, and its average would change every
-      // time the window slides, so it is skipped.
       if (k * groupMs < windowStart) return;
       if (!groups[k]) { groups[k] = { n: 0, t: 0, temp: 0, hn: 0, hum: 0, cn: 0, co2: 0 }; order.push(k); }
       var g = groups[k];
@@ -1401,7 +1322,6 @@
     return order.map(function (k) {
       var g = groups[k];
       var slotEnd = (k + 1) * groupMs;
-      // Finished slots sit at their centre so they never move; the slot still filling sits at the mean time of its data
       var x = slotEnd <= now ? k * groupMs + groupMs / 2 : g.t / g.n;
       return {
         ts: new Date(x).toISOString().slice(0, 19),
@@ -1412,9 +1332,6 @@
     });
   }
 
-  // Draws the whole graph. Both axes follow the data: the x-axis is a rolling window that ends now (it slides
-  // as time passes) and the y-axis rescales to the points currently in that window plus the setpoint.
-  // Pass new points to replace the data, or call with no argument to redraw.
   function plotHistory(points) {
     if (points) lastHistory = points;
     hideTooltip();
@@ -1422,19 +1339,16 @@
     elGraphY.innerHTML = "";
     elGraphAxis.innerHTML = "";
 
-    // X range: rolling window ending now
     var windowEnd   = Date.now();
     var windowSpan  = HISTORY_HOURS * 60 * 60 * 1000;
     var windowStart = windowEnd - windowSpan;
     function xPctT(t) { return Math.min(Math.max((t - windowStart) / (windowEnd - windowStart) * 100, 0), 100); }
     function xPct(p) { return xPctT(new Date(p.ts + "Z").getTime()); }
 
-    // Only points inside the window, thinned out to fit the plot width
     var inWindow = lastHistory.filter(function (p) {
       return p.temp !== null && p.temp !== undefined && new Date(p.ts + "Z").getTime() >= windowStart;
     });
     var plotW   = elGraphPoints.clientWidth || 800;
-    // Expanded graph: one dot per 5 minutes. Small graph: one dot per 30 minutes.
     var groupMs = graphExpanded ? 5 * 60 * 1000 : 30 * 60 * 1000;
     var pts = aggregatePoints(inWindow, groupMs, windowStart, windowEnd);
 
@@ -1442,14 +1356,11 @@
     vals.push(setpoint);
     var step = 1, yMin, yMax;
     if (graphExpanded) {
-      // BIG graph (unchanged): follows the visible data, the setpoint and the optimal band, snapped to whole degrees (1 degree per interval)
-      if (optBand) { vals.push(optBand.min, optBand.max); }   // temp min and max are always inside the visible range
+      if (optBand) { vals.push(optBand.min, optBand.max); }
       var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       yMin = Math.floor(lo - 0.5); yMax = Math.ceil(hi + 0.5);
-      while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }   // never zoom in tighter than 4 degrees
+      while (yMax - yMin < 4) { yMin -= 1; if (yMax - yMin < 4) yMax += 1; }
     } else {
-      // SMALL graph: always 5 labels (4 intervals), centred on the setpoint. It does NOT follow the optimal band (MIN/MAX).
-      // The step is 1 degree and only grows (2, 5, 10 ...) if the plotted temperatures would not fit.
       var Y_INTERVALS = 4;
       var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       var steps = [1, 2, 5, 10, 20];
@@ -1457,7 +1368,7 @@
       for (var si = 0; si < steps.length; si++) { if ((Y_INTERVALS - 1) * steps[si] >= hi - lo + 1) { step = steps[si]; break; } }
       yMin = Math.round(setpoint / step) * step - Math.floor(Y_INTERVALS / 2) * step;
       yMax = yMin + Y_INTERVALS * step;
-      while (lo - 0.5 < yMin) { yMin -= step; yMax -= step; }   // shift only if the data falls outside
+      while (lo - 0.5 < yMin) { yMin -= step; yMax -= step; }
       while (hi + 0.5 > yMax) { yMin += step; yMax += step; }
     }
     function yPct(t) { return 100 - (t - yMin) / (yMax - yMin) * 100; }
@@ -1471,7 +1382,6 @@
       return l;
     }
 
-    // Optimal band (clipped to the visible range)
     if (optBand) {
       var bTop = yPct(Math.min(optBand.max, yMax)), bBot = yPct(Math.max(optBand.min, yMin));
       if (bBot > bTop) {
@@ -1479,7 +1389,6 @@
       }
     }
 
-    // Y ticks: horizontal gridline + temperature label
     var plotH = elGraphPoints.clientHeight || 300;
     var yFont = Math.max(10, Math.min(19, Math.floor(plotH / Math.max(yMax - yMin, 1) * 0.8)));
     var n = Math.round((yMax - yMin) / step);
@@ -1493,33 +1402,28 @@
       elGraphY.appendChild(yl);
     }
 
-    // X ticks: one label per hour, so a 12 hour window shows all 12 hours (a longer window widens the step to keep ~12 labels)
     var MIN = 60 * 1000;
     var TICK_MS = Math.max(1, Math.ceil(HISTORY_HOURS / 12)) * 60 * MIN;
-    // shrink the label text if the plot is narrow so 12 labels never overlap (~5 characters each)
     var xFont = Math.min(19, Math.floor(plotW / 12 * 0.95 / 3));
-    // snap to local clock time so the labels land on the hour
     var tzOffset = new Date(windowStart).getTimezoneOffset() * MIN;
     var firstTick = Math.ceil((windowStart - tzOffset) / TICK_MS) * TICK_MS + tzOffset;
     var ticks = [];
     for (var tt = firstTick; tt <= windowEnd; tt += TICK_MS) ticks.push(tt);
-    if (ticks.length > 10) ticks = ticks.slice(-10);   // both graphs: 10 labels
+    if (ticks.length > 10) ticks = ticks.slice(-10);
     ticks.forEach(function (t) {
       var x = xPctT(t);
       svg.appendChild(line(x, 0, x, 100, "var(--color-outline-variant,#c0cab9)", 1, 0.35));
       var xl = document.createElement("div");
       xl.style.cssText = "position:absolute;top:4px;transform:translateX(-50%);white-space:nowrap;font-size:" + xFont + "px;left:" + x + "%";
       var hh = ("0" + new Date(t).getHours()).slice(-2);
-      // small card: just the hour ("14"); expanded card keeps "14:00"
       xl.textContent = graphExpanded ? hh + ":00" : hh;
       elGraphAxis.appendChild(xl);
     });
 
-    // Temp min / max edges of the optimal band: dashed lines, tagged on the right
     var minMaxTags = [];
     if (optBand) {
       [{ v: optBand.max, name: "MAX", below: true }, { v: optBand.min, name: "MIN", below: false }].forEach(function (e) {
-        if (e.v < yMin || e.v > yMax) {   // outside the axis: keep the value in the top bar, no line
+        if (e.v < yMin || e.v > yMax) {
           minMaxTags.push({ y: 0, text: e.name + " " + (Math.round(e.v * 10) / 10) + "\u00b0C", below: e.below });
           return;
         }
@@ -1531,11 +1435,9 @@
       });
     }
 
-    // Setpoint: solid straight line across the full width
     var spY = yPct(setpoint);
     svg.appendChild(line(0, spY, 100, spY, SETPOINT_COLOR, 4));
 
-    // Temperature line
     if (pts.length > 1) {
       svg.appendChild(svgEl("polyline", {
         points: pts.map(function (p) { return xPct(p) + "," + yPct(p.temp); }).join(" "),
@@ -1545,7 +1447,6 @@
     }
     elGraphPoints.appendChild(svg);
 
-    // SET / MAX / MIN values go in the bar above the graph (the dashed lines stay in the plot)
     elGraphLimits.innerHTML = "";
     var setTag = document.createElement("span");
     setTag.style.color = SETPOINT_COLOR;
@@ -1557,10 +1458,9 @@
       elGraphLimits.appendChild(mt);
     });
 
-    // Dots: shrink them when they are packed close together (5 minute dots on a 12 hour window)
     var dotSpacing = plotW / (windowSpan / groupMs);
     var dotSize = graphExpanded
-      ? Math.round(Math.max(8, Math.min(16, dotSpacing * 1.0)))   // big graph: small dots
+      ? Math.round(Math.max(8, Math.min(16, dotSpacing * 1.0)))
       : Math.round(Math.max(6, Math.min(22, dotSpacing * 0.7)));
     var dotBorder = dotSize < 16 ? 2 : 3;
     var dotColor = "var(--color-secondary,#456642)";
@@ -1592,18 +1492,14 @@
     });
   }
 
-  // Kept as the name the refresh code calls: just redraws (slides the window, rebuilds the x labels).
   function updateGraphAxisLabels() { plotHistory(); }
 
-  // Redraw when the setpoint changes (buttons, settings, or another device), and keep the 1 hour window sliding
   new MutationObserver(function () { plotHistory(); })
     .observe(elSetpoint, { childList: true, characterData: true, subtree: true });
   setInterval(function () { plotHistory(); }, 60000);
   window.addEventListener("resize", function () { plotHistory(); });
 
-  // Pulls the last HISTORY_HOURS of history and redraws the graph. Called once on load, then run again on a timer so new
-  // 5 minute buckets show up without needing a page refresh.
-  var HISTORY_HOURS = 12; // rolling window in hours, 24 max (the server keeps 24 h); declared before plotHistory runs
+  var HISTORY_HOURS = 12;
   var historyReqId = 0;
   function loadHistory() {
     var myId = ++historyReqId;
@@ -1613,13 +1509,12 @@
         return r.json();
       })
       .then(function (data) {
-        if (myId !== historyReqId) return; // a newer request already won
+        if (myId !== historyReqId) return;
         plotHistory(data.points);
       })
       .catch(function (err) { console.warn("[incubator] Failed to load history:", err); });
   }
 
-  // Refresh right after each 5 minute bucket boundary so the graph shows the new point as soon as it's available
   var HISTORY_BUCKET_MS   = 5 * 60 * 1000;
   var HISTORY_SETTLE_MS   = 10 * 1000;
   function scheduleHistoryRefresh() {
@@ -1636,13 +1531,9 @@
   loadHistory();
   scheduleHistoryRefresh();
 
-  // The newest bucket changes with every new reading (every 30 s), so reload the history that often
-  // instead of only at 5 minute bucket boundaries.
   var HISTORY_REFRESH_MS = 60 * 1000;
   setInterval(function () { if (!document.hidden) loadHistory(); }, HISTORY_REFRESH_MS);
 
-  // Browsers throttle/pause on background tabs, so the graph can freeze if the user switches away for a while. 
-  // This event listener refreshes the graph when the user returns to the tab, so they see the latest data
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) {
       updateGraphAxisLabels();
@@ -1663,7 +1554,7 @@
     } else {
       graphCard.className = graphCard.dataset.origClass;
     }
-    setTimeout(function () { plotHistory(); }, 50); // re-fit after the card changed size
+    setTimeout(function () { plotHistory(); }, 50);
   });
 
   var eggGrid = document.getElementById("egg-grid");
@@ -1674,7 +1565,6 @@
       return '<div class="col-span-full text-center text-on-surface-variant font-data-mono text-sm py-lg">No pulse sensors connected</div>';
     }
 
-    // main panel: 4 eggs per row (2 rows), idle screen: 8 in one row
     var iconSize     = large ? "w-20 h-24" : "w-24 h-28 lg:w-16 lg:h-20";
     var iconTextSize = large ? "text-[64px]" : "text-[80px] lg:text-[52px]";
     var labelTextSize = large ? "text-xl"  : "text-[22px] lg:text-lg";
@@ -1686,13 +1576,11 @@
       var detected = !!s.finger_on;
       var beating  = detected && s.bpm !== null && s.bpm !== undefined && s.bpm > 0;
 
-      // beating: green + pulse | detected but no beating: yellow, no pulse | nothing detected: red
       var colorClass = beating ? "text-primary" : detected ? "egg-yellow" : "text-error";
       var label      = beating ? Math.round(s.bpm) + "" : "\u2014";
       var fill       = detected ? "1" : "0";
       var beatClass  = (beating && s.beat) ? " egg-beat" : "";
 
-      // days since the egg was added; a blank line keeps the rows aligned for eggs without a start date
       var hasDays = s.days_in !== null && s.days_in !== undefined;
       var dayText = hasDays ? "Day " + s.days_in : "&nbsp;";
 
@@ -1714,28 +1602,23 @@
     if (idleEggGrid) idleEggGrid.innerHTML = buildEggHtml(sensors, true);
   }
 
-  // The server sends a running heartbeat count per egg (beat_seq). 
-  // allows the egg icon to pulse briefly on each new beat, even if the BPM value hasn't changed yet.
   var lastBeatSeq = {};
   function markNewBeats(sensors) {
     sensors.forEach(function (s) {
       var prev = lastBeatSeq[s.channel];
-      var delta = (prev === undefined) ? 0 : s.beat_seq - prev;   // beats since the last poll (negative after a reset)
+      var delta = (prev === undefined) ? 0 : s.beat_seq - prev;
       s.beat = delta > 0;
       s.beatCount = Math.min(Math.max(delta, 0), 12);
       lastBeatSeq[s.channel] = s.beat_seq;
     });
   }
 
-  // The poll only runs every PULSE_POLL_MS, and a heart can beat several times in that time, so one flash per poll would
-  // look far slower than the BPM. The first flash is drawn with the egg itself (egg-beat class); the rest of the beats
-  // counted since the last poll are replayed at an even spacing across the next poll interval.
   var PULSE_POLL_MS = 2000;
   var beatTimers = {};
   function flashEgg(channel) {
     document.querySelectorAll('[data-channel="' + channel + '"] .egg-icon').forEach(function (n) {
       n.classList.remove("egg-beat");
-      void n.offsetWidth;               // restart the animation if the previous flash is still running
+      void n.offsetWidth;
       n.classList.add("egg-beat");
     });
   }
@@ -1764,7 +1647,6 @@
       });
   }
 
-  // Tap an egg in the main panel to correct how many days ago it was added (e.g. for eggs put in before the counter existed)
   eggGrid.addEventListener("click", function (e) {
     var el = e.target.closest("[data-channel]");
     if (!el) return;
@@ -1796,9 +1678,6 @@
 (function () {
   "use strict";
 
-  // allows the user to click on the dots or prev/next buttons to scroll the carousel, 
-  // and keeps the dots in sync with the current panel as the user scrolls. Also allows
-  //the carousel to automatically switch to the "idle" slide after a period of inactivity
   var carousel = document.getElementById("main-carousel");
   var dots = Array.prototype.slice.call(document.querySelectorAll(".slide-dot"));
   if (!carousel || dots.length === 0) return;
@@ -1865,7 +1744,6 @@
     });
   }
 
-  // detects user inactivity and automatically switches to the "idle" slide after a timeout
   var IDLE_TIMEOUT_MS = 60000;
   var lastInteractionAt = Date.now();
   var idleTriggered = false;
