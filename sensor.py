@@ -139,6 +139,11 @@ HB_CONFIRM_HITS   = 3
 HB_LOSE_AFTER     = 3
 HB_MAX_GAP_SAMPLES = int(5 * HB_FS)
 
+# Kalman filter on the reported BPM
+HB_KF_Q            = 0.5   # how fast the true BPM may drift (BPM^2 per second)
+HB_KF_R            = 9.0   # measurement variance of a window right at the SNR threshold (BPM^2)
+HB_KF_RESET_SIGMAS = 3.0   # a confirmed jump bigger than this restarts the filter
+
 _DEFAULT_THRESHOLDS = {"HB_SNR_THRESHOLD": HB_SNR_THRESHOLD}
 
 
@@ -177,6 +182,7 @@ class SpectralHeartbeatDetector:
         self.hits = 0
         self.misses = 0
         self.bpm = None
+        self.bpm_var = 0.0
         self.snr = 0.0
         self.peak_bpm = None
         self.phase = 0.0
@@ -226,7 +232,10 @@ class SpectralHeartbeatDetector:
     # range. SNR = peak height / median height. A BPM is reported only after several
     # windows agree, and dropped after several weak ones.
     def analyze(self):
+        dt = self.since / HB_FS
         self.since = 0
+        if self.bpm is not None:
+            self.bpm_var += HB_KF_Q * dt   # predict: less certain as time passes
         self.analyses += 1
         x = np.asarray(self.buf, dtype=float)
         k = int(HB_FS)
@@ -247,14 +256,28 @@ class SpectralHeartbeatDetector:
                 self.hits = 1
             self.cand = self.peak_bpm
             if self.hits >= HB_CONFIRM_HITS:
-                self.bpm = (self.peak_bpm if self.bpm is None
-                            else 0.5 * self.bpm + 0.5 * self.peak_bpm)
+                self._kalman_update(self.peak_bpm)
         else:
             self.hits = 0
             self.misses += 1
             if self.misses >= HB_LOSE_AFTER:
                 self.bpm = None
                 self.cand = None
+
+    # One-dimensional Kalman update. Stronger peaks (higher SNR) get a smaller
+    # measurement variance, so they move the estimate more.
+    def _kalman_update(self, z):
+        r = HB_KF_R * (HB_SNR_THRESHOLD / self.snr) ** 2
+        if self.bpm is not None:
+            error = z - self.bpm
+            s = self.bpm_var + r
+            if error * error <= HB_KF_RESET_SIGMAS ** 2 * s:
+                gain = self.bpm_var / s
+                self.bpm += gain * error
+                self.bpm_var *= 1.0 - gain
+                return
+        self.bpm = z
+        self.bpm_var = r
 
     def advance(self, now):
         beats = 0
